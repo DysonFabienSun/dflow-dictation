@@ -2,6 +2,16 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v1.0.0"></a>
+
+## v1.0.0
+
+### 改进
+
+- DFlow Dictation 的托盘菜单新增**重启 DFlow**。如果预览条没有出现，可直接从菜单重启听写程序。重启会丢弃正在进行的录音。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v0.5.1...v1.0.0)
+
 <a name="release-v0.5.1"></a>
 
 ## v0.5.1

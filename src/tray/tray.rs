@@ -11,6 +11,7 @@ use std::{
     collections::VecDeque,
     io,
     path::PathBuf,
+    process::Command,
     ptr::{null, null_mut},
     sync::mpsc::TryRecvError,
     time::{Duration, Instant},
@@ -61,6 +62,7 @@ const CANCEL: u32 = 2;
 const COPY: u32 = 3;
 const EXIT: u32 = 4;
 const SETUP: u32 = 5;
+const RESTART: u32 = 6;
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -412,7 +414,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
     if handle.is_null() {
         return Err(last_error());
     }
-    let _instance = Handle(handle);
+    let single_instance = Handle(handle);
     if error == ERROR_ALREADY_EXISTS {
         return Ok(());
     }
@@ -538,10 +540,10 @@ pub fn run(mut config: Config) -> Result<(), String> {
     app.sync_timer();
 
     let mut msg = MSG::default();
-    loop {
+    let restart = loop {
         match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
             -1 => return Err(last_error()),
-            0 => break,
+            0 => break false,
             _ => {}
         }
         if msg.hwnd == hwnd {
@@ -563,7 +565,11 @@ pub fn run(mut config: Config) -> Result<(), String> {
                     app.activate_preview_shortcut(msg.wParam as isize);
                 }
                 WM_TIMER if msg.wParam == TIMER => app.tick(),
-                OPEN_MENU => app.menu(),
+                OPEN_MENU => {
+                    if app.menu() {
+                        break true;
+                    }
+                }
                 RESTORE_ICON => {
                     app.add_icon();
                 }
@@ -579,6 +585,17 @@ pub fn run(mut config: Config) -> Result<(), String> {
             }
         }
         app.sync_timer();
+    };
+    if restart {
+        // Release the shortcut and singleton before the replacement starts.
+        drop(app);
+        drop(single_instance);
+        std::env::current_exe()
+            .and_then(|exe| Command::new(exe).spawn())
+            .map_err(|error| {
+                let message = locale.text("Could not restart DFlow.", "无法重启 DFlow。");
+                format!("{message}\n{error}")
+            })?;
     }
     Ok(())
 }
@@ -1551,10 +1568,10 @@ impl App {
         }
     }
 
-    fn menu(&mut self) {
+    fn menu(&mut self) -> bool {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
-            return;
+            return false;
         }
         for (id, label, enabled) in [
             (
@@ -1584,6 +1601,11 @@ impl App {
                 COPY,
                 self.locale.text("Copy last transcript", "复制上次转写结果"),
                 self.last_transcript.is_some() && self.copies_pending.is_empty(),
+            ),
+            (
+                RESTART,
+                self.locale.text("Restart DFlow", "重启 DFlow"),
+                true,
             ),
             (EXIT, self.locale.text("Exit", "退出"), true),
         ] {
@@ -1646,11 +1668,13 @@ impl App {
             }
             CANCEL => self.cancel_recording(),
             COPY => self.copy_last_transcript(CopyOrigin::Manual),
+            RESTART => return true,
             EXIT => unsafe {
                 PostQuitMessage(0);
             },
             _ => {}
         }
+        false
     }
 
     fn copy_last_transcript(&mut self, origin: CopyOrigin) {

@@ -32,6 +32,8 @@ Before enabling dictation, use **Check ChatGPT availability** to check the conne
 
 Paste the transcript into any app with **Ctrl+V**. To start another recording while **COPIED** is visible, press the dictation shortcut. Select **Copy last transcript** above the preview or in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, you can change the shortcut or enable **Start with Windows**.
 
+If the preview stops appearing, right-click the tray icon and choose **Restart DFlow**. Restarting discards any recording in progress.
+
 ### DFlow Scratchpad (`dflow.exe`)
 
 Run `.\dflow.exe` in PowerShell 7 under Windows Terminal. It works like Notepad and saves your note as you edit. Tap **Ctrl+Space** to start or stop dictation.
