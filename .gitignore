@@ -10,3 +10,6 @@
 # Local reference material and archived icon previews
 /ref-src/
 /legacy/icon-previews/
+
+# Agent scratch
+/.scratch/
