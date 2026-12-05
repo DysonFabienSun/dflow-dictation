@@ -3,7 +3,8 @@ use crate::{
     audio::{self, InputDevice, Session, Update},
     clipboard::{Clipboard, ClipboardFeedback},
     config::{Config, ProxySettings, parse_proxy_url},
-    editor::{BurstKind, Editor, Movement},
+    editor::{BurstKind, Editor, Movement, note_rows},
+    history::{History, Operation},
     transcript::clean_text,
 };
 use crossterm::event::{
@@ -29,6 +30,8 @@ type DeviceList = Result<Vec<InputDevice>, String>;
 #[derive(Clone, Debug)]
 enum Action {
     Clear,
+    Copy,
+    History,
     Lowercase,
     Undo,
     Redo,
@@ -280,17 +283,21 @@ pub struct App {
     pub locale: Locale,
     pub panes: Vec<Pane>,
     pub top_row: usize,
+    pub follow_caret: bool,
     pub note_area: Rect,
     pub quit: bool,
     config: Config,
     clipboard: Clipboard,
+    history: History,
+    clearing: bool,
     pending_cut: Option<PendingCut>,
     device_scan: Option<Receiver<DeviceList>>,
     setup: Setup,
     network: NetworkCheck,
     dictation: Option<Dictation>,
     space_down: bool,
-    mouse_selecting: bool,
+    mouse_drag: Option<Position>,
+    drag_scroll_at: Option<Instant>,
     notice: Option<String>,
     copied: Option<(usize, Instant)>,
     revision: u64,
@@ -305,23 +312,27 @@ struct PendingCut {
 }
 
 impl App {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, history_path: PathBuf) -> Self {
         Self {
             editor: Editor::default(),
             locale: config.locale,
             panes: Vec::new(),
             top_row: 0,
+            follow_caret: true,
             note_area: Rect::ZERO,
             quit: false,
             config,
             clipboard: Clipboard::new(),
+            history: History::new(history_path),
+            clearing: false,
             pending_cut: None,
             device_scan: None,
             setup: Setup::default(),
             network: NetworkCheck::default(),
             dictation: None,
             space_down: false,
-            mouse_selecting: false,
+            mouse_drag: None,
+            drag_scroll_at: None,
             notice: None,
             copied: None,
             revision: 0,
@@ -438,6 +449,11 @@ impl App {
         let locale = self.locale;
         let now = Instant::now();
         let mut redraw = self.poll_devices();
+        while let Some((operation, result)) = self.history.poll() {
+            self.history_result(operation, result.is_ok());
+            redraw = true;
+        }
+        redraw |= self.scroll_drag(now);
         if self.setup.poll(locale) {
             self.refresh_setup_menu();
             redraw = true;
@@ -551,13 +567,13 @@ impl App {
         match event {
             Event::Key(key) => {
                 if key.kind != KeyEventKind::Release {
-                    self.mouse_selecting = false;
+                    self.end_drag();
                 }
                 self.key(key);
             }
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::Paste(text) if self.dictation.is_none() => {
-                self.mouse_selecting = false;
+                self.end_drag();
                 let text = clean_text(&text);
                 if let Some(Pane::TextInput { text: input, .. }) = self.panes.last_mut() {
                     if !text.contains('\n') {
@@ -569,7 +585,7 @@ impl App {
                 }
             }
             Event::FocusLost => {
-                self.mouse_selecting = false;
+                self.end_drag();
                 self.editor.end_burst();
                 self.space_down = false;
                 if self.dictation.as_ref().is_some_and(|d| {
@@ -585,29 +601,107 @@ impl App {
     fn mouse(&mut self, mouse: MouseEvent) {
         let area = self.note_area;
         if area.is_empty() || self.dictation.is_some() || !self.panes.is_empty() {
-            self.mouse_selecting = false;
+            self.end_drag();
             return;
         }
-        let extend = match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.mouse_selecting = area.contains(Position::new(mouse.column, mouse.row));
-                if !self.mouse_selecting {
-                    return;
-                }
-                false
+        let point = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if area.contains(point) => {
+                self.end_drag();
+                self.mouse_drag = Some(point);
+                self.point_mouse(point, false);
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.mouse_selecting => true,
+            MouseEventKind::Drag(MouseButton::Left) if self.mouse_drag.is_some() => {
+                self.extend_drag(point);
+            }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.mouse_selecting = false;
-                return;
+                if self.mouse_drag.is_some_and(|previous| previous != point) {
+                    self.point_mouse(point, true);
+                }
+                self.end_drag();
             }
-            _ => return,
-        };
-        let row = self.top_row + usize::from(mouse.row.saturating_sub(area.y));
-        let column = usize::from(mouse.column.saturating_sub(area.x));
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if self.scroll(delta) && self.mouse_drag.is_some() {
+                    self.extend_drag(point);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_drag(&mut self) {
+        self.mouse_drag = None;
+        self.drag_scroll_at = None;
+    }
+
+    fn extend_drag(&mut self, point: Position) {
+        self.mouse_drag = Some(point);
+        if self.drag_direction(point).is_some() {
+            self.drag_scroll_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(65));
+        } else {
+            self.drag_scroll_at = None;
+        }
+        self.point_mouse(point, true);
+    }
+
+    fn drag_direction(&self, point: Position) -> Option<isize> {
+        let area = self.note_area;
+        if area.is_empty() {
+            None
+        } else if point.y >= area.bottom() || (point.y == area.bottom() - 1 && area.height > 1) {
+            Some(1)
+        } else if point.y <= area.top() {
+            Some(-1)
+        } else {
+            None
+        }
+    }
+
+    fn scroll_drag(&mut self, now: Instant) -> bool {
+        if let Some(next) = self.drag_scroll_at
+            && now >= next
+            && let Some(point) = self.mouse_drag
+            && let Some(delta) = self.drag_direction(point)
+        {
+            self.drag_scroll_at = Some(now + Duration::from_millis(65));
+            if self.scroll(delta) {
+                self.point_mouse(point, true);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn scroll(&mut self, delta: isize) -> bool {
+        let rows = note_rows(self.editor.text(), usize::from(self.note_area.width));
+        let last_top_row = rows
+            .len()
+            .saturating_sub(usize::from(self.note_area.height));
+        let top = self.top_row.saturating_add_signed(delta).min(last_top_row);
+        let changed = self.top_row != top;
+        self.top_row = top;
+        self.follow_caret = false;
+        changed
+    }
+
+    fn point_mouse(&mut self, point: Position, extend: bool) {
+        let area = self.note_area;
+        let row = point.y.clamp(area.top(), area.bottom() - 1) - area.y;
+        let column = point.x.saturating_sub(area.x);
         self.notice = None;
-        self.editor
-            .point_caret(row, column, usize::from(area.width), extend);
+        self.follow_caret = false;
+        self.editor.point_caret(
+            self.top_row + usize::from(row),
+            usize::from(column),
+            usize::from(area.width),
+            extend,
+        );
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -636,6 +730,17 @@ impl App {
                 KeyCode::Char('c') => {
                     if !self.editor.text().is_empty() {
                         self.copy_shortcut(false);
+                    }
+                    return;
+                }
+                KeyCode::Char('a') => {
+                    self.notice = None;
+                    if key.kind == KeyEventKind::Press {
+                        self.save_history(Operation::Snapshot);
+                    }
+                    if self.panes.is_empty() && self.dictation.is_none() {
+                        self.follow_caret = true;
+                        self.editor.select_all();
                     }
                     return;
                 }
@@ -690,6 +795,7 @@ impl App {
             };
             if let Some(movement) = movement {
                 self.notice = None;
+                self.follow_caret = true;
                 self.editor.move_caret(
                     movement,
                     key.modifiers.contains(KeyModifiers::SHIFT),
@@ -761,10 +867,6 @@ impl App {
                     self.panes.pop();
                 }
             }
-            KeyCode::Char('a') if self.panes.is_empty() => {
-                self.notice = None;
-                self.editor.select_all();
-            }
             KeyCode::Char('z') if self.panes.is_empty() => self.perform(Action::Undo),
             KeyCode::Char('y') if self.panes.is_empty() => self.perform(Action::Redo),
             KeyCode::Char(' ')
@@ -783,6 +885,7 @@ impl App {
     }
 
     fn start(&mut self) {
+        self.follow_caret = true;
         let pressed = Instant::now();
         let cursor = self.editor.cursor();
         self.editor.clear_selection();
@@ -811,6 +914,60 @@ impl App {
     fn note_changed(&mut self, changed: bool) {
         if changed {
             self.revision += 1;
+            self.follow_caret = true;
+        }
+    }
+
+    fn save_history(&mut self, operation: Operation) {
+        if self.editor.text().is_empty() {
+            return;
+        }
+        if self.history.save(self.editor.text(), operation).is_err() {
+            self.history_result(operation, false);
+        }
+    }
+
+    pub fn finish_history(&mut self) {
+        for (operation, result) in self.history.finish() {
+            self.history_result(operation, result.is_ok());
+            if result.is_err()
+                && let Some(notice) = &self.notice
+            {
+                eprintln!("DFlow: {notice}");
+            }
+        }
+    }
+
+    fn history_result(&mut self, operation: Operation, saved: bool) {
+        let locale = self.locale;
+        if let Operation::Clear(revision) = operation {
+            self.clearing = false;
+            if saved {
+                if self.revision == revision && self.dictation.is_none() {
+                    let changed = self.editor.clear();
+                    self.note_changed(changed);
+                } else {
+                    self.notice = Some(
+                        locale
+                            .text(
+                                "Note changed · run /clear again",
+                                "便笺已修改 · 请重新运行 /clear",
+                            )
+                            .into(),
+                    );
+                }
+                return;
+            }
+        }
+        if !saved {
+            let message = match operation {
+                Operation::Open => locale.text(
+                    "Could not open the history folder",
+                    "无法打开历史记录文件夹",
+                ),
+                _ => locale.text("Could not save note to history", "无法保存便笺到历史记录"),
+            };
+            self.notice = Some(message.into());
         }
     }
 
@@ -819,6 +976,10 @@ impl App {
             .editor
             .selection()
             .unwrap_or(0..self.editor.text().len());
+        self.copy_range(range, cut);
+    }
+
+    fn copy_range(&mut self, range: Range<usize>, cut: bool) {
         let (reply, confirmation) = if cut {
             let (reply, confirmation) = oneshot::channel();
             (Some(reply), Some(confirmation))
@@ -990,8 +1151,20 @@ impl App {
                 self.note_changed(changed);
             }
             Action::Clear => {
-                let changed = self.editor.clear();
-                self.note_changed(changed);
+                if !self.clearing && !self.editor.text().is_empty() {
+                    self.clearing = true;
+                    self.save_history(Operation::Clear(self.revision));
+                }
+            }
+            Action::Copy => {
+                if !self.editor.text().is_empty() {
+                    self.copy_range(0..self.editor.text().len(), false);
+                }
+            }
+            Action::History => {
+                if self.history.open().is_err() {
+                    self.history_result(Operation::Open, false);
+                }
             }
             Action::Lowercase => {
                 let changed = self.editor.lowercase();
@@ -1747,8 +1920,21 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
         rows: vec![
             Row::new(
                 "/clear",
-                locale.text("Clear the note", "清空便笺"),
+                locale.text("Save to history and clear", "保存到历史记录并清空"),
                 Action::Clear,
+            ),
+            Row::new(
+                "/copy",
+                locale.text(
+                    "Copy note · Ctrl+C with no selection",
+                    "复制便笺 · 未选中文字也可用 Ctrl+C",
+                ),
+                Action::Copy,
+            ),
+            Row::new(
+                "/history",
+                locale.text("Open the history folder", "打开历史记录文件夹"),
+                Action::History,
             ),
             Row::new(
                 "/lowercase",
@@ -1827,10 +2013,15 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
 mod tests {
     use super::*;
 
+    fn test_app(config: Config) -> App {
+        let history = config.path.with_file_name("history");
+        App::new(config, history)
+    }
+
     #[test]
     fn mouse_places_caret_and_copies_only_real_line_breaks() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let (clipboard, notes, _report) = Clipboard::test_sink();
         app.clipboard = clipboard;
         app.note_area = Rect::new(1, 0, 4, 4);
@@ -1870,9 +2061,115 @@ mod tests {
     }
 
     #[test]
+    fn wheel_and_edge_drag_select_across_viewports() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        let mut terminal = Terminal::new(TestBackend::new(16, 4)).unwrap();
+        let draw = |terminal: &mut Terminal<_>, app: &mut App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        };
+        let mouse = |kind, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let left = MouseButton::Left;
+        app.editor.insert("00\n11\n22\n33\n44\n55\n66");
+        draw(&mut terminal, &mut app);
+        assert_eq!(app.top_row, 4);
+
+        app.event(mouse(MouseEventKind::ScrollUp, 1));
+        draw(&mut terminal, &mut app);
+        assert_eq!(app.top_row, 1);
+        app.event(mouse(MouseEventKind::Down(left), 1));
+        app.event(mouse(MouseEventKind::ScrollDown, 1));
+        draw(&mut terminal, &mut app);
+        assert_eq!(app.top_row, 4);
+        assert_eq!(
+            &app.editor.text()[app.editor.selection().unwrap()],
+            "2\n33\n44\n5"
+        );
+
+        app.event(mouse(MouseEventKind::Drag(left), 0));
+        assert!(app.scroll_drag(app.drag_scroll_at.unwrap()));
+        draw(&mut terminal, &mut app);
+        assert_eq!(app.top_row, 3);
+        app.event(mouse(MouseEventKind::Up(left), 0));
+        assert!(app.drag_scroll_at.is_none());
+        assert_eq!(&app.editor.text()[app.editor.selection().unwrap()], "2\n3");
+    }
+
+    #[test]
+    fn copy_and_clear_commands_and_ctrl_a_use_the_full_note_when_expected() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        let (clipboard, notes, _report) = Clipboard::test_sink();
+        app.clipboard = clipboard;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let run = |app: &mut App, command: &str| {
+            app.key(key(KeyCode::Esc));
+            for c in command.chars() {
+                app.key(key(KeyCode::Char(c)));
+            }
+            app.key(key(KeyCode::Enter));
+        };
+        let text = "# Title\n\nSome text";
+        app.editor.insert(text);
+        app.editor.move_caret(Movement::Left, true, 80);
+        run(&mut app, "/copy");
+        assert_eq!(
+            notes.recv_timeout(Duration::from_secs(1)).unwrap().text,
+            text
+        );
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.editor.selection(), Some(0..text.len()));
+        run(&mut app, "/clear");
+        assert_eq!(app.editor.text(), text);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.clearing && Instant::now() < deadline {
+            app.tick();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.editor.text(), "");
+        let files: Vec<_> = std::fs::read_dir(directory.path().join("history"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(file.extension().unwrap(), "md");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        }
+        app.perform(Action::Undo);
+        assert_eq!(app.editor.text(), text);
+    }
+
+    #[test]
+    fn failed_history_write_keeps_the_note_on_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        std::fs::write(directory.path().join("history"), "").unwrap();
+        app.editor.insert("keep me");
+        app.perform(Action::Clear);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.clearing && Instant::now() < deadline {
+            app.tick();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.clearing);
+        assert_eq!(app.editor.text(), "keep me");
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
     fn clipboard_shortcuts_copy_cut_and_undo() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let (clipboard, notes, report) = Clipboard::test_sink();
         app.clipboard = clipboard;
         app.editor.insert("Entire note");
@@ -1954,7 +2251,7 @@ mod tests {
     #[test]
     fn keyboard_selection_replaces_text_and_cuts_the_original_range() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let (clipboard, notes, _report) = Clipboard::test_sink();
         app.clipboard = clipboard;
         let ctrl = |letter| KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
@@ -1996,7 +2293,7 @@ mod tests {
     #[test]
     fn command_menu_entry_points_dismiss_and_run_aliases() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let esc = key(KeyCode::Esc);
         let slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
@@ -2016,7 +2313,7 @@ mod tests {
                     .iter()
                     .map(|row| row.name.as_str())
                     .collect::<Vec<_>>(),
-                ["/clear", "/lowercase", "/settings", "/device", "/provider"]
+                ["/clear", "/copy", "/history", "/lowercase", "/settings"]
             );
             app.key(key(KeyCode::Char('c')));
             app.key(esc);
@@ -2064,7 +2361,7 @@ mod tests {
     #[test]
     fn first_slash_after_each_underline_opens_commands_once() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let slash = key(KeyCode::Char('/'));
         let esc = key(KeyCode::Esc);
@@ -2102,7 +2399,7 @@ mod tests {
     #[test]
     fn keyboard_history_keeps_replacements_newlines_and_pastes_separate() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let ctrl = |letter| KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
         app.editor.insert("draft");
@@ -2132,7 +2429,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = Config::load(directory.path().join("dflow.toml"));
         config.settings.device = Some("saved".into());
-        let mut app = App::new(config);
+        let mut app = test_app(config);
         let (send, receive) = mpsc::channel();
         app.device_scan = Some(receive);
         app.open_settings();
@@ -2169,7 +2466,7 @@ mod tests {
     fn language_menu_saves_the_selection_for_the_next_launch() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("dflow.toml");
-        let mut app = App::new(Config::load_for(path.clone(), Some(Locale::English)));
+        let mut app = test_app(Config::load_for(path.clone(), Some(Locale::English)));
         app.open_settings();
         app.perform(Action::Language);
         let Some(Pane::Menu(menu)) = app.panes.last() else {
@@ -2186,7 +2483,7 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.locale, Locale::English);
-        let mut restarted = App::new(Config::load(path));
+        let mut restarted = test_app(Config::load(path));
         restarted.open_settings();
         let Some(Pane::Menu(menu)) = restarted.panes.last() else {
             panic!("expected the settings menu");
@@ -2207,7 +2504,7 @@ mod tests {
             ("  ## Étapes", "  ## Étapes\nFirst\nSecond"),
             ("  ## Étapes\n", "  ## Étapes\nFirst\nSecond\n"),
         ] {
-            let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+            let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
             app.editor = Editor::from_note(before.into(), 0);
             let insert = || Command::Edit {
                 operation: crate::agent::Edit::InsertAfterLine {
@@ -2242,7 +2539,7 @@ mod tests {
     #[test]
     fn agent_replacement_underlines_the_new_note_for_lowercase() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         app.editor = Editor::from_note("Old Text".into(), 0);
         let replacement = "New NASA Text";
         let (result, changed) = app.agent_command(Command::Edit {
@@ -2266,7 +2563,7 @@ mod tests {
     #[test]
     fn agent_insertion_rejects_missing_and_duplicate_lines() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let note = "## Plans\n## Plans\n";
         app.editor = Editor::from_note(note.into(), 0);
         for (line, code) in [
@@ -2291,7 +2588,7 @@ mod tests {
     #[test]
     fn dictation_revises_without_copying_and_escape_discards_pending_text() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let (clipboard, notes, _report) = Clipboard::test_sink();
         app.clipboard = clipboard;
         app.editor.insert("Note:");
@@ -2357,7 +2654,7 @@ mod tests {
     fn cleanup_updates_only_the_dictated_span_and_keeps_one_undo_step() {
         for skip in [false, true] {
             let directory = tempfile::tempdir().unwrap();
-            let mut app = App::new(Config::load(directory.path().join("dflow.toml")));
+            let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
             app.editor = Editor::from_note("Left right".into(), 5);
             app.editor.begin();
             let (session, send) = Session::test_channel();

@@ -149,9 +149,12 @@ fn draw_note(frame: &mut Frame, app: &mut App, area: Rect) {
     let (cursor_row, cursor_column) = caret_position(&rows, app.editor.cursor());
     let height = area.height as usize;
     let top = app.top_row.min(rows.len().saturating_sub(height));
-    app.top_row = top
-        .min(cursor_row)
-        .max(cursor_row.saturating_sub(height - 1));
+    app.top_row = if app.follow_caret {
+        top.min(cursor_row)
+            .max(cursor_row.saturating_sub(height - 1))
+    } else {
+        top
+    };
     if app.editor.text().is_empty() && app.panes.is_empty() {
         frame.render_widget(
             Paragraph::new(app.locale.text("Type or dictate a note.", "输入或听写便笺"))
@@ -187,7 +190,7 @@ fn draw_note(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
-    if app.panes.is_empty() {
+    if app.panes.is_empty() && (app.top_row..app.top_row + height).contains(&cursor_row) {
         frame.set_cursor_position(Position::new(
             area.x + cursor_column.min(usize::from(area.width - 1)) as u16,
             area.y + (cursor_row - app.top_row) as u16,
@@ -319,7 +322,7 @@ mod tests {
             directory.path().join("dflow.toml"),
             Some(Locale::SimplifiedChinese),
         );
-        let mut app = App::new(config);
+        let mut app = App::new(config, directory.path().join("history"));
         app.editor.insert("便笺内容");
         app.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         for key in "/help".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {

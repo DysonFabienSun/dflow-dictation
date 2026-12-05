@@ -221,6 +221,8 @@ impl Decoder {
             (0, true) => MouseEventKind::Up(MouseButton::Left),
             (0, false) => MouseEventKind::Down(MouseButton::Left),
             (32, false) => MouseEventKind::Drag(MouseButton::Left),
+            (64, false) => MouseEventKind::ScrollUp,
+            (65, false) => MouseEventKind::ScrollDown,
             _ => return,
         };
         let modifiers = modifiers(
@@ -440,6 +442,8 @@ mod tests {
             "\x1b[<0;2;3M",
             "\x1b[<32;5;6M",
             "\x1b[<0;5;6m",
+            "\x1b[<64;5;6M",
+            "\x1b[<65;5;6M",
         )
         .encode_utf16()
         {
@@ -459,6 +463,8 @@ mod tests {
             (MouseEventKind::Down(MouseButton::Left), (1, 2)),
             (MouseEventKind::Drag(MouseButton::Left), (4, 5)),
             (MouseEventKind::Up(MouseButton::Left), (4, 5)),
+            (MouseEventKind::ScrollUp, (4, 5)),
+            (MouseEventKind::ScrollDown, (4, 5)),
         ] {
             let Some(Event::Mouse(mouse)) = decoder.events.pop_front() else {
                 panic!("expected a mouse event");

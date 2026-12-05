@@ -17,6 +17,7 @@ path = "src/tray/main.rs"
 [dependencies]
 arboard = { version = "3.6", default-features = false }
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 cpal = "0.17"
 crossterm = "0.28"
 hound = "3.5"

@@ -1,6 +1,7 @@
 mod agent;
 mod app;
 mod cache;
+mod history;
 #[cfg(windows)]
 mod terminal_input;
 mod ui;
@@ -108,19 +109,15 @@ impl Drop for Screen {
 
 fn run(config: Config, agent_access: bool) -> io::Result<()> {
     let locale = config.locale;
-    let cache_path = config
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| {
-            io::Error::other(locale.text(
-                "Cannot locate the DFlow executable directory.",
-                "无法定位 DFlow 程序目录",
-            ))
-        })?
-        .join("cache")
-        .join("note.json");
-    let mut app = app::App::new(config);
+    let directory = config.path.parent().and_then(Path::parent).ok_or_else(|| {
+        io::Error::other(locale.text(
+            "Cannot locate the DFlow executable directory.",
+            "无法定位 DFlow 程序目录",
+        ))
+    })?;
+    let cache_path = directory.join("cache").join("note.json");
+    let history_path = directory.join("history");
+    let mut app = app::App::new(config, history_path);
     app.onboard();
     match cache::CachedNote::load(&cache_path) {
         Ok(note) => app.editor = note.into_editor(),
@@ -142,6 +139,7 @@ fn run(config: Config, agent_access: bool) -> io::Result<()> {
         }
     };
     let result = run_terminal(&mut app, cache.as_mut(), agent_access);
+    app.finish_history();
     if let Some(cache) = cache
         && cache.finish(app.revision(), &app.editor).is_err()
     {
