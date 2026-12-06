@@ -17,6 +17,7 @@ use std::{
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/transcribe";
 const ACCOUNT_CLAIM: &str = "https://api.openai.com/auth";
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) fn find_codex() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
@@ -163,8 +164,16 @@ pub struct Codex {
 
 impl Codex {
     pub fn new(settings: Settings, locale: Locale) -> Result<Self, String> {
+        Self::with_client_builder(settings, locale, client)
+    }
+
+    fn with_client_builder(
+        settings: Settings,
+        locale: Locale,
+        build: impl FnOnce(&ProxySettings, Locale, Duration) -> Result<Client, String>,
+    ) -> Result<Self, String> {
         settings.require_dictation(locale)?;
-        let client = client(&settings.proxy, locale, Duration::from_secs(35))?;
+        let client = build(&settings.proxy, locale, RECOVERY_TIMEOUT)?;
         Ok(Self {
             client,
             settings,
@@ -309,5 +318,24 @@ impl Transcriber for Codex {
                 "转写服务未返回转写结果",
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_client_allows_two_minutes_for_the_upload_and_response() {
+        let settings = Settings {
+            cloud_dictation: Some(true),
+            ..Settings::default()
+        };
+        let provider =
+            Codex::with_client_builder(settings, Locale::English, |proxy, locale, timeout| {
+                assert_eq!(timeout, Duration::from_secs(120));
+                client(proxy, locale, timeout)
+            });
+        assert!(provider.is_ok());
     }
 }
