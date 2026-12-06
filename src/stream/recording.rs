@@ -521,6 +521,18 @@ mod tests {
             assert_eq!(read(&mut second)["type"], "audio.append");
             transcript(&mut second, "transcript.final", 2, "Second.");
             transcript(&mut first, "transcript.final", 3, "First words.");
+            send(
+                &mut first,
+                json!({"type":"speech.started","utterance_id":"click"}),
+            );
+            send(
+                &mut first,
+                json!({"type":"transcript.segment","utterance_id":"click","revision":1,"text":" "}),
+            );
+            send(
+                &mut first,
+                json!({"type":"speech.stopped","utterance_id":"click"}),
+            );
             close(&mut first);
             close(&mut second);
         });

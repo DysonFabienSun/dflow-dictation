@@ -103,6 +103,7 @@ struct SegmentText {
 struct Utterance {
     partial: Option<(u64, String)>,
     final_text: Option<(u64, String)>,
+    had_partial_text: bool,
 }
 
 impl StreamTranscript {
@@ -151,6 +152,9 @@ impl StreamTranscript {
             return false;
         }
         *slot = Some((revision, text.clone()));
+        if !is_final && !text.trim().is_empty() {
+            utterance.had_partial_text = true;
+        }
         true
     }
 
@@ -158,7 +162,7 @@ impl StreamTranscript {
         self.segments[segment]
             .utterances
             .iter()
-            .any(|(_, utterance)| utterance.final_text.is_none())
+            .any(|(_, utterance)| utterance.had_partial_text && utterance.final_text.is_none())
     }
 
     pub(super) fn recover(&mut self, segment: usize, text: String) {
