@@ -189,4 +189,14 @@ Baseline: 9bd586f (2026-12-06), clean worktree. HEAD differs from Base only by t
 - S9 follow-up: cargo test --offline --locked --quiet passed (71 passed, one fixture ignored). The diagnostic Clippy run allowing the same four baseline lint categories passed. cargo build --offline --release --locked passed. Both playtest files matched by SHA-256 and UTC timestamp after redeployment. dflow.exe: 2026-12-06T10:36:31.1549207Z. dflow-dictation.exe: 2026-12-06T10:36:23.2399169Z. Relaunched the tray with cleanup verified off.
 - Blocked: The strict Clippy check and remaining owner acceptance scenarios are open.
 
+### Response to R1 — 2026-12-06
+
+- R1-A [should] fixed in c118d53. A clean close accepts textless utterances and still recovers utterances that produced non-empty partial text without a final. The rotation fixture sends a textless utterance alongside finalized text. Check: `cargo test --offline --locked --lib stream --quiet` passed (10).
+- R1-B [should] fixed in c6639b7. The fallback client uses a 120 s total request timeout. The recovery constructor test verifies the timeout passed to the HTTP client builder. Check: `cargo test --offline --locked --lib recovery --quiet` passed (4).
+- R1-C [should] fixed in 01f70d5. Addressed all four baseline lint categories. Check: `cargo clippy --offline --locked --all-targets -- -D warnings` passed.
+- R1-D [should] fixed in d437051. Updated the reconnect decision, implementation steps and manual outage checks to match the owner revision. The worktree plan and index both say `review`.
+- R1-E, R1-F and R1-G [note] remain follow-ups: batch adjacent failed segments during extended outages, rename the classification method, and decide how to version the local AGENTS.md update.
+
+`cargo test --offline --locked --quiet` passed (72 passed, one ignored fixture). The source searches confirmed the retired pipeline remains absent, the three entry points still use the shared Session, and the transport stays within the library. The branch is `p3-streaming-dictation` and main remains at `5b66918`. Both playtest executables were rebuilt with `cargo build --offline --release --locked`, copied, and verified against the release outputs by SHA-256 and UTC timestamp. The tray was relaunched. Extended live acceptance scenarios remain owner checks.
+
 ## Review
