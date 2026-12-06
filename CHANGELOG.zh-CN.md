@@ -2,6 +2,26 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v1.2.0"></a>
+
+## v1.2.0
+
+### 新功能
+
+- DFlow Dictation 和 DFlow Scratchpad 改用实时流式转写。说话时文字会持续出现，停止后很快完成转写。**听写设置**中的测试也会实时显示文字。
+- 长时间听写会自动切换转写会话，录音不再受固定时长限制。断线时继续录音，恢复连接后继续显示文字。停止后会补转遗漏的音频。
+- DFlow Dictation 将转写保存为 `history/` 中的 Markdown 文件。听写失败时会复制并保存已转写的部分。取消录音时，已显示的文字也会保存到历史记录。
+- DFlow Scratchpad 支持保存 Markdown 快照。按 **Ctrl+A** 保存快照并全选，用 `/clear` 保存快照后清空便笺，用 `/history` 在文件资源管理器中打开历史记录。
+
+### 改进
+
+- 用 `/copy` 复制整篇便笺。**Ctrl+C** 复制选中文字，未选中文字时复制整篇便笺。
+- 便笺支持滚轮滚动。拖动选取文字时，可滚动滚轮或把鼠标拖到便笺顶部或底部边缘，将选区扩大到当前视野之外。
+- 更新两款应用的 Windows 图标，修正小尺寸图标底边被裁切的问题。DFlow Dictation 在通知区域使用独立的深红色麦克风图标。
+- **听写后自动整理**默认关闭。对标点和格式要求较高，或经常听写少见的缩写、专名和术语时，可以开启。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v1.0.0...v1.2.0)
+
 <a name="release-v1.1.0"></a>
 
 ## v1.1.0

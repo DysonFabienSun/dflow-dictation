@@ -43,6 +43,8 @@ DFlow Dictation 通过全局快捷键录音，将转写结果复制到剪贴板�
 
 在 Windows 通知区域找到深红色的麦克风图标。如果预览条没有出现，右键单击该图标，选择**重启 DFlow**。重启会丢弃正在进行的录音。
 
+DFlow Dictation 将完成的转写保存为 `config/` 同级的 `history/` 文件夹中的 Markdown 文件。听写失败时会复制并保存已转写的部分。取消录音时，已在预览条显示的文字也会保存到历史记录。
+
 ### DFlow Scratchpad（`dflow.exe`）
 
 在 Windows Terminal 中用 PowerShell 7 运行 `.\dflow.exe`。便签会随编辑自动保存。按一下 **Ctrl+Space** 开始听写，再按一下结束。
