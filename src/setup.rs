@@ -288,7 +288,18 @@ impl Setup {
                         .text("Recording test audio…", "正在录制测试音频…")
                         .into()
                 }
-                Update::Transcript(text) => self.test_text = text,
+                Update::Transcript(text) => {
+                    if !self.stopping {
+                        self.test_result = if text.trim().is_empty() {
+                            locale
+                                .text("Recording test audio…", "正在录制测试音频…")
+                                .into()
+                        } else {
+                            text.clone()
+                        };
+                    }
+                    self.test_text = text;
+                }
                 Update::Finishing => {
                     self.stopping = true;
                     self.test_result = locale.text("Finishing test…", "正在完成测试…").into();
@@ -312,6 +323,7 @@ impl Setup {
                     self.stopping = false;
                     self.test_result = error;
                 }
+                Update::LiveText(_) => {}
                 _ => {}
             }
         }
@@ -367,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn test_transcript_is_published_in_setup_only_after_completion() {
+    fn setup_shows_live_text_and_replaces_it_with_the_completed_transcript() {
         let locale = Locale::English;
         let (session, send) = Session::test_channel();
         let mut setup = Setup {
@@ -376,7 +388,7 @@ mod tests {
         };
         send.send(Update::Transcript("A partial.".into())).unwrap();
         setup.poll(locale);
-        assert!(setup.test_result.is_empty());
+        assert_eq!(setup.test_result, "A partial.");
         send.send(Update::Transcript("The completed test.".into()))
             .unwrap();
         send.send(Update::Done).unwrap();

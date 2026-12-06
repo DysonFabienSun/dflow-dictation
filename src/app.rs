@@ -240,7 +240,7 @@ impl Pane {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DictationPhase {
     Pending,
-    Live { quiet: bool },
+    Live { quiet: bool, live_text: bool },
     Finishing,
     Cleaning,
 }
@@ -350,25 +350,30 @@ impl App {
         if let Some(dictation) = &self.dictation {
             return match dictation.phase {
                 DictationPhase::Pending => ("", false),
-                DictationPhase::Live { quiet: true } => (
+                DictationPhase::Live { quiet: true, .. } => (
                     locale.text(
                         "Mic input is quiet · check /device or input gain",
                         "麦克风输入音量较低 · 请检查 /device 或提高输入音量",
                     ),
                     true,
                 ),
-                DictationPhase::Live { quiet: false }
-                    if dictation.gesture == SpaceGesture::Hold =>
-                {
-                    (
-                        locale.text(
-                            "● Recording · release Space to stop · Esc cancel",
-                            "● 正在录音 · 松开空格键停止 · Esc 取消",
-                        ),
-                        false,
-                    )
-                }
-                DictationPhase::Live { quiet: false }
+                DictationPhase::Live {
+                    live_text: false, ..
+                } => (
+                    locale.text(
+                        "Live text paused · audio is kept and will be transcribed when you stop",
+                        "实时文字已暂停 · 录音会保留，停止后转写",
+                    ),
+                    false,
+                ),
+                DictationPhase::Live { .. } if dictation.gesture == SpaceGesture::Hold => (
+                    locale.text(
+                        "● Recording · release Space to stop · Esc cancel",
+                        "● 正在录音 · 松开空格键停止 · Esc 取消",
+                    ),
+                    false,
+                ),
+                DictationPhase::Live { .. }
                     if matches!(dictation.gesture, SpaceGesture::Pressing(_)) =>
                 {
                     (
@@ -379,7 +384,7 @@ impl App {
                         false,
                     )
                 }
-                DictationPhase::Live { quiet: false } => (
+                DictationPhase::Live { .. } => (
                     locale.text(
                         "● Recording · Ctrl+Space stop · Esc cancel",
                         "● 正在录音 · Ctrl+Space 停止 · Esc 取消",
@@ -527,12 +532,23 @@ impl App {
             redraw = true;
             match update {
                 Update::Live if dictation.phase == DictationPhase::Pending => {
-                    dictation.phase = DictationPhase::Live { quiet: false };
+                    dictation.phase = DictationPhase::Live {
+                        quiet: false,
+                        live_text: true,
+                    };
                 }
-                Update::Live | Update::LiveText(_) => {}
+                Update::Live => {}
+                Update::LiveText(live) => {
+                    if let DictationPhase::Live { live_text, .. } = &mut dictation.phase {
+                        *live_text = live;
+                    }
+                }
                 Update::QuietInput(quiet) => {
-                    if matches!(dictation.phase, DictationPhase::Live { .. }) {
-                        dictation.phase = DictationPhase::Live { quiet };
+                    if let DictationPhase::Live {
+                        quiet: input_quiet, ..
+                    } = &mut dictation.phase
+                    {
+                        *input_quiet = quiet;
                     }
                 }
                 Update::Finishing => dictation.phase = DictationPhase::Finishing,
@@ -2598,7 +2614,10 @@ mod tests {
         app.dictation = Some(Dictation {
             session,
             gesture: SpaceGesture::Toggle,
-            phase: DictationPhase::Live { quiet: false },
+            phase: DictationPhase::Live {
+                quiet: false,
+                live_text: true,
+            },
             range: cursor..cursor,
         });
 
@@ -2632,6 +2651,36 @@ mod tests {
         assert_eq!(app.editor.text(), "Note:");
         assert_eq!(app.editor.underline(), None);
         assert!(notes.try_recv().is_err());
+    }
+
+    #[test]
+    fn quiet_input_takes_precedence_over_the_localized_paused_footer() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        let (session, send) = Session::test_channel();
+        app.dictation = Some(Dictation {
+            session,
+            gesture: SpaceGesture::Toggle,
+            phase: DictationPhase::Pending,
+            range: 0..0,
+        });
+        send.send(Update::Live).unwrap();
+        send.send(Update::LiveText(false)).unwrap();
+        app.tick();
+        app.locale = Locale::English;
+        assert_eq!(
+            app.status().0,
+            "Live text paused · audio is kept and will be transcribed when you stop"
+        );
+        app.locale = Locale::SimplifiedChinese;
+        assert_eq!(app.status().0, "实时文字已暂停 · 录音会保留，停止后转写");
+        send.send(Update::QuietInput(true)).unwrap();
+        app.tick();
+        assert!(app.status().0.contains("麦克风输入音量较低"));
+        send.send(Update::QuietInput(false)).unwrap();
+        send.send(Update::LiveText(true)).unwrap();
+        app.tick();
+        assert!(app.status().0.contains("Ctrl+Space"));
     }
 
     #[test]
