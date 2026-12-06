@@ -1,6 +1,6 @@
 # P2 — Long, robust dictation
 
-Status: ready
+Status: dropped
 Base: 65b1e98
 Created: 2026-12-06 · Approved: 2026-12-06
 
