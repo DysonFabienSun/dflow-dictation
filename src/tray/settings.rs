@@ -884,6 +884,83 @@ fn enable(hwnd: HWND, id: i32, enabled: bool) {
     unsafe { EnableWindow(GetDlgItem(hwnd, id), enabled.into()) };
 }
 
+fn add_combo_item(hwnd: HWND, id: i32, label: &str) {
+    unsafe { SendDlgItemMessageW(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM) };
+}
+
+fn set(hwnd: HWND, id: i32, text: &str) {
+    unsafe {
+        SetDlgItemTextW(hwnd, id, wide(text).as_ptr());
+    }
+}
+fn get(hwnd: HWND, id: i32) -> String {
+    let mut data = vec![0; 32768];
+    let len = unsafe { GetDlgItemTextW(hwnd, id, data.as_mut_ptr(), data.len() as i32) };
+    String::from_utf16_lossy(&data[..len as usize])
+}
+fn check(hwnd: HWND, id: i32, enabled: bool) {
+    unsafe {
+        SendDlgItemMessageW(hwnd, id, BM_SETCHECK, usize::from(enabled), 0);
+    }
+}
+fn checked(hwnd: HWND, id: i32) -> bool {
+    unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) != 0 }
+}
+
+fn read_startup() -> io::Result<Option<String>> {
+    let mut data = [0u16; 1024];
+    let mut size = size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(RUN_NAME).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    match status {
+        0 => Ok(Some(
+            String::from_utf16_lossy(&data[..size as usize / 2])
+                .trim_end_matches('\0')
+                .to_owned(),
+        )),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+fn write_startup(command: Option<&str>) -> io::Result<()> {
+    let (key, name) = (wide(RUN_KEY), wide(RUN_NAME));
+    let status = if let Some(command) = command {
+        let data = wide(command);
+        if data.len() > 261 {
+            return Err(io::Error::other(
+                "The executable path is too long for Windows startup.",
+            ));
+        }
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                size_of_val(data.as_slice()) as u32,
+            )
+        }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+    };
+    match status {
+        0 => Ok(()),
+        ERROR_FILE_NOT_FOUND if command.is_none() => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,82 +1043,5 @@ mod tests {
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "Interface language");
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
         unsafe { DestroyWindow(hwnd) };
-    }
-}
-
-fn add_combo_item(hwnd: HWND, id: i32, label: &str) {
-    unsafe { SendDlgItemMessageW(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM) };
-}
-
-fn set(hwnd: HWND, id: i32, text: &str) {
-    unsafe {
-        SetDlgItemTextW(hwnd, id, wide(text).as_ptr());
-    }
-}
-fn get(hwnd: HWND, id: i32) -> String {
-    let mut data = vec![0; 32768];
-    let len = unsafe { GetDlgItemTextW(hwnd, id, data.as_mut_ptr(), data.len() as i32) };
-    String::from_utf16_lossy(&data[..len as usize])
-}
-fn check(hwnd: HWND, id: i32, enabled: bool) {
-    unsafe {
-        SendDlgItemMessageW(hwnd, id, BM_SETCHECK, usize::from(enabled), 0);
-    }
-}
-fn checked(hwnd: HWND, id: i32) -> bool {
-    unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) != 0 }
-}
-
-fn read_startup() -> io::Result<Option<String>> {
-    let mut data = [0u16; 1024];
-    let mut size = size_of_val(&data) as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            wide(RUN_NAME).as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            data.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    match status {
-        0 => Ok(Some(
-            String::from_utf16_lossy(&data[..size as usize / 2])
-                .trim_end_matches('\0')
-                .to_owned(),
-        )),
-        ERROR_FILE_NOT_FOUND => Ok(None),
-        error => Err(io::Error::from_raw_os_error(error as i32)),
-    }
-}
-
-fn write_startup(command: Option<&str>) -> io::Result<()> {
-    let (key, name) = (wide(RUN_KEY), wide(RUN_NAME));
-    let status = if let Some(command) = command {
-        let data = wide(command);
-        if data.len() > 261 {
-            return Err(io::Error::other(
-                "The executable path is too long for Windows startup.",
-            ));
-        }
-        unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                data.as_ptr().cast(),
-                size_of_val(data.as_slice()) as u32,
-            )
-        }
-    } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
-    };
-    match status {
-        0 => Ok(()),
-        ERROR_FILE_NOT_FOUND if command.is_none() => Ok(()),
-        error => Err(io::Error::from_raw_os_error(error as i32)),
     }
 }

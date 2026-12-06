@@ -426,8 +426,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         return Ok(());
     }
     let class = wide("DFlowTrayWindow");
-    let icon_resource = 1usize as *const u16;
-    let tray_resource = 2usize as *const u16;
+    let icon_resource = std::ptr::without_provenance(1);
+    let tray_resource = std::ptr::without_provenance(2);
     let icon = unsafe { LoadIconW(instance(), icon_resource) };
     let mut tray_icon = SmallIcon::load(tray_resource);
     if tray_icon.0.is_null() {
@@ -2269,7 +2269,7 @@ mod tests {
                 let mut ink = (0..width)
                     .filter(|&x| (0..SHORTCUT_HEIGHT).any(|y| GetPixel(dc, x, y) != background));
                 let first = ink.next().unwrap();
-                let last = ink.last().unwrap();
+                let last = ink.next_back().unwrap();
                 assert!((first + last - width).abs() <= 4);
             }
             SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::CopyLast as isize);

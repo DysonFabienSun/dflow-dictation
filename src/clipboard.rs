@@ -23,6 +23,12 @@ pub enum ClipboardFeedback {
     Failed,
 }
 
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Clipboard {
     pub fn new() -> Self {
         let (write, notes) = mpsc::sync_channel(4);
