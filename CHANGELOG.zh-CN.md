@@ -2,6 +2,23 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v1.1.0"></a>
+
+## v1.1.0
+
+### 新功能
+
+- DFlow Scratchpad 新增 Markdown 便笺历史。按 **Ctrl+A** 保存快照并全选，使用 `/clear` 会先保存快照再清空便笺。用 `/history` 在文件资源管理器中打开带时间戳的快照。
+- 用 `/copy` 可复制整篇便笺。**Ctrl+C** 复制选中文字，未选中文字时复制整篇便笺。
+
+### 改进
+
+- 便笺支持滚轮滚动。拖动选取文字时，可滚动滚轮或把鼠标拖到便笺顶部或底部边缘，将选区扩大到当前视野之外。
+- 更新两款应用的 Windows 图标，修正 16 像素图标底边被裁切的问题。
+- DFlow Dictation 在 Windows 通知区域使用独立的深红色麦克风图标，方便辨认。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v1.0.0...v1.1.0)
+
 <a name="release-v1.0.0"></a>
 
 ## v1.0.0
