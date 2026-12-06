@@ -4,7 +4,6 @@ use crate::{
     clipboard::{Clipboard, ClipboardFeedback},
     config::{Config, ProxySettings, parse_proxy_url},
     editor::{BurstKind, Editor, Movement, note_rows},
-    history::{History, Operation},
     transcript::clean_text,
 };
 use crossterm::event::{
@@ -12,6 +11,7 @@ use crossterm::event::{
 };
 use dflow_scratchpad::{
     dictionary::Change,
+    history::{History, Operation},
     locale::{Language, Locale},
     setup::{self, NetworkCheck, NetworkTarget, Setup},
 };

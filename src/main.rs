@@ -1,7 +1,6 @@
 mod agent;
 mod app;
 mod cache;
-mod history;
 #[cfg(windows)]
 mod terminal_input;
 mod ui;

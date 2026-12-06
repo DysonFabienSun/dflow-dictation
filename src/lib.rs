@@ -5,6 +5,7 @@ pub mod codex;
 pub mod config;
 pub mod dictionary;
 pub mod editor;
+pub mod history;
 pub mod hotkey;
 pub mod locale;
 pub mod setup;
