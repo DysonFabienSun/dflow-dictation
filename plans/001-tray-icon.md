@@ -1,7 +1,7 @@
 # P1 — Separate tray icon for DFlow Dictation
 <!-- File plans/001-tray-icon.md; ID P1. IDs: DFDesign standards/ids.md. -->
 
-Status: review
+Status: done
 Base: 9769223
 Created: 2026-12-06 · Approved: 2026-12-06
 
@@ -72,3 +72,22 @@ Evidence is under `.scratch/2026-12-06-001/` in `tray.png`, `tray-after-explorer
 Summary: Resource 2 contains the approved tray artwork and resource 1 supplies the executable and window class icons. The tray retains the small app icon and class icon fallbacks. All acceptance checks passed. The source note lives in the ignored local AGENTS.md.
 
 ## Review
+
+### R1 — 2026-12-06
+Verdict: pass
+Reviewed: 9769223..d6f7e14
+Checks run:
+- `git status --short` → clean; `git log 9769223..HEAD` → 1b896aa (plan), 2813001 (S1), e739352 (S2), d6f7e14 (notes).
+- `git diff 9769223..HEAD -- src assets/tray.rc build.rs` → only `2 ICON "assets/dflow-dictation-tray.ico"`, one `rerun-if-changed` line, and `run()` loading resource 2 with fallback to `SmallIcon::load(1)`, then to the class icon. `WNDCLASSW.hIcon` is still resource 1. Matches Q1–Q3 and Q5.
+- `Get-FileHash assets\dflow-dictation-tray.ico` vs the art-library final → identical (Q4).
+- `cargo build --release --bin dflow-dictation` → finished, no warnings.
+- `cargo test` → 61 passed, 1 ignored (30+24+7), same as the baseline.
+- `ExtractIconEx(target\release\dflow-dictation.exe, -1)` → 2.
+- Playtest `D:\2. Library\.SYS\DFlow\dflow-dictation.exe` hash = `target\release\dflow-dictation.exe` hash; running as PID 19524 from the playtest folder.
+- Executor captures `.scratch/2026-12-06-001/tray.png` and `tray-after-explorer-restart.png`, matched against `final/dflow-dictation-tray-16.png` by exhaustive 16×16 search → mean absolute difference 0.05 per channel (pixel-identical apart from rounding), both before and after the Explorer restart. `explorer-icon.png` shows the unchanged mascot badge.
+- Not re-run: restarting Explorer, which would disrupt the owner's session. Judged from the executor's before/after captures above.
+Findings:
+- **R1-A** [note] S3: `AGENTS.md` is git-ignored (`.gitignore:5 /AGENTS.md`), so the tray-icon source note exists only in the local copy, and S3's `git diff AGENTS.md` check could not apply (planner miss, not an executor fault). Whether AGENTS.md should be tracked is the owner's call.
+- **R1-B** [note] Suggest a DFDesign `standards/patterns.md` row: "Separate notification-area icon (Rust/Win32)" → dflow `assets/tray.rc` (resource 2), `src/tray/tray.rs` `run()` / `SmallIcon`; note "exe and window icon stay resource 1; tray falls back to them".
+
+Owner, 2026-12-06: accepted. R1-A: keep AGENTS.md untracked (no change). R1-B: adopted, row added to DFDesign standards/patterns.md.
