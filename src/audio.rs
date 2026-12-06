@@ -2,7 +2,7 @@ use crate::{
     codex::{Codex, Transcriber, TranscriptionError, login_status},
     config::{Config, Settings},
     locale::Locale,
-    stream::{FRAME_SAMPLES, Notice, Recording, ResultOfRecording, SAMPLE_RATE},
+    stream::{FRAME_SAMPLES, Recording, ResultOfRecording, SAMPLE_RATE},
     transcript::clean_text,
 };
 use cpal::{
@@ -62,7 +62,6 @@ pub fn devices(locale: Locale) -> Result<Vec<InputDevice>, String> {
 #[derive(Debug)]
 pub enum Update {
     Live,
-    LiveText(bool),
     QuietInput(bool),
     Finishing,
     Transcript(String),
@@ -200,12 +199,8 @@ fn record(
         settings.clone(),
         locale,
         move || capture_state.load(Ordering::Acquire) == CANCELLED,
-        move |notice| {
-            let update = match notice {
-                Notice::LiveText(live) => Update::LiveText(live),
-                Notice::Transcript(text) => Update::Transcript(text),
-            };
-            send_update(&update_state, &stream_updates, update);
+        move |text| {
+            send_update(&update_state, &stream_updates, Update::Transcript(text));
         },
     );
     let mut pcm = PcmFrames::new(config.sample_rate);

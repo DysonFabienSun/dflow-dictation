@@ -133,8 +133,8 @@ impl NetworkCheck {
 
 pub fn cleanup_disclosure(locale: Locale) -> &'static str {
     locale.text(
-        "Each cleanup runs one GPT-6 Luna request and uses additional tokens from your ChatGPT plan’s Codex allowance. The amount varies with the transcript and vocabulary. Applicable credits or billing may apply.",
-        "每次整理会发起一次 GPT-6 Luna 请求，额外消耗 ChatGPT 套餐中 Codex 的 token 额度。用量取决于转写文本和词表，可能消耗积分或产生费用。",
+        "Off by default. Enable for polished formatting or uncommon abbreviations and terms. Each cleanup uses one GPT-6 Luna request from your ChatGPT plan’s Codex allowance. Usage varies with the transcript and vocabulary. Credits or billing may apply.",
+        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次整理会发起一次 GPT-6 Luna 请求，使用 ChatGPT 套餐中的 Codex 额度。用量取决于转写和词表，可能消耗积分或产生费用。",
     )
 }
 
@@ -323,7 +323,6 @@ impl Setup {
                     self.stopping = false;
                     self.test_result = error;
                 }
-                Update::LiveText(_) => {}
                 _ => {}
             }
         }

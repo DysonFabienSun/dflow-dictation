@@ -24,7 +24,7 @@ In **Dictation setup**, check the sign-in, select a microphone, and configure a 
 
 Before enabling dictation, use **Check ChatGPT availability** to check the connection to `chatgpt.com` and whether DFlow can find Codex CLI. **Check proxy** tests the entered address even when the proxy is off. Use **Test dictation** after enabling to verify account access.
 
-If the connection drops during dictation, live text pauses. DFlow keeps recording and transcribes the audio that needs recovery when you stop. Live text resumes once DFlow reconnects.
+If the connection drops during dictation, DFlow keeps recording. Text updates resume after reconnection, and DFlow transcribes the audio that still needs recovery when you stop.
 
 ### DFlow Dictation (`dflow-dictation.exe`)
 
@@ -66,7 +66,7 @@ The scratchpad's push-to-talk threshold defaults to one second. To shorten it, s
 
 Open **ChatGPT Voice Dictionary** in Dictation setup to view, add, or remove canonical words and phrases. These edits also affect dictation in ChatGPT. The service supplies the entry count and length limits.
 
-**Clean up after dictation** starts off. When enabled, DFlow sends the completed dictated span and account vocabulary to GPT-6 Luna through Codex App Server. The scratchpad keeps surrounding note text local and groups capture and cleanup into one undo step.
+**Clean up after dictation** is off by default. Enable it when polished punctuation and formatting matter, or when you dictate unusual abbreviations, names, or specialized terms. DFlow sends the completed transcript and your account vocabulary to GPT-6 Luna through Codex App Server. The scratchpad keeps surrounding note text local and groups capture and cleanup into one undo step.
 
 Each cleanup runs one GPT-6 Luna request and uses additional tokens from your ChatGPT plan’s Codex allowance. The amount varies with the transcript and vocabulary. Applicable credits or billing may apply. [Codex usage and billing](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 

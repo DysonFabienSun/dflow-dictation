@@ -97,7 +97,6 @@ struct Recording {
     can_stop: bool,
     listening: bool,
     quiet: bool,
-    live_text: bool,
     finishing: bool,
     cleaning: bool,
     cleanup_error: Option<String>,
@@ -256,15 +255,7 @@ impl Recording {
     }
 
     fn status(&self, locale: Locale) -> String {
-        if self.listening && !self.finishing && !self.quiet && !self.live_text {
-            return locale
-                .text(
-                    "Listening… · Live text paused, audio is kept",
-                    "正在录音… · 实时文字已暂停，录音已保留",
-                )
-                .into();
-        }
-        if (self.finishing || !self.quiet) && self.previewing() {
+        if self.previewing() {
             return self.transcript.clone();
         }
         let activity = if self.finishing {
@@ -1319,7 +1310,6 @@ impl App {
                 can_stop: false,
                 listening: false,
                 quiet: false,
-                live_text: true,
                 finishing: false,
                 cleaning: false,
                 cleanup_error: None,
@@ -1417,16 +1407,12 @@ impl App {
                     recording.quiet = quiet;
                     redraw = true;
                 }
-                Ok(Update::LiveText(live)) if !recording.finishing => {
-                    recording.live_text = live;
-                    redraw = true;
-                }
                 Ok(Update::Finishing) => {
                     self.hold = None;
                     recording.finishing = true;
                     redraw = true;
                 }
-                Ok(Update::Live | Update::LiveText(_) | Update::QuietInput(_)) => {}
+                Ok(Update::Live | Update::QuietInput(_)) => {}
                 Ok(Update::Transcript(text)) => {
                     if recording.transcript != text {
                         recording.transcript = text;
@@ -2502,7 +2488,6 @@ mod tests {
                 can_stop: false,
                 listening: false,
                 quiet: false,
-                live_text: true,
                 finishing: false,
                 cleaning: false,
                 cleanup_error: None,
@@ -2663,7 +2648,6 @@ mod tests {
             can_stop: false,
             listening: true,
             quiet: false,
-            live_text: true,
             finishing: false,
             cleaning: false,
             cleanup_error: None,
@@ -2675,25 +2659,6 @@ mod tests {
         );
         recording.transcript = "Meet Wednesday.".into();
         assert!(recording.previewing());
-        assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
-        recording.live_text = false;
-        assert!(recording.previewing());
-        assert_eq!(
-            recording.status(Locale::English),
-            "Listening… · Live text paused, audio is kept"
-        );
-        assert_eq!(
-            recording.status(Locale::SimplifiedChinese),
-            "正在录音… · 实时文字已暂停，录音已保留"
-        );
-        recording.quiet = true;
-        assert!(
-            recording
-                .status(Locale::English)
-                .contains("microphone is quiet")
-        );
-        recording.quiet = false;
-        recording.live_text = true;
         assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
         assert_eq!(
             recording
@@ -2811,7 +2776,6 @@ mod tests {
             can_stop: true,
             listening: true,
             quiet: false,
-            live_text: true,
             finishing: false,
             cleaning: false,
             cleanup_error: None,
@@ -2870,7 +2834,6 @@ mod tests {
                     can_stop: true,
                     listening: true,
                     quiet: false,
-                    live_text: true,
                     finishing: false,
                     cleaning: false,
                     cleanup_error: None,

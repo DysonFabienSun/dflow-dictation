@@ -31,11 +31,6 @@ impl Default for Timings {
     }
 }
 
-pub(crate) enum Notice {
-    LiveText(bool),
-    Transcript(String),
-}
-
 pub(crate) struct ResultOfRecording {
     pub transcript: StreamTranscript,
     pub failed: Vec<(usize, Vec<i16>)>,
@@ -58,7 +53,7 @@ impl Recording {
         settings: Settings,
         locale: Locale,
         cancelled: impl Fn() -> bool + Send + 'static,
-        notify: impl Fn(Notice) + Send + 'static,
+        notify: impl Fn(String) + Send + 'static,
     ) -> Self {
         Self::spawn(
             Service::new(settings, locale),
@@ -72,7 +67,7 @@ impl Recording {
         service: Service,
         timings: Timings,
         cancelled: impl Fn() -> bool + Send + 'static,
-        notify: impl Fn(Notice) + Send + 'static,
+        notify: impl Fn(String) + Send + 'static,
     ) -> Self {
         let (input, receive) = mpsc::channel();
         let send = input.clone();
@@ -213,7 +208,6 @@ struct Manager {
     stopping: bool,
     error: Option<String>,
     retries: usize,
-    live_text: Option<bool>,
     published_text: String,
     transcript_changed: bool,
 }
@@ -229,7 +223,6 @@ impl Manager {
             stopping: false,
             error: None,
             retries: 0,
-            live_text: None,
             published_text: String::new(),
             transcript_changed: false,
         };
@@ -370,23 +363,12 @@ impl Manager {
         }
     }
 
-    fn publish(&mut self, notify: &impl Fn(Notice)) {
-        if !self.stopping {
-            let live = self.segments.iter().any(|segment| {
-                matches!(
-                    segment.state,
-                    State::Open | State::Closing { started: true, .. }
-                )
-            });
-            if self.live_text.replace(live) != Some(live) {
-                notify(Notice::LiveText(live));
-            }
-        }
+    fn publish(&mut self, notify: &impl Fn(String)) {
         if std::mem::take(&mut self.transcript_changed) {
             let text = self.transcript.text();
             if self.published_text != text {
                 self.published_text = text.clone();
-                notify(Notice::Transcript(text));
+                notify(text);
             }
         }
     }
@@ -498,7 +480,7 @@ mod tests {
         );
     }
 
-    fn start_recording(service: Service) -> (Recording, Receiver<Notice>, Arc<AtomicBool>) {
+    fn start_recording(service: Service) -> (Recording, Receiver<String>, Arc<AtomicBool>) {
         let (updates, received) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&cancelled);
@@ -518,17 +500,10 @@ mod tests {
         (recording, received, cancelled)
     }
 
-    fn next(received: &Receiver<Notice>) -> Notice {
-        let notice = received.recv_timeout(Duration::from_secs(3)).unwrap();
-        if let Notice::Transcript(text) = &notice {
-            assert!(!text.contains(TOKEN));
-        }
-        notice
-    }
-
-    fn started(received: &Receiver<Notice>) {
-        assert!(matches!(next(received), Notice::LiveText(false)));
-        assert!(matches!(next(received), Notice::LiveText(true)));
+    fn next(received: &Receiver<String>) -> String {
+        let text = received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!text.contains(TOKEN));
+        text
     }
 
     #[test]
@@ -550,22 +525,20 @@ mod tests {
             close(&mut second);
         });
         let (recording, updates, _) = start_recording(service);
-        started(&updates);
         recording.audio(vec![1; FRAME_SAMPLES]);
-        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "First"));
-        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "First words"));
+        assert_eq!(next(&updates), "First");
+        assert_eq!(next(&updates), "First words");
         wait_for_second
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
         recording.audio(vec![2; FRAME_SAMPLES]);
         // The closing socket can deliver its final before or after the new socket.
         loop {
-            match next(&updates) {
-                Notice::Transcript(text) if text.ends_with("Second.") => break,
-                Notice::Transcript(text) => assert_eq!(text, "First words."),
-                Notice::LiveText(true) => {}
-                Notice::LiveText(false) => panic!("live text paused during rotation"),
+            let text = next(&updates);
+            if text.ends_with("Second.") {
+                break;
             }
+            assert_eq!(text, "First words.");
         }
         recording.stop();
         let result = recording.join().unwrap().unwrap();
@@ -576,24 +549,26 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_pauses_live_text_then_reconnects_and_keeps_failed_audio() {
+    fn a_drop_reconnects_and_keeps_failed_audio() {
         let (server, _directory, service) = fixture();
+        let (second_started, wait_for_second) = mpsc::channel();
         let fixture = thread::spawn(move || {
             let mut first = accept(&server, "1");
             assert_eq!(read(&mut first)["type"], "audio.append");
             drop(first);
             let mut second = accept(&server, "2");
+            second_started.send(()).unwrap();
             assert_eq!(read(&mut second)["type"], "audio.append");
             transcript(&mut second, "transcript.final", 1, TOKEN);
             close(&mut second);
         });
         let (recording, updates, _) = start_recording(service);
-        started(&updates);
         recording.audio(vec![123; FRAME_SAMPLES]);
-        assert!(matches!(next(&updates), Notice::LiveText(false)));
+        wait_for_second
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
         recording.audio(vec![8; FRAME_SAMPLES]);
-        assert!(matches!(next(&updates), Notice::LiveText(true)));
-        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "[redacted]"));
+        assert_eq!(next(&updates), "[redacted]");
         assert!(!recording.is_finished());
         recording.stop();
         let result = recording.join().unwrap().unwrap();
@@ -611,9 +586,8 @@ mod tests {
             close(&mut socket);
         });
         let (recording, updates, _) = start_recording(service);
-        started(&updates);
         recording.audio(vec![1; FRAME_SAMPLES]);
-        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "Partial"));
+        assert_eq!(next(&updates), "Partial");
         recording.stop();
         let result = recording.join().unwrap().unwrap();
         assert_eq!(result.failed, vec![(0, vec![1; FRAME_SAMPLES])]);
@@ -624,8 +598,10 @@ mod tests {
     #[test]
     fn cancel_stops_socket_without_session_close_or_later_updates() {
         let (server, _directory, service) = fixture();
+        let (started, wait_for_start) = mpsc::channel();
         let fixture = thread::spawn(move || {
             let mut socket = accept(&server, "1");
+            started.send(()).unwrap();
             assert!(matches!(
                 socket.read(),
                 Err(tungstenite::Error::Protocol(
@@ -634,7 +610,7 @@ mod tests {
             ));
         });
         let (recording, updates, cancelled) = start_recording(service);
-        started(&updates);
+        wait_for_start.recv_timeout(Duration::from_secs(3)).unwrap();
         cancelled.store(true, Ordering::Release);
         assert!(recording.join().unwrap().is_none());
         assert!(matches!(
