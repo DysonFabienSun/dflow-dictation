@@ -1,6 +1,6 @@
 # P3 — Streaming dictation
 
-Status: ready
+Status: in progress
 Base: 5b66918
 Branch: `p3-streaming-dictation` (created from `main` at Base; all P3 commits go here, not on `main`)
 Created: 2026-12-06 · Approved: 2026-12-06
@@ -100,7 +100,7 @@ Verified at Base `5b66918`.
 - Unrelated TOML keys and the settings schema are unchanged; there are no new settings.
 
 ## Steps
-- [ ] S1 Protocol and transcript assembly, pure (Q7): add a `src/stream/` module with outgoing message builders (`session.start` per Q2/Q5, `audio.append`, `session.close`), serde parsing of incoming events (unknown types tolerated), and a `StreamTranscript` that applies events per Q7. Unit tests:
+- [x] S1 Protocol and transcript assembly, pure (Q7): add a `src/stream/` module with outgoing message builders (`session.start` per Q2/Q5, `audio.append`, `session.close`), serde parsing of incoming events (unknown types tolerated), and a `StreamTranscript` that applies events per Q7. Unit tests:
   - revisions are applied and lower revisions ignored;
   - a final replaces a partial;
   - utterance order is kept;
@@ -109,13 +109,13 @@ Verified at Base `5b66918`.
   - `session.updated` noise is ignored.
 
   Check: `cargo test --lib stream` passes.
-- [ ] S2 Connection and tunnel (Q3, Q4): `tungstenite` dependency; a connect function taking an endpoint URL (production `wss://chatgpt.com/backend-api/dictation/stream`; tests use `ws://127.0.0.1:<port>`) plus `ProxySettings`. Add direct, `http` CONNECT, `https` CONNECT and `socks5` tunnels. Map handshake statuses (401, 403, 429, other) to the existing `codex.rs` texts, without the token. Tests:
+- [x] S2 Connection and tunnel (Q3, Q4): `tungstenite` dependency; a connect function taking an endpoint URL (production `wss://chatgpt.com/backend-api/dictation/stream`; tests use `ws://127.0.0.1:<port>`) plus `ProxySettings`. Add direct, `http` CONNECT, `https` CONNECT and `socks5` tunnels. Map handshake statuses (401, 403, 429, other) to the existing `codex.rs` texts, without the token. Tests:
   - a local fake HTTP CONNECT proxy and a fake SOCKS5 proxy each relay to a local fake WebSocket server that checks the subprotocols and returns `session.started`;
   - a 401 handshake maps to the login message;
   - no error string contains the token (assert on a sentinel token).
 
   Check: `cargo test --lib stream` passes.
-- [ ] S3 Segment manager (Q5, Q6, Q8): a worker that owns segments, takes 24 kHz PCM16 frames from capture over an unbounded channel, sends them to the open segment, applies events, rotates, reconnects with backoff, keeps and frees audio, emits `Update::Transcript` and `Update::LiveText`, and on stop closes segments and returns the list of failed segments with their audio. Drive it with a fake server, using injectable timings (rotation thresholds, backoff, close timeout) so tests run fast:
+- [x] S3 Segment manager (Q5, Q6, Q8): a worker that owns segments, takes 24 kHz PCM16 frames from capture over an unbounded channel, sends them to the open segment, applies events, rotates, reconnects with backoff, keeps and frees audio, emits `Update::Transcript` and `Update::LiveText`, and on stop closes segments and returns the list of failed segments with their audio. Drive it with a fake server, using injectable timings (rotation thresholds, backoff, close timeout) so tests run fast:
   - (a) live segments produce growing `Transcript` updates;
   - (b) `session.stop_requested` rotates, and text from both segments is kept in order;
   - (c) a server drop mid-recording gives `LiveText(false)`, then reconnects and gives `LiveText(true)`; the dropped segment is reported failed with its audio;
@@ -123,15 +123,15 @@ Verified at Base `5b66918`.
   - (e) cancel sends nothing further and sends no `session.close`.
 
   Check: `cargo test --lib stream` passes.
-- [ ] S4 Wire into `Session` (Q1, Q6 recovery): `record()` keeps device setup, capture, `InputMonitor` and `stream_failed`, downsamples to 24 kHz and feeds the segment manager. On stop it runs recovery for failed segments through `request_transcript` with retries (fake `Transcriber` in tests), then `complete_recording`. Remove the cap, `Chunker`, `upload`, `transcribe_chunk`, `transcript::Transcript` and their tests; keep the slot/cancellation test. Tests:
+- [x] S4 Wire into `Session` (Q1, Q6 recovery): `record()` keeps device setup, capture, `InputMonitor` and `stream_failed`, downsamples to 24 kHz and feeds the segment manager. On stop it runs recovery for failed segments through `request_transcript` with retries (fake `Transcriber` in tests), then `complete_recording`. Remove the cap, `Chunker`, `upload`, `transcribe_chunk`, `transcript::Transcript` and their tests; keep the slot/cancellation test. Tests:
   - a failed segment's audio is recovered as a 16 kHz WAV whose duration matches the kept audio, and its text lands in its slot;
   - a retryable `/transcribe` failure is retried, while 401 is not;
   - if recovery fails, `Update::Failed` carries the error, and the earlier `Transcript` update still holds the other segments' text.
 
   Check: `cargo test` passes; `rg -n "from_secs\(300|Chunker|fn upload|has_tail" src` finds nothing.
-- [ ] S5 Live-text-paused UI (Q8): handle `Update::LiveText` in `app.rs` (`DictationPhase::Live` gains `live_text: bool`), `tray.rs` (`Recording.live_text`) and `setup.rs` (ignore it). Add footer and status strings, with tests for both strings and for the quiet warning taking precedence. Check: `cargo test` passes.
-- [ ] S6 Move history into the library (Q10): no behaviour change. Check: `cargo test` passes and the existing `app.rs` history tests pass unchanged.
-- [ ] S7 Tray history and failure handling (Q9, Q10). Tray tests in the existing windowed harness, with `app.path` in a temp dir:
+- [x] S5 Live-text-paused UI (Q8): handle `Update::LiveText` in `app.rs` (`DictationPhase::Live` gains `live_text: bool`), `tray.rs` (`Recording.live_text`) and `setup.rs` (ignore it). Add footer and status strings, with tests for both strings and for the quiet warning taking precedence. Check: `cargo test` passes.
+- [x] S6 Move history into the library (Q10): no behaviour change. Check: `cargo test` passes and the existing `app.rs` history tests pass unchanged.
+- [x] S7 Tray history and failure handling (Q9, Q10). Tray tests in the existing windowed harness, with `app.path` in a temp dir:
   - Cleaned → 1 history file with the cleaned text;
   - Failed with partial → 1 file, a clipboard copy requested with the partial, `status_until` about 6 s out, and the EN hint in the pill;
   - `ClipboardFeedback::Failed` → the copy-failed line;
@@ -139,16 +139,16 @@ Verified at Base `5b66918`.
   - Failed with empty text → no file.
 
   Check: `cargo test --bin dflow-dictation` passes; `rg -n "available from the tray menu" src` finds nothing.
-- [ ] S8 Docs (Q12): update README and AGENTS.md. Check: `rg -n -i "shorter dictation|5 min|five min" README.md AGENTS.md` finds nothing relevant; the README says audio streams and may be kept by the service.
+- [x] S8 Docs (Q12): update README and AGENTS.md. Check: `rg -n -i "shorter dictation|5 min|five min" README.md AGENTS.md` finds nothing relevant; the README says audio streams and may be kept by the service.
 - [ ] S9 Build, playtest and live verification: `cargo build --release`, then replace both playtest executables per AGENTS.md. Run one short opt-in live dictation through the tray and record the timings in Execution notes. Check: the playtest executable timestamps match the build.
 
 ## Acceptance checks
-- [ ] `cargo test` → all pass, including the new `stream` tests (fake server, fake proxies), the recovery tests and the tray tests.
+- [x] `cargo test` → all pass, including the new `stream` tests (fake server, fake proxies), the recovery tests and the tray tests.
 - [ ] `cargo clippy --all-targets -- -D warnings` → clean.
-- [ ] `rg -n "from_secs\(300|Chunker|keep up|跟不上|has_tail|available from the tray menu" src` → no matches.
-- [ ] A sentinel-token test proves no error or update text contains the token.
-- [ ] One backend (Q13): `rg -n "dictation/stream|tungstenite|openai-bearer" src` → matches only under `src/stream/` (and `Cargo.toml` for the dependency); `rg -n "Session::(start|start_from_config|test_dictation)" src/app.rs src/tray src/setup.rs` → still the three call sites, none of which builds its own connection.
-- [ ] `git branch --show-current` → `p3-streaming-dictation`; `main` is unchanged from Base.
+- [x] `rg -n "from_secs\(300|Chunker|keep up|跟不上|has_tail|available from the tray menu" src` → no matches.
+- [x] A sentinel-token test proves no error or update text contains the token.
+- [x] One backend (Q13): `rg -n "dictation/stream|tungstenite|openai-bearer" src` → matches only under `src/stream/` (and `Cargo.toml` for the dependency); `rg -n "Session::(start|start_from_config|test_dictation)" src/app.rs src/tray src/setup.rs` → still the three call sites, none of which builds its own connection.
+- [x] `git branch --show-current` → `p3-streaming-dictation`; `main` is unchanged from Base.
 - [ ] Manual, owner, DFlow Dictation playtest, English UI, through the configured proxy: speak normally for about 30 s. Words appear in the pill while speaking, roughly a second behind. After Stop & Copy the text is on the clipboard within about 2 s (plus cleanup if enabled), and a new `history/*.md` file holds it.
 - [ ] Manual, owner, DFlow Dictation: dictate for **6–7 minutes**. Text keeps appearing past 5:00 (segment rotation), and the final text covers the whole recording with no gap or duplicated sentence around the rotation.
 - [ ] Manual, owner, DFlow Dictation: about 20 s in, disable the proxy for about 20 s while speaking, then re-enable it.
@@ -165,5 +165,28 @@ Verified at Base `5b66918`.
 - Incremental history saves during a recording; history pruning; a tray item to open history.
 
 ## Execution notes
+Baseline: 9bd586f (2026-12-06), clean worktree. HEAD differs from Base only by the P3 plan and index commit. Local main is 5b66918. cargo test: 61 passed, one fixture ignored.
+
+
+- S1: 778b252. cargo test --lib stream: 4 passed.
+
+- S2: b8a4327. cargo test --offline --lib stream: 6 passed, including the two proxy relays and sanitized 401 handshake.
+
+- S3: 2b06526. cargo test --offline --lib stream: 10 passed, including live revisions, stop-requested rotation, drop and reconnect, missing final, and cancellation. The production entry point is wired in S4.
+
+- S4: 5125fb9. cargo test --offline: 69 passed, one fixture ignored. Old pipeline search returned no matches. The rotation fixture accepts either cross-socket final-arrival order and checks the assembled order.
+
+- S5: 6de309b. cargo test --offline: 70 passed, one fixture ignored. Setup now displays its latest transcript while recording to meet the setup acceptance check. The shared setup regression test verifies live and final text.
+
+- S6: 89a18f8. cargo test --offline: 70 passed, one fixture ignored, including the unchanged scratchpad history checks.
+
+- S7: 12e1483. cargo test --offline --bin dflow-dictation: 8 passed. The obsolete partial-transcript hint is absent. Kept Stop & Copy available when the pause or quiet notice replaces an existing preview.
+
+- S8: 79ae7d6. README and local AGENTS.md document streaming, retention, and recovery. The obsolete wording search returned no matches. AGENTS.md is intentionally Git-ignored.
+
+- S9 (build and deployment): cargo build --offline --release --locked passed. Both playtest executables match the release outputs by SHA-256 and UTC timestamp. dflow.exe: 2026-12-06T10:27:30.5348030Z. dflow-dictation.exe: 2026-12-06T10:27:24.7614344Z. Closed the verified old tray process using the authorized fallback and relaunched the updated tray. The short opt-in live run and timings are pending.
+- Acceptance: cargo test --locked --quiet passed (71 passed, one fixture ignored). The obsolete-code search returned no matches. The sentinel tests checked both sanitized handshake errors and streaming transcript updates. Streaming transport references are all in src/stream/; the three UI entry points still call Session. The branch is p3-streaming-dictation and main remains at 5b66918.
+- Acceptance: strict Clippy reports pre-existing lints for Clipboard::new, two Win32 icon resource identifiers, a tray test iterator, and the tray settings test-module location. All are present at 5b66918. The diagnostic rerun with just those four lint categories allowed passed.
+- Blocked: Awaiting the owner’s decision on fixing baseline Clippy warnings and the owner’s opt-in live dictation results. S9 and all owner acceptance boxes remain open.
 
 ## Review
