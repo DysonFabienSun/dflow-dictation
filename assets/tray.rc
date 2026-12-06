@@ -1,6 +1,7 @@
 #include <windows.h>
 
 1 ICON "assets/dflow-dictation.ico"
+2 ICON "assets/dflow-dictation-tray.ico"
 
 100 DIALOGEX 0, 0, 310, 358
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
