@@ -1,6 +1,6 @@
 # P3 — Streaming dictation
 
-Status: in progress
+Status: done
 Base: 5b66918
 Branch: `p3-streaming-dictation` (created from `main` at Base; all P3 commits go here, not on `main`)
 Created: 2026-12-06 · Approved: 2026-12-06
@@ -200,3 +200,46 @@ Baseline: 9bd586f (2026-12-06), clean worktree. HEAD differs from Base only by t
 `cargo test --offline --locked --quiet` passed (72 passed, one ignored fixture). The source searches confirmed the retired pipeline remains absent, the three entry points still use the shared Session, and the transport stays within the library. The branch is `p3-streaming-dictation` and main remains at `5b66918`. Both playtest executables were rebuilt with `cargo build --offline --release --locked`, copied, and verified against the release outputs by SHA-256 and UTC timestamp. The tray was relaunched. Extended live acceptance scenarios remain owner checks.
 
 ## Review
+### R1 — 2026-12-06
+Verdict: pass. The code matches the Decisions as revised by the owner. The owner's manual scenarios are still open; see the checks below.
+Reviewed: 5b66918..4155934 (branch `p3-streaming-dictation`; worktree clean, nothing uncommitted)
+Checks run:
+- `cargo test --offline --locked` → 71 passed, 0 failed, 1 ignored (the intended `cleanup::tests::fake_app_server` stdio fixture).
+- `git grep -n -E "from_secs\(300|Chunker|keep up|跟不上|has_tail|available from the tray menu" -- src` → no matches.
+- `git grep -E "dictation/stream|tungstenite|openai-bearer" -- src Cargo.toml` → only `Cargo.toml` and `src/stream/{connection,recording,socket}.rs` (Q13 holds).
+- `git grep -E "Session::(start|start_from_config|test_dictation)" -- src/app.rs src/tray src/setup.rs` → `app.rs:893`, `tray.rs:1308`, `setup.rs:235`, as before; none builds a connection (Q13 holds).
+- `git branch --show-current` → `p3-streaming-dictation`; `git rev-parse --short main` → `5b66918` (main unchanged).
+- Sentinel-token coverage: `connection.rs` `handshake_401_uses_a_static_message_and_discards_the_response_body` and `recording.rs` `next()` assert the token is absent from errors and updates → pass (in the 71).
+- `cargo clippy --offline --locked --all-targets -- -D warnings` → **fails** on 4 lints. `git blame` and the diff show all four predate Base (`clipboard.rs:27`, `tray.rs:429-430` from `e739352`/`8b89caa`, `tray.rs:2272` from `01f2278`, `tray/settings.rs:888` unchanged). Plain `cargo clippy --all-targets` reports no warning in code added by this branch. See R1-C.
+- Cleanup change: the code default was already off (`config.rs:46`, `:405`, unchanged). The playtest `config/dflow.toml` has `cleanup = false`. README/README.zh-CN and the setup hint describe it as off by default and opt-in → consistent.
+- Owner revision `3290595` (no "Live text paused" state; keep the last preview during reconnects): verified. `Update::LiveText` and its strings are gone from `app.rs`, `tray.rs`, `setup.rs` and `stream/`, and the reconnect test now asserts reconnection and kept audio without a pause notice.
+- Not run here (owner, microphone needed): the 30 s tray scenario (owner reported fast first words and Stop & Copy, qualitatively), 6–7 min rotation, proxy-outage recovery, terminal mid-note insertion and undo, setup Test dictation.
+- UI inspection: no screenshots. P3 changes only status text, notice timing and the setup live preview, which the tray and setup tests cover; there is no layout or theme change to compare.
+Findings:
+- **R1-A** [should] `src/stream/mod.rs:157` `has_unfinished_utterances` counts every utterance without a `transcript.final`, including ones that only got `speech.started` (for example a cough or a click that triggers server VAD but yields no text). One such utterance makes `recording.rs:344` mark the whole segment failed. Stop then re-transcribes up to 285 s of audio through `/transcribe`, replacing good streamed text and slowing Stop. It's not known whether the server sends an empty `transcript.final` in that case. Expected: either treat an utterance that never produced text as finished when the session closes, or confirm the server behaviour with a short noise-only probe and record it.
+- **R1-B** [should] `src/audio.rs:253` recovery uses `Codex::new`, whose client timeout is still 35 s (`codex.rs:167`), sized for 7 s clips. A failed segment can now hold up to 285 s of audio (about 9 MB as a 16 kHz WAV) and goes through the proxy. It can time out on all 3 attempts and end in `Update::Failed`, keeping only the streamed partial. Expected: a recovery timeout scaled to the upload (for example 120 s, or proportional to duration), with a test that the recovery client is built with it.
+- **R1-C** [should] The strict Clippy acceptance check can't pass because of the 4 pre-existing lints listed above. This branch introduces none. Owner's call: waive for P3, or a one-commit follow-up (`impl Default for Clipboard`, `std::ptr::without_provenance` for the two icon IDs, `next_back()` at `tray.rs:2272`, move the item above the test module in `tray/settings.rs`).
+- **R1-D** [should] The plan text is stale after the owner revision: Decision Q8, step S5 and the third and fourth manual checks still describe the "Live text paused" pill and footer. Expected: mark Q8 superseded by the owner (2026-12-06, `3290595`: keep the normal recording status and the last preview during a reconnect), and reword the outage checks to "live text resumes after reconnect; sentences spoken during the outage appear after Stop".
+- **R1-E** [note] During a long outage each failed reconnect attempt leaves a short failed segment (backoff up to 8 s plus the 10 s connect timeout). At Stop each one gets its own `/transcribe` request, so Stop is slow and each piece loses context. A follow-up could merge adjacent failed segments (up to 285 s) before recovery.
+- **R1-F** [note] `Transcriber::transcribe_with_retry` (`codex.rs:136`) doesn't retry; it only classifies errors, and the retry loop is in `audio.rs:366`. Rename it (for example `transcribe_classified`) so it doesn't suggest a second retry layer.
+- **R1-G** [note] `AGENTS.md` is git-ignored (`.gitignore:5`), so the S8 Transcription-section update exists only in this working copy and isn't versioned with the code it describes. Owner's call whether that's intended.
+
+### R2 — 2026-12-06
+Verdict: pass (accepted by the owner, 2026-12-06). All four R1 `should` findings are fixed and verified; the three notes are recorded as follow-ups. The owner's live scenarios are still open.
+Reviewed: 4155934..a9034b7 (worktree: only this review's plan and index edits are uncommitted)
+Checks run:
+- `cargo test --offline --locked --quiet` → 72 passed (39 lib, 25 `dflow`, 8 `dflow-dictation`), 0 failed, 1 ignored (the `fake_app_server` fixture).
+- `cargo clippy --offline --locked --all-targets -- -D warnings` → passes, no warnings.
+- `git diff 4155934..HEAD -- src/tray/settings.rs`: 73 lines added, 73 removed, identical as sets → a pure move of the item above the test module, no behaviour change.
+- `git grep -nE "Chunker|MAX_RECORDING|Live text paused|LiveText" -- src` → no matches.
+- `git rev-parse --short main` → `5b66918` (main unchanged).
+- Playtest: `dflow.exe` and `dflow-dictation.exe` match `target/release` by SHA-256. They were built at 10:46Z, after the last code commit (`01f70d5`, 10:44Z).
+Earlier findings:
+- R1-A [should] fixed (c118d53). `stream/mod.rs` now tracks `had_partial_text`, and `has_unfinished_utterances` counts only utterances that had non-empty partial text and no final. An utterance with only speech events or a blank partial no longer fails its segment. The rotation fixture adds a blank "click" utterance next to finalized text and still assembles without recovery. `stream_keeps_latest_revision_and_prefers_the_final` still asserts that a non-empty partial without a final is unfinished. Verified by the test run above.
+- R1-B [should] fixed (c6639b7). `RECOVERY_TIMEOUT` is 120 s in `codex.rs`, passed through `Codex::with_client_builder`. `recovery_client_allows_two_minutes_for_the_upload_and_response` asserts the value. The streaming socket's own timeouts are unchanged.
+- R1-C [should] fixed (01f70d5): `impl Default for Clipboard`, `std::ptr::without_provenance` for the icon IDs, `next_back()` in the tray test, and the `settings.rs` move. Verified by strict Clippy above.
+- R1-D [should] fixed (d437051). Q8 is marked superseded by the owner revision (`3290595`), and no "paused" wording remains outside the R1 text that quotes it.
+- R1-E, R1-F [note] → index Ideas F3, F4.
+- R1-G [note] still the owner's call (`AGENTS.md` is git-ignored).
+Findings:
+- **R2-A** [note] Execution notes line 190 still says "Blocked: The strict Clippy check … are open". Clippy now passes; only the owner's live scenarios remain. Reword it when the owner checks are recorded.
