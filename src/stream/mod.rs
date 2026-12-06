@@ -261,3 +261,4 @@ mod tests {
         assert!(text.text().is_empty());
     }
 }
+mod connection;

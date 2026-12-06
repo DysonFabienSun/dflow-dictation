@@ -179,6 +179,47 @@ pub(crate) fn client(
     Ok(client)
 }
 
+pub(crate) fn connection_error(proxied: bool, locale: Locale) -> &'static str {
+    if proxied {
+        locale.text(
+            "Could not reach Codex transcription. Check /proxy and your connection.",
+            "无法连接 ChatGPT 转写服务，请检查网络连接和代理设置",
+        )
+    } else {
+        locale.text(
+            "Could not reach Codex transcription. Check your connection.",
+            "无法连接 ChatGPT 转写服务，请检查网络连接",
+        )
+    }
+}
+
+pub(crate) fn http_error(status: u16, locale: Locale) -> String {
+    match status {
+        401 => locale
+            .text(
+                "Codex rejected the login. Run codex login and try again.",
+                "登录信息无效，请运行 codex login 后重试",
+            )
+            .into(),
+        403 => locale
+            .text(
+                "Codex denied transcription. Check ChatGPT access and your connection.",
+                "转写请求被拒绝，请检查 ChatGPT 访问权限和网络连接",
+            )
+            .into(),
+        429 => locale
+            .text(
+                "Codex transcription is rate limited. Try again in a moment.",
+                "转写请求过于频繁，请稍后重试",
+            )
+            .into(),
+        _ => match locale {
+            Locale::English => format!("Codex transcription failed (HTTP {status})."),
+            Locale::SimplifiedChinese => format!("转写失败（HTTP {status}）"),
+        },
+    }
+}
+
 impl Transcriber for Codex {
     fn transcribe(&mut self, wav: Vec<u8>) -> Result<String, String> {
         let locale = self.locale;
@@ -205,50 +246,13 @@ impl Transcriber for Codex {
                     "Codex transcription timed out. Try again.",
                     "转写请求超时，请重试",
                 )
-            } else if self.settings.proxy.enabled {
-                locale.text(
-                    "Could not reach Codex transcription. Check /proxy and your connection.",
-                    "无法连接 ChatGPT 转写服务，请检查网络连接和代理设置",
-                )
             } else {
-                locale.text(
-                    "Could not reach Codex transcription. Check your connection.",
-                    "无法连接 ChatGPT 转写服务，请检查网络连接",
-                )
+                connection_error(self.settings.proxy.enabled, locale)
             }
         })?;
-        match response.status().as_u16() {
-            200 => {}
-            401 => {
-                return Err(locale
-                    .text(
-                        "Codex rejected the login. Run codex login and try again.",
-                        "登录信息无效，请运行 codex login 后重试",
-                    )
-                    .into());
-            }
-            403 => {
-                return Err(locale
-                    .text(
-                        "Codex denied transcription. Check ChatGPT access and your connection.",
-                        "转写请求被拒绝，请检查 ChatGPT 访问权限和网络连接",
-                    )
-                    .into());
-            }
-            429 => {
-                return Err(locale
-                    .text(
-                        "Codex transcription is rate limited. Try again in a moment.",
-                        "转写请求过于频繁，请稍后重试",
-                    )
-                    .into());
-            }
-            status => {
-                return Err(match locale {
-                    Locale::English => format!("Codex transcription failed (HTTP {status})."),
-                    Locale::SimplifiedChinese => format!("转写失败（HTTP {status}）"),
-                });
-            }
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(http_error(status, locale));
         }
         let result: Value = serde_json::from_reader(response.take(1024 * 1024)).map_err(|_| {
             locale.text(
