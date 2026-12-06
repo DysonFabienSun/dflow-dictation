@@ -3,6 +3,7 @@ use dflow_scratchpad::{
     audio::{Session, Update},
     clipboard::{Clipboard, ClipboardFeedback},
     config::Config,
+    history::{History, Operation},
     hotkey::Hotkey,
     locale::Locale,
 };
@@ -10,7 +11,7 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
     sync::mpsc::TryRecvError,
@@ -43,6 +44,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const CANCEL_WINDOW: Duration = Duration::from_secs(2);
 const ABORT_HOLD: Duration = Duration::from_millis(750);
 const COMPLETED_PREVIEW_TIME: Duration = Duration::from_secs(3);
+const FAILURE_NOTICE_TIME: Duration = Duration::from_secs(6);
+const HISTORY_NOTICE_TIME: Duration = Duration::from_secs(3);
 const LAUNCH_PREVIEW_TIME: Duration = Duration::from_secs(7);
 const PREVIEW_LINES: usize = 3;
 const PREVIEW_SIDE_PADDING: i32 = 12;
@@ -117,6 +120,7 @@ enum CopyOrigin {
     Manual,
     BeforeCleanup,
     Final(u64),
+    Partial(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +240,7 @@ impl Recording {
     }
 
     fn previewing(&self) -> bool {
-        (self.finishing || (self.live_text && !self.quiet)) && !self.transcript.trim().is_empty()
+        !self.transcript.trim().is_empty()
     }
 
     fn preview_badge(&self) -> PreviewBadge {
@@ -252,9 +256,6 @@ impl Recording {
     }
 
     fn status(&self, locale: Locale) -> String {
-        if self.previewing() {
-            return self.transcript.clone();
-        }
         if self.listening && !self.finishing && !self.quiet && !self.live_text {
             return locale
                 .text(
@@ -262,6 +263,9 @@ impl Recording {
                     "正在录音… · 实时文字已暂停，录音已保留",
                 )
                 .into();
+        }
+        if (self.finishing || !self.quiet) && self.previewing() {
+            return self.transcript.clone();
         }
         let activity = if self.finishing {
             locale.text("Transcribing…", "正在转写…")
@@ -337,6 +341,8 @@ struct App {
     pill_font: Option<(i32, HFONT)>,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
+    history: History,
+    history_pending: usize,
     binding: Option<Binding>,
     recording: Option<Recording>,
     hold: Option<DictationHold>,
@@ -344,6 +350,7 @@ struct App {
     recording_id: u64,
     completed_preview: Option<PreviewBadge>,
     status_until: Option<Instant>,
+    partial_error: Option<String>,
     clipboard: Clipboard,
     copies_pending: VecDeque<CopyOrigin>,
     timer: bool,
@@ -481,6 +488,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         copy_shortcut: create_preview_shortcut(pill),
         pill_font: None,
         path: config.path.clone(),
+        history: History::new(history_directory(&config.path).unwrap_or_default()),
+        history_pending: 0,
         binding: None,
         recording: None,
         hold: None,
@@ -488,6 +497,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         recording_id: 0,
         completed_preview: None,
         status_until: None,
+        partial_error: None,
         clipboard: Clipboard::new(),
         copies_pending: VecDeque::new(),
         timer: false,
@@ -1383,8 +1393,11 @@ impl App {
     }
 
     fn cancel_recording(&mut self) {
-        self.recording.take();
+        let recording = self.recording.take();
         self.hide();
+        if let Some(recording) = recording {
+            self.save_history(&recording.transcript);
+        }
     }
 
     fn tick(&mut self) {
@@ -1463,6 +1476,12 @@ impl App {
                 self.copy_feedback(origin, feedback);
             }
         }
+        while let Some((_, result)) = self.history.poll() {
+            self.history_pending -= 1;
+            if result.is_err() {
+                self.history_failed();
+            }
+        }
         self.update_preview_progress(Instant::now());
     }
 
@@ -1519,7 +1538,6 @@ impl App {
             || recording.transcript.clone(),
             |error| format!("{}\n{error}", recording.transcript),
         );
-        self.last_transcript = Some(recording.transcript);
         self.indicator(&preview, self.completed_preview);
         for hwnd in [self.pill, self.preview_shortcut, self.copy_shortcut] {
             if !hwnd.is_null() {
@@ -1527,6 +1545,8 @@ impl App {
             }
         }
         self.status_until = Some(Instant::now() + COMPLETED_PREVIEW_TIME);
+        self.save_history(&recording.transcript);
+        self.last_transcript = Some(recording.transcript);
         self.copy_last_transcript(CopyOrigin::Final(self.recording_id));
     }
 
@@ -1535,6 +1555,19 @@ impl App {
             return;
         }
         let copied = matches!(feedback, ClipboardFeedback::Copied(_));
+        if let CopyOrigin::Partial(id) = origin {
+            if id == self.recording_id
+                && let Some(error) = self.partial_error.take()
+                && !copied
+            {
+                let hint = self.locale.text(
+                    "Could not copy the partial transcript. It is in history and the tray menu.",
+                    "无法复制已转写的内容，可在历史记录和托盘菜单中找到",
+                );
+                self.notice_for(&format!("{error}\n{hint}"), FAILURE_NOTICE_TIME);
+            }
+            return;
+        }
         if let CopyOrigin::Final(id) = origin {
             if id != self.recording_id {
                 return;
@@ -1570,19 +1603,52 @@ impl App {
     }
 
     fn fail(&mut self, error: &str) {
+        self.hold = None;
+        self.partial_error = None;
         if let Some(recording) = self
             .recording
             .take()
             .filter(|recording| !recording.transcript.trim().is_empty())
         {
-            self.last_transcript = Some(recording.transcript);
             let hint = self.locale.text(
-                "Partial transcript available from the tray menu.",
-                "已转写的内容可从托盘菜单复制",
+                "Partial transcript copied and saved to history.",
+                "已转写的内容已复制并保存到历史记录",
             );
-            self.notice(&format!("{error}\n{hint}"));
+            self.partial_error = Some(error.into());
+            self.notice_for(&format!("{error}\n{hint}"), FAILURE_NOTICE_TIME);
+            self.save_history(&recording.transcript);
+            self.last_transcript = Some(recording.transcript);
+            self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
         } else {
-            self.notice(error);
+            self.notice_for(error, FAILURE_NOTICE_TIME);
+        }
+    }
+
+    fn save_history(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let saved = history_directory(&self.path).is_some_and(|directory| {
+            self.history
+                .save_in(directory, text, Operation::Snapshot)
+                .is_ok()
+        });
+        if saved {
+            self.history_pending += 1;
+        } else {
+            self.history_failed();
+        }
+    }
+
+    fn history_failed(&mut self) {
+        if self.recording.is_none() {
+            self.notice_for(
+                self.locale.text(
+                    "Could not save the dictation to history.",
+                    "无法将听写保存到历史记录",
+                ),
+                HISTORY_NOTICE_TIME,
+            );
         }
     }
 
@@ -1708,6 +1774,7 @@ impl App {
     fn sync_timer(&mut self) {
         let needed = self.recording.is_some()
             || self.status_until.is_some()
+            || self.history_pending != 0
             || !self.copies_pending.is_empty();
         if needed && !self.timer {
             self.timer = unsafe { SetTimer(self.hwnd, TIMER, TICK_MS, None) != 0 };
@@ -2028,6 +2095,10 @@ impl Drop for App {
             DestroyWindow(self.hwnd);
         }
     }
+}
+
+fn history_directory(settings: &Path) -> Option<PathBuf> {
+    Some(settings.parent()?.parent()?.join("history"))
 }
 
 fn create_indicator_font(dpi: i32, size: i32) -> HFONT {
@@ -2365,6 +2436,7 @@ mod tests {
             let pill = create_pill(parent);
             assert!(!pill.is_null());
             let (clipboard, _writes, feedback) = Clipboard::test_sink();
+            let directory = tempfile::tempdir().unwrap();
             let hotkey = "Ctrl+Shift+F2".parse().unwrap();
             let mut app = App {
                 locale: Locale::English,
@@ -2374,7 +2446,9 @@ mod tests {
                 copy_shortcut: create_preview_shortcut(pill),
                 pill_font: None,
                 icon: NOTIFYICONDATAW::default(),
-                path: PathBuf::new(),
+                path: directory.path().join("config/dflow.toml"),
+                history: History::new(directory.path().join("history")),
+                history_pending: 0,
                 binding: Some(Binding { id: 1, hotkey }),
                 recording: None,
                 hold: None,
@@ -2382,6 +2456,7 @@ mod tests {
                 recording_id: 0,
                 completed_preview: None,
                 status_until: None,
+                partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
                 timer: false,
@@ -2602,7 +2677,7 @@ mod tests {
         assert!(recording.previewing());
         assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
         recording.live_text = false;
-        assert!(!recording.previewing());
+        assert!(recording.previewing());
         assert_eq!(
             recording.status(Locale::English),
             "Listening… · Live text paused, audio is kept"
@@ -2644,6 +2719,7 @@ mod tests {
         );
         recording.started_at = now - CANCEL_WINDOW;
         let (clipboard, writes, feedback) = Clipboard::test_sink();
+        let directory = tempfile::tempdir().unwrap();
         let mut app = App {
             locale: Locale::English,
             hwnd: null_mut(),
@@ -2652,7 +2728,9 @@ mod tests {
             copy_shortcut: null_mut(),
             pill_font: None,
             icon: NOTIFYICONDATAW::default(),
-            path: PathBuf::new(),
+            path: directory.path().join("config/dflow.toml"),
+            history: History::new(directory.path().join("history")),
+            history_pending: 0,
             binding: None,
             recording: Some(recording),
             hold: None,
@@ -2660,6 +2738,7 @@ mod tests {
             recording_id: 1,
             completed_preview: None,
             status_until: None,
+            partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
             timer: false,
@@ -2744,5 +2823,127 @@ mod tests {
         assert!(app.recording.is_none());
         assert_eq!(app.last_transcript.as_deref(), Some(final_transcript));
         assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn tray_saves_cleaned_partial_and_cancelled_text_and_reports_partial_copy_failure() {
+        for (result, transcript, expected_history) in [
+            (
+                Some(Update::Cleaned("Cleaned text.".into())),
+                "Raw text.",
+                Some("Cleaned text."),
+            ),
+            (
+                Some(Update::Failed("Connection failed.".into())),
+                "Partial text.",
+                Some("Partial text."),
+            ),
+            (None, "Cancelled text.", Some("Cancelled text.")),
+            (
+                Some(Update::Failed("Connection failed.".into())),
+                "  ",
+                None,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let hwnd = create_preview_test_owner();
+            let pill = create_pill(hwnd);
+            assert!(!pill.is_null());
+            let (clipboard, writes, feedback) = Clipboard::test_sink();
+            let (session, send) = Session::test_channel();
+            let mut app = App {
+                locale: Locale::English,
+                hwnd,
+                pill,
+                preview_shortcut: null_mut(),
+                copy_shortcut: null_mut(),
+                pill_font: None,
+                icon: NOTIFYICONDATAW::default(),
+                path: root.join("config/dflow.toml"),
+                history: History::new(root.join("unused")),
+                history_pending: 0,
+                binding: None,
+                recording: Some(Recording {
+                    session,
+                    started_at: Instant::now(),
+                    can_stop: true,
+                    listening: true,
+                    quiet: false,
+                    live_text: true,
+                    finishing: false,
+                    cleaning: false,
+                    cleanup_error: None,
+                    transcript: transcript.into(),
+                }),
+                hold: None,
+                last_transcript: None,
+                recording_id: 1,
+                completed_preview: None,
+                status_until: None,
+                partial_error: None,
+                clipboard,
+                copies_pending: VecDeque::new(),
+                timer: false,
+            };
+            let pill_text = || {
+                let mut text = [0; 256];
+                let length = unsafe { GetWindowTextW(pill, text.as_mut_ptr(), text.len() as i32) };
+                String::from_utf16_lossy(&text[..length as usize])
+            };
+            let failed = matches!(result, Some(Update::Failed(_)));
+            let cancelled = result.is_none();
+            let before = Instant::now();
+            if let Some(update) = result {
+                send.send(update).unwrap();
+                app.tick();
+            } else {
+                app.cancel_recording();
+            }
+            if failed {
+                let until = app.status_until.unwrap();
+                assert!(until >= before + FAILURE_NOTICE_TIME);
+                assert!(until <= Instant::now() + FAILURE_NOTICE_TIME);
+                if let Some(text) = expected_history {
+                    assert_eq!(writes.try_recv().unwrap().text, text);
+                    assert_eq!(app.last_transcript.as_deref(), Some(text));
+                    assert!(
+                        pill_text().contains("Partial transcript copied and saved to history.")
+                    );
+                    app.copy_feedback(CopyOrigin::Partial(0), ClipboardFeedback::Failed);
+                    assert!(pill_text().contains("Partial transcript copied"));
+                    feedback.send(ClipboardFeedback::Failed).unwrap();
+                    app.tick();
+                    assert!(pill_text().contains("Connection failed."));
+                    assert!(pill_text().contains(
+                        "Could not copy the partial transcript. It is in history and the tray menu."
+                    ));
+                } else {
+                    assert!(writes.try_recv().is_err());
+                }
+            } else if cancelled {
+                assert!(writes.try_recv().is_err());
+            } else {
+                assert_eq!(writes.try_recv().unwrap().text, expected_history.unwrap());
+            }
+            assert!(
+                app.history
+                    .finish()
+                    .into_iter()
+                    .all(|(_, result)| result.is_ok())
+            );
+            let history = root.join("history");
+            if let Some(text) = expected_history {
+                let files = std::fs::read_dir(history)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(files.len(), 1);
+                assert_eq!(std::fs::read_to_string(files[0].path()).unwrap(), text);
+            } else {
+                assert!(!history.exists());
+            }
+            assert!(!root.join("unused").exists());
+        }
     }
 }

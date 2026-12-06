@@ -17,6 +17,7 @@ pub enum Operation {
 
 enum Request {
     Save {
+        directory: PathBuf,
         text: String,
         time: DateTime<Utc>,
         operation: Operation,
@@ -44,7 +45,17 @@ impl History {
     }
 
     pub fn save(&mut self, text: &str, operation: Operation) -> io::Result<()> {
+        self.save_in(self.directory.clone(), text, operation)
+    }
+
+    pub fn save_in(
+        &mut self,
+        directory: PathBuf,
+        text: &str,
+        operation: Operation,
+    ) -> io::Result<()> {
         self.send(Request::Save {
+            directory,
             text: text.to_owned(),
             time: Utc::now(),
             operation,
@@ -66,6 +77,7 @@ impl History {
                     for request in pending {
                         let (operation, result) = match request {
                             Request::Save {
+                                directory,
                                 text,
                                 time,
                                 operation,
