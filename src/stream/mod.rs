@@ -3,7 +3,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const SAMPLE_RATE: u32 = 24_000;
+pub(super) const SAMPLE_RATE: u32 = 24_000;
+pub(super) const FRAME_SAMPLES: usize = 1024;
 
 fn start(session_id: &str, segment: usize) -> Value {
     json!({
@@ -262,3 +263,5 @@ mod tests {
     }
 }
 mod connection;
+mod recording;
+mod socket;

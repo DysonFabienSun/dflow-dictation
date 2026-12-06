@@ -1,0 +1,638 @@
+use super::{
+    Event, FRAME_SAMPLES, SAMPLE_RATE, StreamTranscript,
+    socket::{self, Command, Failure, Reply, Service, SessionSocket},
+};
+use crate::{config::Settings, locale::Locale};
+use std::{
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const SILENCE_SAMPLES: usize = SAMPLE_RATE as usize / 4;
+const POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+struct Timings {
+    pause_samples: usize,
+    rotate_samples: usize,
+    backoff: [Duration; 4],
+    close: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            pause_samples: SAMPLE_RATE as usize * 240,
+            rotate_samples: SAMPLE_RATE as usize * 285,
+            backoff: [1, 2, 4, 8].map(Duration::from_secs),
+            close: Duration::from_secs(15),
+        }
+    }
+}
+
+pub(crate) enum Notice {
+    LiveText(bool),
+    Transcript(String),
+}
+
+pub(crate) struct ResultOfRecording {
+    pub transcript: StreamTranscript,
+    pub failed: Vec<(usize, Vec<i16>)>,
+    pub error: Option<String>,
+}
+
+enum Input {
+    Audio(Vec<i16>),
+    Stop,
+    Socket(usize, Reply),
+}
+
+pub(crate) struct Recording {
+    input: Sender<Input>,
+    worker: JoinHandle<Option<ResultOfRecording>>,
+}
+
+impl Recording {
+    pub(crate) fn start(
+        settings: Settings,
+        locale: Locale,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        notify: impl Fn(Notice) + Send + 'static,
+    ) -> Self {
+        Self::spawn(
+            Service::new(settings, locale),
+            Timings::default(),
+            cancelled,
+            notify,
+        )
+    }
+
+    fn spawn(
+        service: Service,
+        timings: Timings,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        notify: impl Fn(Notice) + Send + 'static,
+    ) -> Self {
+        let (input, receive) = mpsc::channel();
+        let send = input.clone();
+        let worker = thread::spawn(move || {
+            let mut manager = Manager::new(service, timings, send);
+            while !cancelled() {
+                manager.tick(Instant::now());
+                manager.publish(&notify);
+                if manager.finished() {
+                    return Some(manager.finish());
+                }
+                if let Ok(input) = receive.recv_timeout(POLL) {
+                    if cancelled() {
+                        break;
+                    }
+                    manager.apply(input);
+                }
+            }
+            None
+        });
+        Self { input, worker }
+    }
+
+    pub(crate) fn audio(&self, samples: Vec<i16>) {
+        let _ = self.input.send(Input::Audio(samples));
+    }
+
+    pub(crate) fn stop(&self) {
+        let _ = self.input.send(Input::Stop);
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.worker.is_finished()
+    }
+
+    pub(crate) fn join(self) -> thread::Result<Option<ResultOfRecording>> {
+        self.worker.join()
+    }
+}
+
+enum State {
+    Pending(Instant),
+    Connecting,
+    Open,
+    Closing {
+        deadline: Instant,
+        append_silence: bool,
+        started: bool,
+    },
+    Successful,
+    Failed,
+}
+
+struct Segment {
+    audio: Vec<i16>,
+    socket: Option<SessionSocket>,
+    state: State,
+}
+
+impl Segment {
+    fn send(&self, command: Command) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.send.send(command);
+        }
+    }
+
+    fn close(&mut self, deadline: Instant, append_silence: bool) {
+        let started = matches!(self.state, State::Open);
+        match self.state {
+            State::Pending(_) => self.state = State::Failed,
+            State::Open | State::Connecting => {
+                self.state = State::Closing {
+                    deadline,
+                    append_silence,
+                    started,
+                };
+                if started {
+                    self.send_close(append_silence);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn send_close(&self, append_silence: bool) {
+        if append_silence {
+            let mut remaining = SILENCE_SAMPLES;
+            while remaining > 0 {
+                let size = remaining.min(FRAME_SAMPLES);
+                self.send(Command::Audio(vec![0; size]));
+                remaining -= size;
+            }
+        }
+        self.send(Command::Close);
+    }
+
+    fn started(&mut self) {
+        if !matches!(
+            self.state,
+            State::Connecting | State::Closing { started: false, .. }
+        ) {
+            return;
+        }
+        for frame in self.audio.chunks(FRAME_SAMPLES) {
+            self.send(Command::Audio(frame.to_vec()));
+        }
+        if let State::Closing {
+            started,
+            append_silence,
+            ..
+        } = &mut self.state
+        {
+            *started = true;
+            let append_silence = *append_silence;
+            self.send_close(append_silence);
+        } else {
+            self.state = State::Open;
+        }
+    }
+
+    fn settle(&mut self, successful: bool) {
+        self.socket = None;
+        self.state = if successful {
+            self.audio = Vec::new();
+            State::Successful
+        } else {
+            State::Failed
+        };
+    }
+}
+
+struct Manager {
+    service: Service,
+    timings: Timings,
+    input: Sender<Input>,
+    segments: Vec<Segment>,
+    transcript: StreamTranscript,
+    stopping: bool,
+    error: Option<String>,
+    retries: usize,
+    live_text: Option<bool>,
+    published_text: String,
+    transcript_changed: bool,
+}
+
+impl Manager {
+    fn new(service: Service, timings: Timings, input: Sender<Input>) -> Self {
+        let mut manager = Self {
+            service,
+            timings,
+            input,
+            segments: Vec::new(),
+            transcript: StreamTranscript::default(),
+            stopping: false,
+            error: None,
+            retries: 0,
+            live_text: None,
+            published_text: String::new(),
+            transcript_changed: false,
+        };
+        manager.next_segment(Instant::now());
+        manager
+    }
+
+    fn current(&self) -> usize {
+        self.segments.len() - 1
+    }
+
+    fn next_segment(&mut self, connect_at: Instant) {
+        self.transcript.begin_segment();
+        self.segments.push(Segment {
+            audio: Vec::new(),
+            socket: None,
+            state: State::Pending(connect_at),
+        });
+    }
+
+    fn tick(&mut self, now: Instant) {
+        for (index, segment) in self.segments.iter_mut().enumerate() {
+            match segment.state {
+                State::Pending(connect_at) if connect_at <= now => {
+                    let mut id = [0; 16];
+                    if getrandom::fill(&mut id).is_err() {
+                        self.error = Some(
+                            self.service
+                                .locale
+                                .text("Could not start the dictation session.", "无法开始听写会话")
+                                .into(),
+                        );
+                        return;
+                    }
+                    let id = format!("dflow-{:032x}", u128::from_be_bytes(id));
+                    let input = self.input.clone();
+                    segment.socket = Some(socket::spawn(
+                        self.service.clone(),
+                        index,
+                        id,
+                        move |reply| input.send(Input::Socket(index, reply)).is_ok(),
+                    ));
+                    segment.state = State::Connecting;
+                }
+                State::Closing { deadline, .. } if deadline <= now => segment.settle(false),
+                _ => {}
+            }
+        }
+    }
+
+    fn apply(&mut self, input: Input) {
+        let now = Instant::now();
+        match input {
+            Input::Audio(samples) if !self.stopping => {
+                let mut samples = samples.as_slice();
+                while !samples.is_empty() {
+                    let segment = self.segments.last_mut().unwrap();
+                    let count = samples
+                        .len()
+                        .min(self.timings.rotate_samples - segment.audio.len());
+                    let (frame, rest) = samples.split_at(count);
+                    segment.audio.extend_from_slice(frame);
+                    if matches!(segment.state, State::Open) {
+                        segment.send(Command::Audio(frame.to_vec()));
+                    }
+                    if segment.audio.len() >= self.timings.rotate_samples {
+                        self.rotate(now);
+                    }
+                    samples = rest;
+                }
+            }
+            Input::Audio(_) => {}
+            Input::Stop => {
+                self.stopping = true;
+                for segment in &mut self.segments {
+                    segment.close(now + self.timings.close, true);
+                }
+            }
+            Input::Socket(index, reply) if self.segments[index].socket.is_some() => {
+                self.apply_socket(index, reply, now);
+            }
+            Input::Socket(_, _) => {}
+        }
+    }
+
+    fn rotate(&mut self, now: Instant) {
+        self.segments
+            .last_mut()
+            .unwrap()
+            .close(now + self.timings.close, false);
+        self.next_segment(now);
+    }
+
+    fn apply_socket(&mut self, index: usize, reply: Reply, now: Instant) {
+        let current = index == self.current() && !self.stopping;
+        match reply {
+            Reply::Failed(Failure::End(error)) => self.error = Some(error),
+            Reply::Failed(Failure::Retry(_error)) => self.failed(index, current, now),
+            Reply::Event(event) => {
+                self.transcript_changed |= self.transcript.apply(index, &event);
+                match event {
+                    Event::Started => {
+                        self.segments[index].started();
+                        if current {
+                            self.retries = 0;
+                        }
+                    }
+                    Event::StopRequested if current => self.rotate(now),
+                    Event::SpeechStopped { .. }
+                        if current
+                            && self.segments[index].audio.len() >= self.timings.pause_samples =>
+                    {
+                        self.rotate(now)
+                    }
+                    event if event.closed() => {
+                        if matches!(
+                            self.segments[index].state,
+                            State::Closing { started: true, .. }
+                        ) && !self.transcript.has_unfinished_utterances(index)
+                        {
+                            self.segments[index].settle(true);
+                        } else {
+                            self.failed(index, current, now);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn failed(&mut self, index: usize, current: bool, now: Instant) {
+        self.segments[index].settle(false);
+        if current {
+            let delay = self.timings.backoff[self.retries];
+            self.retries = (self.retries + 1).min(self.timings.backoff.len() - 1);
+            self.next_segment(now + delay);
+        }
+    }
+
+    fn publish(&mut self, notify: &impl Fn(Notice)) {
+        if !self.stopping {
+            let live = self.segments.iter().any(|segment| {
+                matches!(
+                    segment.state,
+                    State::Open | State::Closing { started: true, .. }
+                )
+            });
+            if self.live_text.replace(live) != Some(live) {
+                notify(Notice::LiveText(live));
+            }
+        }
+        if std::mem::take(&mut self.transcript_changed) {
+            let text = self.transcript.text();
+            if self.published_text != text {
+                self.published_text = text.clone();
+                notify(Notice::Transcript(text));
+            }
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.error.is_some()
+            || (self.stopping && self.segments.iter().all(|segment| segment.socket.is_none()))
+    }
+
+    fn finish(self) -> ResultOfRecording {
+        let failed = self
+            .segments
+            .into_iter()
+            .enumerate()
+            .filter(|(_, segment)| {
+                matches!(segment.state, State::Failed) && !segment.audio.is_empty()
+            })
+            .map(|(index, segment)| (index, segment.audio))
+            .collect();
+        ResultOfRecording {
+            transcript: self.transcript,
+            failed,
+            error: self.error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        net::{TcpListener, TcpStream},
+        sync::atomic::{AtomicBool, Ordering},
+        sync::{Arc, mpsc::Receiver},
+    };
+    use tungstenite::{
+        Message, WebSocket, accept_hdr,
+        handshake::server::{Request, Response},
+        http::HeaderValue,
+    };
+
+    const TOKEN: &str = "fake-secret-sentinel";
+
+    fn fixture() -> (TcpListener, tempfile::TempDir, Service) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let auth_path = directory.path().join("auth.json");
+        fs::write(
+            &auth_path,
+            json!({"tokens":{"access_token":TOKEN}}).to_string(),
+        )
+        .unwrap();
+        let service = Service::new(
+            Settings {
+                cloud_dictation: Some(true),
+                auth_path: Some(auth_path),
+                ..Settings::default()
+            },
+            Locale::English,
+        )
+        .with_endpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        (listener, directory, service)
+    }
+
+    fn accept(server: &TcpListener, attempt: &str) -> WebSocket<TcpStream> {
+        let (tcp, _) = server.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut socket = accept_hdr(tcp, |_: &Request, mut response: Response| {
+            response.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                HeaderValue::from_static("chatgpt-dictation"),
+            );
+            Ok(response)
+        })
+        .unwrap();
+        let start = read(&mut socket);
+        let session_id = start["dictation_session_id"].as_str().unwrap();
+        assert_eq!(session_id.len(), 38);
+        assert!(session_id.starts_with("dflow-"));
+        assert_eq!(start["attempt_id"], attempt);
+        send(&mut socket, json!({"type":"session.started"}));
+        socket
+    }
+
+    fn read(socket: &mut WebSocket<TcpStream>) -> Value {
+        serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap()
+    }
+
+    fn send(socket: &mut WebSocket<TcpStream>, event: Value) {
+        socket
+            .send(Message::Text(event.to_string().into()))
+            .unwrap();
+    }
+
+    fn transcript(socket: &mut WebSocket<TcpStream>, kind: &str, revision: u64, text: &str) {
+        send(
+            socket,
+            json!({"type":kind,"utterance_id":"utterance","revision":revision,"text":text}),
+        );
+    }
+
+    fn close(socket: &mut WebSocket<TcpStream>) {
+        while read(socket)["type"] != "session.close" {}
+        send(
+            socket,
+            json!({"type":"session.updated","session":{"status":"closed"}}),
+        );
+    }
+
+    fn start_recording(service: Service) -> (Recording, Receiver<Notice>, Arc<AtomicBool>) {
+        let (updates, received) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::clone(&cancelled);
+        let recording = Recording::spawn(
+            service,
+            Timings {
+                pause_samples: FRAME_SAMPLES * 2,
+                rotate_samples: FRAME_SAMPLES * 8,
+                backoff: [Duration::from_millis(40); 4],
+                close: Duration::from_secs(1),
+            },
+            move || state.load(Ordering::Acquire),
+            move |notice| {
+                let _ = updates.send(notice);
+            },
+        );
+        (recording, received, cancelled)
+    }
+
+    fn next(received: &Receiver<Notice>) -> Notice {
+        let notice = received.recv_timeout(Duration::from_secs(3)).unwrap();
+        if let Notice::Transcript(text) = &notice {
+            assert!(!text.contains(TOKEN));
+        }
+        notice
+    }
+
+    fn started(received: &Receiver<Notice>) {
+        assert!(matches!(next(received), Notice::LiveText(false)));
+        assert!(matches!(next(received), Notice::LiveText(true)));
+    }
+
+    #[test]
+    fn growing_transcript_survives_server_requested_rotation_in_order() {
+        let (server, _directory, service) = fixture();
+        let (second_started, wait_for_second) = mpsc::channel();
+        let fixture = thread::spawn(move || {
+            let mut first = accept(&server, "1");
+            assert_eq!(read(&mut first)["type"], "audio.append");
+            transcript(&mut first, "transcript.segment", 1, "First");
+            transcript(&mut first, "transcript.segment", 2, "First words");
+            send(&mut first, json!({"type":"session.stop_requested"}));
+            let mut second = accept(&server, "2");
+            second_started.send(()).unwrap();
+            assert_eq!(read(&mut second)["type"], "audio.append");
+            transcript(&mut second, "transcript.final", 2, "Second.");
+            transcript(&mut first, "transcript.final", 3, "First words.");
+            close(&mut first);
+            close(&mut second);
+        });
+        let (recording, updates, _) = start_recording(service);
+        started(&updates);
+        recording.audio(vec![1; FRAME_SAMPLES]);
+        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "First"));
+        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "First words"));
+        wait_for_second
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        recording.audio(vec![2; FRAME_SAMPLES]);
+        assert!(matches!(next(&updates), Notice::Transcript(text) if text.contains("Second")));
+        recording.stop();
+        let result = recording.join().unwrap().unwrap();
+        assert_eq!(result.transcript.text(), "First words. Second.");
+        assert!(result.failed.is_empty());
+        assert!(result.error.is_none());
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn a_drop_pauses_live_text_then_reconnects_and_keeps_failed_audio() {
+        let (server, _directory, service) = fixture();
+        let fixture = thread::spawn(move || {
+            let mut first = accept(&server, "1");
+            assert_eq!(read(&mut first)["type"], "audio.append");
+            drop(first);
+            let mut second = accept(&server, "2");
+            assert_eq!(read(&mut second)["type"], "audio.append");
+            transcript(&mut second, "transcript.final", 1, TOKEN);
+            close(&mut second);
+        });
+        let (recording, updates, _) = start_recording(service);
+        started(&updates);
+        recording.audio(vec![123; FRAME_SAMPLES]);
+        assert!(matches!(next(&updates), Notice::LiveText(false)));
+        recording.audio(vec![8; FRAME_SAMPLES]);
+        assert!(matches!(next(&updates), Notice::LiveText(true)));
+        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "[redacted]"));
+        assert!(!recording.is_finished());
+        recording.stop();
+        let result = recording.join().unwrap().unwrap();
+        assert_eq!(result.failed, vec![(0, vec![123; FRAME_SAMPLES])]);
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn closed_segment_without_final_is_recoverable() {
+        let (server, _directory, service) = fixture();
+        let fixture = thread::spawn(move || {
+            let mut socket = accept(&server, "1");
+            assert_eq!(read(&mut socket)["type"], "audio.append");
+            transcript(&mut socket, "transcript.segment", 1, "Partial");
+            close(&mut socket);
+        });
+        let (recording, updates, _) = start_recording(service);
+        started(&updates);
+        recording.audio(vec![1; FRAME_SAMPLES]);
+        assert!(matches!(next(&updates), Notice::Transcript(text) if text == "Partial"));
+        recording.stop();
+        let result = recording.join().unwrap().unwrap();
+        assert_eq!(result.failed, vec![(0, vec![1; FRAME_SAMPLES])]);
+        assert_eq!(result.transcript.text(), "Partial");
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_socket_without_session_close_or_later_updates() {
+        let (server, _directory, service) = fixture();
+        let fixture = thread::spawn(move || {
+            let mut socket = accept(&server, "1");
+            assert!(matches!(
+                socket.read(),
+                Err(tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+                ))
+            ));
+        });
+        let (recording, updates, cancelled) = start_recording(service);
+        started(&updates);
+        cancelled.store(true, Ordering::Release);
+        assert!(recording.join().unwrap().is_none());
+        assert!(matches!(
+            updates.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        fixture.join().unwrap();
+    }
+}
