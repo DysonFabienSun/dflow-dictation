@@ -8,6 +8,5 @@ pub mod editor;
 pub mod hotkey;
 pub mod locale;
 pub mod setup;
-#[cfg(test)]
 mod stream;
 pub mod transcript;

@@ -132,6 +132,27 @@ fn nonempty(value: &Value) -> Option<&str> {
 
 pub trait Transcriber {
     fn transcribe(&mut self, wav: Vec<u8>) -> Result<String, String>;
+
+    fn transcribe_with_retry(&mut self, wav: Vec<u8>) -> Result<String, TranscriptionError> {
+        self.transcribe(wav).map_err(TranscriptionError::permanent)
+    }
+}
+
+#[derive(Debug)]
+pub struct TranscriptionError {
+    pub message: String,
+    pub retryable: bool,
+    pub authorization: bool,
+}
+
+impl TranscriptionError {
+    pub(crate) fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            authorization: false,
+        }
+    }
 }
 
 pub struct Codex {
@@ -222,13 +243,24 @@ pub(crate) fn http_error(status: u16, locale: Locale) -> String {
 
 impl Transcriber for Codex {
     fn transcribe(&mut self, wav: Vec<u8>) -> Result<String, String> {
+        self.transcribe_with_retry(wav)
+            .map_err(|error| error.message)
+    }
+
+    fn transcribe_with_retry(&mut self, wav: Vec<u8>) -> Result<String, TranscriptionError> {
         let locale = self.locale;
-        let login = settings_login(&self.settings, locale)?;
+        let login =
+            settings_login(&self.settings, locale).map_err(|message| TranscriptionError {
+                authorization: true,
+                ..TranscriptionError::permanent(message)
+            })?;
         let part = multipart::Part::bytes(wav)
             .file_name("in.wav")
             .mime_str("audio/wav")
             .map_err(|_| {
-                locale.text("Could not prepare the WAV upload.", "无法准备 WAV 音频上传")
+                TranscriptionError::permanent(
+                    locale.text("Could not prepare the WAV upload.", "无法准备 WAV 音频上传"),
+                )
             })?;
         let mut request = self
             .client
@@ -241,32 +273,41 @@ impl Transcriber for Codex {
             request = request.header("chatgpt-account-id", account_id);
         }
         let response = request.send().map_err(|error| {
-            if error.is_timeout() {
+            let message = if error.is_timeout() {
                 locale.text(
                     "Codex transcription timed out. Try again.",
                     "转写请求超时，请重试",
                 )
             } else {
                 connection_error(self.settings.proxy.enabled, locale)
+            };
+            TranscriptionError {
+                retryable: error.is_timeout()
+                    || error.is_connect()
+                    || error.is_body()
+                    || error.is_request(),
+                ..TranscriptionError::permanent(message)
             }
         })?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(http_error(status, locale));
+            return Err(TranscriptionError {
+                retryable: matches!(status, 408 | 429 | 500..=599),
+                authorization: matches!(status, 401 | 403),
+                ..TranscriptionError::permanent(http_error(status, locale))
+            });
         }
         let result: Value = serde_json::from_reader(response.take(1024 * 1024)).map_err(|_| {
-            locale.text(
+            TranscriptionError::permanent(locale.text(
                 "Codex returned an invalid transcription response.",
                 "转写服务返回了无效的响应",
-            )
+            ))
         })?;
         result["text"].as_str().map(str::to_owned).ok_or_else(|| {
-            locale
-                .text(
-                    "Codex response did not contain a transcript.",
-                    "转写服务未返回转写结果",
-                )
-                .into()
+            TranscriptionError::permanent(locale.text(
+                "Codex response did not contain a transcript.",
+                "转写服务未返回转写结果",
+            ))
         })
     }
 }

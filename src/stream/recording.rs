@@ -558,7 +558,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
         recording.audio(vec![2; FRAME_SAMPLES]);
-        assert!(matches!(next(&updates), Notice::Transcript(text) if text.contains("Second")));
+        // The closing socket can deliver its final before or after the new socket.
+        loop {
+            match next(&updates) {
+                Notice::Transcript(text) if text.ends_with("Second.") => break,
+                Notice::Transcript(text) => assert_eq!(text, "First words."),
+                Notice::LiveText(true) => {}
+                Notice::LiveText(false) => panic!("live text paused during rotation"),
+            }
+        }
         recording.stop();
         let result = recording.join().unwrap().unwrap();
         assert_eq!(result.transcript.text(), "First words. Second.");

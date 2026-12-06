@@ -529,7 +529,7 @@ impl App {
                 Update::Live if dictation.phase == DictationPhase::Pending => {
                     dictation.phase = DictationPhase::Live { quiet: false };
                 }
-                Update::Live => {}
+                Update::Live | Update::LiveText(_) => {}
                 Update::QuietInput(quiet) => {
                     if matches!(dictation.phase, DictationPhase::Live { .. }) {
                         dictation.phase = DictationPhase::Live { quiet };

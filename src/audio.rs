@@ -1,8 +1,9 @@
 use crate::{
-    codex::{Codex, Transcriber, login_status},
+    codex::{Codex, Transcriber, TranscriptionError, login_status},
     config::{Config, Settings},
     locale::Locale,
-    transcript::{Transcript, clean_text},
+    stream::{FRAME_SAMPLES, Notice, Recording, ResultOfRecording, SAMPLE_RATE},
+    transcript::clean_text,
 };
 use cpal::{
     Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -24,12 +25,6 @@ const RECORDING: u8 = 0;
 const STOPPING: u8 = 1;
 const CANCELLED: u8 = 2;
 const WAV_RATE: u32 = 16_000;
-const MAX_CHUNK_SECONDS: usize = 7;
-const MIN_CHUNK_MS: usize = 1_000;
-const PAUSE_MS: usize = 350;
-const SPEECH_FRAME_MS: usize = 20;
-const MIN_SUSTAINED_SPEECH_MS: usize = 60;
-const MIN_SPEECH_ENERGY: f32 = 0.00001;
 const QUIET_FOR: Duration = Duration::from_secs(5);
 const MIN_AUDIO_PEAK: f32 = 0.001;
 static REQUEST_SLOT: Mutex<()> = Mutex::new(());
@@ -67,6 +62,7 @@ pub fn devices(locale: Locale) -> Result<Vec<InputDevice>, String> {
 #[derive(Debug)]
 pub enum Update {
     Live,
+    LiveText(bool),
     QuietInput(bool),
     Finishing,
     Transcript(String),
@@ -149,7 +145,7 @@ fn record(
     locale: Locale,
 ) -> Result<(), String> {
     if state.load(Ordering::Acquire) != RECORDING {
-        let _ = updates.send(Update::Done);
+        send_update(state, updates, Update::Done);
         return Ok(());
     }
     login_status(&settings, locale)?;
@@ -189,7 +185,7 @@ fn record(
     )?;
 
     if state.load(Ordering::Acquire) != RECORDING {
-        let _ = updates.send(Update::Done);
+        send_update(state, updates, Update::Done);
         return Ok(());
     }
     stream
@@ -197,67 +193,101 @@ fn record(
         .map_err(|_| locale.text("Could not start the microphone.", "无法启动麦克风"))?;
     let _ = updates.send(Update::Live);
 
-    let (chunk_tx, chunk_rx) = mpsc::sync_channel(8);
-    let upload_updates = updates.clone();
-    let upload_state = Arc::clone(state);
-    thread::spawn(move || match Codex::new(settings.clone(), locale) {
-        Ok(codex) => upload(
-            codex,
-            chunk_rx,
-            &upload_updates,
-            &upload_state,
+    let capture_state = Arc::clone(state);
+    let update_state = Arc::clone(state);
+    let stream_updates = updates.clone();
+    let recording = Recording::start(
+        settings.clone(),
+        locale,
+        move || capture_state.load(Ordering::Acquire) == CANCELLED,
+        move |notice| {
+            let update = match notice {
+                Notice::LiveText(live) => Update::LiveText(live),
+                Notice::Transcript(text) => Update::Transcript(text),
+            };
+            send_update(&update_state, &stream_updates, update);
+        },
+    );
+    let mut pcm = PcmFrames::new(config.sample_rate);
+    let mut monitor = InputMonitor::new(Instant::now());
+    let mut capture_error = None;
+    while state.load(Ordering::Acquire) == RECORDING && !recording.is_finished() {
+        if stream_failed.load(Ordering::Acquire) {
+            capture_error =
+                Some(locale.text("Microphone capture was interrupted.", "麦克风录音已中断"));
+            break;
+        }
+        match samples_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(samples) => {
+                check_input(&mut monitor, &samples, updates);
+                pcm.push(samples, |frame| recording.audio(frame));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => check_input(&mut monitor, &[], updates),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                capture_error =
+                    Some(locale.text("Microphone capture was interrupted.", "麦克风录音已中断"));
+                break;
+            }
+        }
+    }
+    drop(stream);
+    if state.load(Ordering::Acquire) == CANCELLED {
+        return Ok(());
+    }
+    if !recording.is_finished() {
+        send_update(state, updates, Update::Finishing);
+        for samples in samples_rx.try_iter() {
+            pcm.push(samples, |frame| recording.audio(frame));
+        }
+        pcm.finish(|frame| recording.audio(frame));
+        recording.stop();
+    }
+    let Some(mut result) = recording.join().map_err(|_| {
+        locale.text(
+            "The transcription worker stopped unexpectedly.",
+            "转写任务意外中断",
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    if let Some(error) = result.error.take() {
+        return Err(error);
+    }
+    if !result.failed.is_empty() && state.load(Ordering::Acquire) != CANCELLED {
+        let mut provider = Codex::new(settings.clone(), locale)?;
+        recover(
+            &mut provider,
+            &mut result,
+            state,
+            updates,
             locale,
+            [Duration::from_secs(1), Duration::from_secs(3)],
+        )?;
+    }
+    if let Some(error) = capture_error {
+        return Err(error.into());
+    }
+    if state.load(Ordering::Acquire) != CANCELLED {
+        let completed = complete_recording(
+            settings.cleanup,
+            &result.transcript.text(),
+            updates,
             |raw| {
-                complete_recording(settings.cleanup, raw, &upload_updates, |raw| {
-                    crate::cleanup::run(&settings, locale, raw, || {
-                        upload_state.load(Ordering::Acquire) == CANCELLED
-                    })
+                crate::cleanup::run(&settings, locale, raw, || {
+                    state.load(Ordering::Acquire) == CANCELLED
                 })
             },
-        ),
-        Err(error) => report_failure(&upload_state, &upload_updates, error),
-    });
-
-    let capture = || -> Result<(), String> {
-        let rate = config.sample_rate as usize;
-        let mut chunker = Chunker::new(rate, locale);
-        let started = Instant::now();
-        let mut monitor = InputMonitor::new(started);
-        while state.load(Ordering::Acquire) == RECORDING
-            && started.elapsed() < Duration::from_secs(300)
-        {
-            if stream_failed.load(Ordering::Acquire) {
-                return Err(locale
-                    .text("Microphone capture was interrupted.", "麦克风录音已中断")
-                    .into());
-            }
-            match samples_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(samples) => {
-                    check_input(&mut monitor, &samples, updates);
-                    chunker.push(samples, &chunk_tx)?;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => check_input(&mut monitor, &[], updates),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(locale
-                        .text("Microphone capture was interrupted.", "麦克风录音已中断")
-                        .into());
-                }
-            }
-        }
-        drop(stream);
-        if state.load(Ordering::Acquire) == CANCELLED {
-            return Ok(());
-        }
-        let _ = updates.send(Update::Finishing);
-        for samples in samples_rx.try_iter() {
-            chunker.push(samples, &chunk_tx)?;
-        }
-        chunker.finish(&chunk_tx)
-    };
-    if let Err(error) = capture() {
-        report_failure(state, updates, error);
+        );
+        send_update(state, updates, completed);
     }
     Ok(())
+}
+
+fn send_update(state: &AtomicU8, updates: &Sender<Update>, update: Update) {
+    if state.load(Ordering::Acquire) != CANCELLED {
+        let _ = updates.send(update);
+    }
 }
 
 fn complete_recording(
@@ -313,91 +343,64 @@ fn report_failure(state: &AtomicU8, updates: &Sender<Update>, error: String) {
     }
 }
 
-fn upload(
-    mut provider: impl Transcriber,
-    chunks: Receiver<Vec<i16>>,
-    updates: &Sender<Update>,
+fn recover(
+    provider: &mut impl Transcriber,
+    result: &mut ResultOfRecording,
     state: &AtomicU8,
+    updates: &Sender<Update>,
     locale: Locale,
-    on_completed: impl FnOnce(&str) -> Update,
-) {
-    let mut transcript = Transcript::default();
-    let mut previous = Vec::new();
-    let mut pending = None;
-    while let Some(mut current) = pending.take().or_else(|| chunks.recv().ok()) {
+    delays: [Duration; 2],
+) -> Result<(), String> {
+    let mut first_error = None;
+    for (index, audio) in std::mem::take(&mut result.failed) {
         if state.load(Ordering::Acquire) == CANCELLED {
-            return;
+            return Ok(());
         }
-        // If the backend was busy, send the waiting audio together up to the
-        // normal chunk limit instead of paying for each small request in turn.
-        while let Ok(next) = chunks.try_recv() {
-            if current.len() + next.len() > WAV_RATE as usize * MAX_CHUNK_SECONDS {
-                pending = Some(next);
-                break;
-            }
-            current.extend(next);
+        // Silence-only audio has no text to recover. Its absence must not
+        // replace a partial the streaming service already delivered.
+        if audio.iter().all(|&sample| sample == 0) {
+            continue;
         }
-        match transcribe_chunk(
-            &mut provider,
-            &previous,
-            &current,
-            &mut transcript,
-            state,
-            locale,
-        ) {
-            Ok(true) => {
-                if updates
-                    .send(Update::Transcript(transcript.text().to_owned()))
-                    .is_err()
-                {
-                    return;
+        let mut resampler = BoxResampler::new(SAMPLE_RATE, WAV_RATE);
+        let mut samples =
+            Vec::with_capacity(audio.len() * WAV_RATE as usize / SAMPLE_RATE as usize + 1);
+        resampler.push(audio.into_iter().map(f64::from), |sample| {
+            samples.push(sample as i16)
+        });
+        resampler.finish(|sample| samples.push(sample as i16));
+        let mut retries = delays.into_iter();
+        loop {
+            match request_transcript(provider, samples.iter(), state, locale) {
+                Ok(Some(text)) => {
+                    result.transcript.recover(index, text);
+                    send_update(state, updates, Update::Transcript(result.transcript.text()));
+                    break;
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    if error.authorization {
+                        return Err(error.message);
+                    }
+                    if error.retryable
+                        && let Some(delay) = retries.next()
+                    {
+                        let deadline = Instant::now() + delay;
+                        while let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        {
+                            if state.load(Ordering::Acquire) == CANCELLED {
+                                return Ok(());
+                            }
+                            thread::sleep(remaining.min(Duration::from_millis(25)));
+                        }
+                    } else {
+                        first_error.get_or_insert(error.message);
+                        break;
+                    }
                 }
             }
-            Ok(false) => return,
-            Err(error) => {
-                report_failure(state, updates, error);
-                return;
-            }
-        }
-        previous = current;
-    }
-    if state.load(Ordering::Acquire) != CANCELLED {
-        let completed = on_completed(transcript.text());
-        if state.load(Ordering::Acquire) != CANCELLED {
-            let _ = updates.send(completed);
         }
     }
-}
-
-fn transcribe_chunk(
-    provider: &mut impl Transcriber,
-    previous: &[i16],
-    current: &[i16],
-    transcript: &mut Transcript,
-    state: &AtomicU8,
-    locale: Locale,
-) -> Result<bool, String> {
-    let combined = if transcript.has_tail() {
-        let Some(combined) =
-            request_transcript(provider, previous.iter().chain(current), state, locale)?
-        else {
-            return Ok(false);
-        };
-        if transcript.merge(&combined, None) {
-            return Ok(true);
-        }
-        Some(combined)
-    } else {
-        None
-    };
-
-    let Some(text) = request_transcript(provider, current.iter(), state, locale)? else {
-        return Ok(false);
-    };
-    if !combined.is_some_and(|combined| transcript.merge(&combined, Some(&text))) {
-        transcript.append(&text);
-    }
-    Ok(true)
+    first_error.map_or(Ok(()), Err)
 }
 
 fn request_transcript<'a>(
@@ -405,19 +408,25 @@ fn request_transcript<'a>(
     samples: impl Iterator<Item = &'a i16>,
     state: &AtomicU8,
     locale: Locale,
-) -> Result<Option<String>, String> {
-    let wav = wav(samples.copied())
-        .map_err(|_| locale.text("Could not encode microphone audio.", "无法编码麦克风音频"))?;
+) -> Result<Option<String>, TranscriptionError> {
+    if state.load(Ordering::Acquire) == CANCELLED {
+        return Ok(None);
+    }
+    let wav = wav(samples.copied()).map_err(|_| {
+        TranscriptionError::permanent(
+            locale.text("Could not encode microphone audio.", "无法编码麦克风音频"),
+        )
+    })?;
     let slot = REQUEST_SLOT.lock().map_err(|_| {
-        locale.text(
+        TranscriptionError::permanent(locale.text(
             "The transcription worker stopped unexpectedly.",
             "转写任务意外中断",
-        )
+        ))
     })?;
     if state.load(Ordering::Acquire) == CANCELLED {
         return Ok(None);
     }
-    let result = provider.transcribe(wav);
+    let result = provider.transcribe_with_retry(wav);
     drop(slot);
     if state.load(Ordering::Acquire) == CANCELLED {
         return Ok(None);
@@ -493,108 +502,84 @@ where
     )
 }
 
-struct Chunker {
-    rate: usize,
-    locale: Locale,
-    samples: Vec<f32>,
+struct BoxResampler {
+    input_rate: u32,
+    output_rate: u32,
+    weight: u32,
+    sum: f64,
 }
 
-impl Chunker {
-    fn new(rate: usize, locale: Locale) -> Self {
+impl BoxResampler {
+    fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
-            rate,
-            locale,
-            samples: Vec::with_capacity(rate * MAX_CHUNK_SECONDS),
+            input_rate,
+            output_rate,
+            weight: 0,
+            sum: 0.0,
         }
     }
 
-    fn push(&mut self, samples: Vec<f32>, queue: &SyncSender<Vec<i16>>) -> Result<(), String> {
-        self.samples.extend(samples);
-        let limit = self.rate * MAX_CHUNK_SECONDS;
-        while self.samples.len() >= limit {
-            let chunk: Vec<_> = self.samples.drain(..limit).collect();
-            send_chunk(&chunk, self.rate, queue, self.locale)?;
-        }
-        let pause_samples = self.rate * PAUSE_MS / 1_000;
-        if self.samples.len() >= self.rate * MIN_CHUNK_MS / 1_000 {
-            let trailing_pause = self.samples.len() - pause_samples;
-            if !has_speech(&self.samples[trailing_pause..], self.rate) {
-                if has_sustained_speech(&self.samples[..trailing_pause], self.rate) {
-                    self.flush(queue)?;
-                } else {
-                    // Keep a little audio before the next onset.
-                    self.samples.drain(..trailing_pause);
+    fn push(&mut self, samples: impl IntoIterator<Item = f64>, mut output: impl FnMut(f64)) {
+        // In units of 1/(input_rate * output_rate), a source sample spans
+        // output_rate ticks and an output sample spans input_rate ticks.
+        for sample in samples {
+            let mut remaining = self.output_rate;
+            while remaining > 0 {
+                let overlap = remaining.min(self.input_rate - self.weight);
+                self.weight += overlap;
+                self.sum += sample * f64::from(overlap);
+                remaining -= overlap;
+                if self.weight == self.input_rate {
+                    self.finish(&mut output);
                 }
             }
         }
-        Ok(())
     }
 
-    fn flush(&mut self, queue: &SyncSender<Vec<i16>>) -> Result<(), String> {
-        let result = send_chunk(&self.samples, self.rate, queue, self.locale);
-        self.samples.clear();
-        result
-    }
-
-    fn finish(&mut self, queue: &SyncSender<Vec<i16>>) -> Result<(), String> {
-        if has_sustained_speech(&self.samples, self.rate) {
-            self.flush(queue)?;
+    fn finish(&mut self, mut output: impl FnMut(f64)) {
+        if self.weight > 0 {
+            output(self.sum / f64::from(self.weight));
+            self.weight = 0;
+            self.sum = 0.0;
         }
-        Ok(())
     }
 }
 
-fn send_chunk(
-    samples: &[f32],
-    rate: usize,
-    queue: &SyncSender<Vec<i16>>,
-    locale: Locale,
-) -> Result<(), String> {
-    if !has_speech(samples, rate) {
-        return Ok(());
+struct PcmFrames {
+    resampler: BoxResampler,
+    frame: Vec<i16>,
+}
+
+impl PcmFrames {
+    fn new(device_rate: u32) -> Self {
+        Self {
+            resampler: BoxResampler::new(device_rate, SAMPLE_RATE),
+            frame: Vec::with_capacity(FRAME_SAMPLES),
+        }
     }
-    let output_count = (samples.len() * WAV_RATE as usize).div_ceil(rate);
-    let pcm = (0..output_count)
-        .map(|index| {
-            let start = index * rate / WAV_RATE as usize;
-            let end = ((index + 1) * rate / WAV_RATE as usize).clamp(start + 1, samples.len());
-            let sample = samples[start..end].iter().sum::<f32>() / (end - start) as f32;
-            (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-        })
-        .collect();
-    queue.try_send(pcm).map_err(|_| {
-        locale
-            .text(
-                "Transcription could not keep up. Try a shorter dictation.",
-                "转写速度跟不上录音，请缩短单次听写时间",
-            )
-            .into()
-    })
+
+    fn push(&mut self, samples: Vec<f32>, mut output: impl FnMut(Vec<i16>)) {
+        let frame = &mut self.frame;
+        self.resampler
+            .push(samples.into_iter().map(f64::from), |sample| {
+                frame.push(pcm_sample(sample));
+                if frame.len() == FRAME_SAMPLES {
+                    output(std::mem::replace(frame, Vec::with_capacity(FRAME_SAMPLES)));
+                }
+            });
+    }
+
+    fn finish(mut self, mut output: impl FnMut(Vec<i16>)) {
+        self.resampler
+            .finish(|sample| self.frame.push(pcm_sample(sample)));
+        if !self.frame.is_empty() {
+            output(self.frame);
+        }
+    }
 }
 
-fn has_speech(samples: &[f32], rate: usize) -> bool {
-    speech_frames(samples, rate).any(|(active, _)| active)
-}
-
-fn has_sustained_speech(samples: &[f32], rate: usize) -> bool {
-    // A lip smack or shortcut click can span an energy frame or two.
-    let required = rate * MIN_SUSTAINED_SPEECH_MS / 1_000;
-    let mut voiced = 0;
-    speech_frames(samples, rate).any(|(active, len)| {
-        voiced = if active { voiced + len } else { 0 };
-        voiced >= required
-    })
-}
-
-fn speech_frames(samples: &[f32], rate: usize) -> impl Iterator<Item = (bool, usize)> {
-    let frame_samples = (rate * SPEECH_FRAME_MS / 1_000).max(1);
-    samples.chunks(frame_samples).map(|frame| {
-        let energy = frame.iter().map(|sample| sample * sample).sum::<f32>();
-        (
-            energy >= MIN_SPEECH_ENERGY * frame.len() as f32,
-            frame.len(),
-        )
-    })
+fn pcm_sample(sample: f64) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f64::from(i16::MAX)) as i16
 }
 
 fn wav(samples: impl IntoIterator<Item = i16>) -> Result<Vec<u8>, hound::Error> {
@@ -675,7 +660,6 @@ mod tests {
             assert!(matches!(update, Update::Failed(message) if message.starts_with(expected)));
         }
     }
-    use crate::editor::{Editor, Movement};
 
     #[test]
     fn warns_for_missing_or_low_input_and_clears_on_recovery() {
@@ -694,116 +678,6 @@ mod tests {
         );
         let mut soft = InputMonitor::new(start);
         assert_eq!(soft.observe(start + QUIET_FOR, &[0.003]), None);
-    }
-
-    #[test]
-    fn chunks_wait_for_a_pause_or_the_hard_limit() {
-        let rate = WAV_RATE as usize;
-        let (queue, output) = mpsc::sync_channel(2);
-        let mut chunker = Chunker::new(rate, Locale::English);
-        chunker.push(vec![0.5; rate * 650 / 1_000], &queue).unwrap();
-        chunker
-            .push(vec![0.0; rate * 350 / 1_000 - 1], &queue)
-            .unwrap();
-        assert!(output.try_recv().is_err());
-        chunker.push(vec![0.0], &queue).unwrap();
-        assert_eq!(output.try_recv().unwrap().len(), rate);
-        chunker.push(vec![0.5; rate * 7 - 1], &queue).unwrap();
-        assert!(output.try_recv().is_err());
-        chunker.push(vec![0.5], &queue).unwrap();
-        assert_eq!(output.try_recv().unwrap().len(), rate * 7);
-    }
-
-    #[test]
-    fn pause_drops_a_loud_transient_and_keeps_the_next_short_utterance() {
-        let rate = WAV_RATE as usize;
-        let (queue, output) = mpsc::sync_channel(2);
-        let mut chunker = Chunker::new(rate, Locale::English);
-        let mut noise = vec![0.0; rate];
-        // The transient crosses two 20 ms frames before the pause.
-        noise[rate * 459 / 1_000..rate * 470 / 1_000].fill(0.5);
-        assert!(has_speech(&noise, rate));
-        chunker.push(noise, &queue).unwrap();
-        assert!(matches!(output.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-        let mut utterance = vec![0.0; rate * 650 / 1_000];
-        utterance[..rate / 5].fill(0.03);
-        chunker.push(utterance, &queue).unwrap();
-        let pcm = output.try_recv().unwrap();
-        assert_eq!(pcm.len(), rate);
-        let pre_roll = rate * PAUSE_MS / 1_000;
-        assert!(pcm[..pre_roll].iter().all(|&sample| sample == 0));
-        assert!(
-            pcm[pre_roll..pre_roll + rate / 5]
-                .iter()
-                .all(|&sample| sample > 0)
-        );
-    }
-
-    #[test]
-    fn silence_stays_out_of_the_upload_queue_and_stop_flushes_short_speech() {
-        let rate = WAV_RATE as usize;
-        let (queue, output) = mpsc::sync_channel(2);
-        let mut chunker = Chunker::new(rate, Locale::English);
-        chunker.push(vec![0.0001; rate * 8], &queue).unwrap();
-        assert_eq!(chunker.samples.len(), rate * 350 / 1_000);
-        assert!(output.try_recv().is_err());
-        chunker.finish(&queue).unwrap();
-        assert!(output.try_recv().is_err());
-
-        let mut clicks = vec![0.0; rate / 2];
-        for start_ms in [100, 220, 390] {
-            // A loud click can straddle two analysis frames.
-            let start = rate * (start_ms - 1) / 1_000;
-            clicks[start..start + rate / 100].fill(0.5);
-        }
-        assert!(has_speech(&clicks, rate));
-        chunker.push(clicks, &queue).unwrap();
-        chunker.finish(&queue).unwrap();
-        assert!(output.try_recv().is_err());
-
-        let mut chunker = Chunker::new(rate, Locale::English);
-        chunker.push(vec![0.03; rate / 5], &queue).unwrap();
-        chunker.finish(&queue).unwrap();
-        assert_eq!(output.try_recv().unwrap().len(), rate / 5);
-    }
-
-    #[test]
-    fn queued_audio_is_combined_up_to_the_chunk_limit() {
-        struct Fake;
-        impl Transcriber for Fake {
-            fn transcribe(&mut self, audio: Vec<u8>) -> Result<String, String> {
-                let wav = hound::WavReader::new(Cursor::new(audio)).unwrap();
-                match wav.duration() / WAV_RATE {
-                    6 => Ok("First and second.".into()),
-                    8 => Ok("First and second, then third.".into()),
-                    _ => panic!("unexpected WAV length"),
-                }
-            }
-        }
-        let (chunks, pending) = mpsc::channel();
-        for (seconds, sample) in [(4, 1), (2, 2), (2, 3)] {
-            chunks
-                .send(vec![sample; WAV_RATE as usize * seconds])
-                .unwrap();
-        }
-        drop(chunks);
-        let (updates, received) = mpsc::channel();
-        upload(
-            Fake,
-            pending,
-            &updates,
-            &AtomicU8::new(STOPPING),
-            Locale::English,
-            |_| Update::Done,
-        );
-        assert!(
-            matches!(received.recv().unwrap(), Update::Transcript(text) if text == "First and second.")
-        );
-        assert!(
-            matches!(received.recv().unwrap(), Update::Transcript(text) if text == "First and second, then third.")
-        );
-        assert!(matches!(received.recv().unwrap(), Update::Done));
     }
 
     #[test]
@@ -867,89 +741,119 @@ mod tests {
         assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
     }
 
-    #[test]
-    fn transcript_revises_the_tail_during_capture_and_undoes_together() {
-        struct Fake;
-        impl Transcriber for Fake {
-            fn transcribe(&mut self, audio: Vec<u8>) -> Result<String, String> {
-                let mut wav = hound::WavReader::new(Cursor::new(audio)).unwrap();
-                assert_eq!(wav.spec().sample_rate, WAV_RATE);
-                assert_eq!(wav.spec().channels, 1);
-                let samples = wav.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
-                let text = match samples.as_slice() {
-                    [1] => "We should meet.",
-                    [1, 2] => "We should meet on Tuesday.",
-                    [2, 3] => "On Tuesday, just after launch.",
-                    [3, 4] => "Just after lunch, please bring notes.",
-                    [4] => "Please bring notes.",
-                    [4, 5] => "Please bring coats. Ask first.",
-                    [5] => "Ask Jane.",
-                    [5, 6] => "Ask Jane.",
-                    [6] => "Bring water.",
-                    [6, 7] => "Bring water. Thanks.",
-                    [7] => "Thanks.",
-                    _ => panic!("unexpected audio: {samples:?}"),
-                };
-                Ok(text.into())
-            }
-        }
-        let (chunks, pending) = mpsc::channel();
-        let (updates, received) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            upload(
-                Fake,
-                pending,
-                &updates,
-                &AtomicU8::new(RECORDING),
-                Locale::English,
-                |_| Update::Done,
-            )
-        });
-        let mut editor = Editor::default();
-        editor.insert("Before after");
-        editor.move_caret(Movement::Home, false, 80);
-        for _ in 0..7 {
-            editor.move_caret(Movement::Right, false, 80);
-        }
-        let mut range = editor.cursor()..editor.cursor();
-        editor.begin();
+    struct RecoveryFixture {
+        attempts: usize,
+        replies: std::collections::VecDeque<Result<String, TranscriptionError>>,
+    }
 
-        for (sample, expected) in [
-            (1, "We should meet."),
-            (2, "We should meet on Tuesday."),
-            (3, "We should meet on Tuesday, just after launch."),
-            (
-                4,
-                "We should meet on Tuesday, just after lunch, please bring notes.",
-            ),
-            (
-                5,
-                "We should meet on Tuesday, just after lunch, please bring notes. Ask Jane.",
-            ),
-            (
-                6,
-                "We should meet on Tuesday, just after lunch, please bring notes. Ask Jane. Bring water.",
-            ),
-            (
-                7,
-                "We should meet on Tuesday, just after lunch, please bring notes. Ask Jane. Bring water. Thanks.",
-            ),
-        ] {
-            chunks.send(vec![sample]).unwrap();
-            let Update::Transcript(text) = received.recv_timeout(Duration::from_secs(1)).unwrap()
-            else {
-                panic!("expected transcript")
-            };
-            assert!(editor.transcript(&mut range, &text));
-            assert_eq!(editor.text(), format!("Before {expected} after"));
-            assert_eq!(&editor.text()[editor.cursor()..], " after");
+    impl Transcriber for RecoveryFixture {
+        fn transcribe(&mut self, _: Vec<u8>) -> Result<String, String> {
+            panic!("the fallback must preserve its retry classification");
         }
-        drop(chunks);
-        worker.join().unwrap();
-        assert!(matches!(received.recv().unwrap(), Update::Done));
-        editor.finish();
-        assert!(editor.undo());
-        assert_eq!(editor.text(), "Before after");
-        assert_eq!(editor.cursor(), 7);
+
+        fn transcribe_with_retry(&mut self, audio: Vec<u8>) -> Result<String, TranscriptionError> {
+            self.attempts += 1;
+            let wav = hound::WavReader::new(Cursor::new(audio)).unwrap();
+            assert_eq!(wav.spec().sample_rate, WAV_RATE);
+            assert_eq!(wav.spec().channels, 1);
+            assert_eq!(wav.duration(), WAV_RATE);
+            self.replies.pop_front().unwrap()
+        }
+    }
+
+    fn recovery_result() -> ResultOfRecording {
+        let mut transcript = crate::stream::StreamTranscript::default();
+        transcript.begin_segment();
+        let failed = transcript.begin_segment();
+        transcript.begin_segment();
+        transcript.recover(0, "Before.".into());
+        transcript.recover(failed, "Partial.".into());
+        transcript.recover(2, "After.".into());
+        ResultOfRecording {
+            transcript,
+            failed: vec![(failed, vec![500; SAMPLE_RATE as usize])],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn recovery_retries_transient_failures_and_replaces_the_segment_in_place() {
+        let mut provider = RecoveryFixture {
+            attempts: 0,
+            replies: [
+                Err(TranscriptionError {
+                    retryable: true,
+                    ..TranscriptionError::permanent("timeout")
+                }),
+                Ok("Recovered.".into()),
+            ]
+            .into(),
+        };
+        let (updates, received) = mpsc::channel();
+        let state = AtomicU8::new(STOPPING);
+        let mut result = recovery_result();
+        recover(
+            &mut provider,
+            &mut result,
+            &state,
+            &updates,
+            Locale::English,
+            [Duration::ZERO; 2],
+        )
+        .unwrap();
+        assert_eq!(provider.attempts, 2);
+        assert!(
+            matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Recovered. After.")
+        );
+    }
+
+    #[test]
+    fn recovery_does_not_retry_unauthorized_and_keeps_the_earlier_transcript() {
+        let mut provider = RecoveryFixture {
+            attempts: 0,
+            replies: [Err(TranscriptionError {
+                authorization: true,
+                ..TranscriptionError::permanent(crate::codex::http_error(401, Locale::English))
+            })]
+            .into(),
+        };
+        let (updates, received) = mpsc::channel();
+        let state = AtomicU8::new(STOPPING);
+        let mut result = recovery_result();
+        updates
+            .send(Update::Transcript(result.transcript.text()))
+            .unwrap();
+        let error = recover(
+            &mut provider,
+            &mut result,
+            &state,
+            &updates,
+            Locale::English,
+            [Duration::ZERO; 2],
+        )
+        .unwrap_err();
+        report_failure(&state, &updates, error);
+        assert_eq!(provider.attempts, 1);
+        assert!(
+            matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Partial. After.")
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(Update::Failed(error)) if error.contains("Run codex login"))
+        );
+    }
+
+    #[test]
+    fn device_resampling_keeps_frame_size_and_duration_across_irregular_callbacks() {
+        let mut pcm = PcmFrames::new(44_100);
+        let mut sizes = Vec::new();
+        for size in [413, 4_411, 20_000, 19_276] {
+            pcm.push(vec![0.5; size], |frame| {
+                assert!(frame.iter().all(|&sample| sample == 16_383));
+                sizes.push(frame.len());
+            });
+        }
+        pcm.finish(|frame| sizes.push(frame.len()));
+        assert_eq!(sizes.iter().sum::<usize>(), SAMPLE_RATE as usize);
+        assert_eq!(sizes[..sizes.len() - 1], [FRAME_SAMPLES; 23]);
     }
 }

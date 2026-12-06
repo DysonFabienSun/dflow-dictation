@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 pub(super) const SAMPLE_RATE: u32 = 24_000;
 pub(super) const FRAME_SAMPLES: usize = 1024;
+pub(super) use recording::{Notice, Recording, ResultOfRecording};
 
 fn start(session_id: &str, segment: usize) -> Value {
     json!({
@@ -105,7 +106,7 @@ struct Utterance {
 }
 
 impl StreamTranscript {
-    fn begin_segment(&mut self) -> usize {
+    pub(super) fn begin_segment(&mut self) -> usize {
         let index = self.segments.len();
         self.segments.push(SegmentText::default());
         index
