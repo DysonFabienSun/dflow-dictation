@@ -420,8 +420,12 @@ pub fn run(mut config: Config) -> Result<(), String> {
     }
     let class = wide("DFlowTrayWindow");
     let icon_resource = 1usize as *const u16;
+    let tray_resource = 2usize as *const u16;
     let icon = unsafe { LoadIconW(instance(), icon_resource) };
-    let tray_icon = SmallIcon::load(icon_resource);
+    let mut tray_icon = SmallIcon::load(tray_resource);
+    if tray_icon.0.is_null() {
+        tray_icon = SmallIcon::load(icon_resource);
+    }
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance(),
