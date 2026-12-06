@@ -66,14 +66,11 @@ Verified at Base `5b66918`.
 - Q6 segments and recovery (planner, mirrors the desktop app). A recording is an ordered list of **segments**, each one server session, holding at most 300 s of audio.
   - **Rotate:** start the next segment once a `speech.stopped` arrives after the current segment has 240 s of audio. Rotate anyway at 285 s, or immediately on `session.stop_requested`. Audio after the switch goes to the new segment and is queued until its `session.started` arrives. The old segment gets `session.close` and finishes in the background.
   - **Failure mid-recording:** a connect, handshake, socket, `transcript.failed` or fatal `session.error` failure marks the segment `failed`. Its kept audio stays, capture continues, and a new segment connects, retrying with backoff of 1, 2, 4 then 8 s (capped) while recording. Audio captured while no connection is up is kept in the current segment.
-  - **Stop:** append 250 ms of silence, send `session.close` to every live segment, and wait up to 15 s each for `session.updated{status:"closed"}`. A segment that doesn't close cleanly, or has an utterance without a `transcript.final`, becomes `failed`.
-  - **Recovery:** each `failed` segment with audio is transcribed through `/transcribe` (existing `Codex::transcribe` under `REQUEST_SLOT`, 16 kHz WAV). Retry up to 2 times (1 s, 3 s) on timeout, connection error, 408, 429 or 5xx. Its text replaces that segment's partial text.
+  - **Stop:** append 250 ms of silence, send `session.close` to every live segment, and wait up to 15 s each for `session.updated{status:"closed"}`. A segment becomes `failed` if it closes uncleanly or an utterance produced non-empty partial text without a `transcript.final`.
+  - **Recovery:** each `failed` segment with audio is transcribed through `/transcribe` (existing `Codex::transcribe` under `REQUEST_SLOT`, 16 kHz WAV). Allow 120 s per request and retry up to 2 times (1 s, 3 s) on timeout, connection error, 408, 429 or 5xx. Its text replaces that segment's partial text.
   - **Errors:** 401 and 403 are not retryable. They end the session with the existing login or denied messages, keeping the text so far.
 - Q7 live text (planner): the transcript is built per segment, in segment order, with utterances in the order of their first event. For each utterance use `transcript.final` if present, else the highest-revision `segment`/`delta` text. Trim each part and join with `needs_space` rules (no space between CJK). Recovered text replaces a whole failed segment. Ignore `session.updated` except `status:"closed"`, `audio.frame_processed`, and unknown event types. After any change, send `Update::Transcript(full text)` with `clean_text` applied.
-- Q8 live-text-paused state (planner): add `Update::LiveText(bool)`. Send `false` when no segment has an open session while recording, and `true` when one is open again.
-  - Terminal footer while paused: EN "Live text paused · audio is kept and will be transcribed when you stop" / ZH "实时文字已暂停 · 录音会保留，停止后转写".
-  - Tray `Recording::status` while paused shows the same text instead of the preview, as EN "Listening… · Live text paused, audio is kept" / ZH "正在录音… · 实时文字已暂停，录音已保留". The preview returns when live text resumes.
-  - Quiet-input warnings keep their current behaviour and take precedence.
+- Q8 reconnect presentation (superseded by the owner on 2026-12-06, `3290595`): keep the normal recording status, existing quiet-input behavior, and the last preview during a reconnect. Live transcript updates resume after reconnection.
 - Q9 tray failure handling (carried from P2 Q8): `fail` keeps `last_transcript`, copies a non-empty partial to the clipboard with a new `CopyOrigin::Partial(u64)`, and shows the notice for 6 s (`FAILURE_NOTICE_TIME`) for every failure.
   - Hint: EN "Partial transcript copied and saved to history." / ZH "已转写的内容已复制并保存到历史记录".
   - On a `Failed` clipboard result for that id, re-show `{error}\n` + EN "Could not copy the partial transcript. It is in history and the tray menu." / ZH "无法复制已转写的内容，可在历史记录和托盘菜单中找到".
@@ -86,13 +83,13 @@ Verified at Base `5b66918`.
 - Q12 docs (planner): update README "Quick start" and the dictation sections:
   - DFlow streams microphone audio to OpenAI at `chatgpt.com` while you dictate;
   - the service may keep session audio (the server reports `session_asset_mode: "session_wav"`);
-  - live text pauses if the connection drops, and the audio is transcribed when you stop;
+  - DFlow keeps recording if the connection drops, resumes live text after reconnecting, and transcribes audio that still needs recovery when you stop;
   - remove any 5-minute or "shorter dictation" wording.
 
   Update the AGENTS.md "Transcription" section to describe the streaming endpoint, the `/transcribe` fallback, segments, and kept audio.
 
 ## Constraints
-- The `Update`/`Session` contract stays source-compatible for the editor, the tray and setup, apart from adding `Update::LiveText`. `Session::test_channel` keeps working.
+- The `Update`/`Session` contract stays source-compatible for the editor, the tray and setup. `Session::test_channel` keeps working.
 - No audio, network or clipboard I/O on the terminal input loop or the tray message loop (AGENTS.md). Credentials never appear in settings, logs, errors or test output. The access token travels only in the subprotocol header.
 - One recording at a time per process. Keep `REQUEST_SLOT` and the behaviour pinned by `cancellation_keeps_the_request_slot_until_the_backend_returns` for fallback requests.
 - Cancellation (`Session` drop or `CANCELLED`): close every socket without sending `session.close`, discard kept audio, and send no further updates, as today.
@@ -115,11 +112,11 @@ Verified at Base `5b66918`.
   - no error string contains the token (assert on a sentinel token).
 
   Check: `cargo test --lib stream` passes.
-- [x] S3 Segment manager (Q5, Q6, Q8): a worker that owns segments, takes 24 kHz PCM16 frames from capture over an unbounded channel, sends them to the open segment, applies events, rotates, reconnects with backoff, keeps and frees audio, emits `Update::Transcript` and `Update::LiveText`, and on stop closes segments and returns the list of failed segments with their audio. Drive it with a fake server, using injectable timings (rotation thresholds, backoff, close timeout) so tests run fast:
+- [x] S3 Segment manager (Q5, Q6, Q8): a worker that owns segments, takes 24 kHz PCM16 frames from capture over an unbounded channel, sends them to the open segment, applies events, rotates, reconnects with backoff, keeps and frees audio, emits `Update::Transcript`, and on stop closes segments and returns the list of failed segments with their audio. Drive it with a fake server, using injectable timings (rotation thresholds, backoff, close timeout) so tests run fast:
   - (a) live segments produce growing `Transcript` updates;
   - (b) `session.stop_requested` rotates, and text from both segments is kept in order;
-  - (c) a server drop mid-recording gives `LiveText(false)`, then reconnects and gives `LiveText(true)`; the dropped segment is reported failed with its audio;
-  - (d) a missing final at stop marks the segment failed;
+  - (c) after a server drop mid-recording, live transcript updates resume once the new segment connects and the dropped segment is reported failed with its audio;
+  - (d) a missing final after non-empty partial text marks the segment failed. A textless utterance can close successfully;
   - (e) cancel sends nothing further and sends no `session.close`.
 
   Check: `cargo test --lib stream` passes.
@@ -129,7 +126,7 @@ Verified at Base `5b66918`.
   - if recovery fails, `Update::Failed` carries the error, and the earlier `Transcript` update still holds the other segments' text.
 
   Check: `cargo test` passes; `rg -n "from_secs\(300|Chunker|fn upload|has_tail" src` finds nothing.
-- [x] S5 Live-text-paused UI (Q8): handle `Update::LiveText` in `app.rs` (`DictationPhase::Live` gains `live_text: bool`), `tray.rs` (`Recording.live_text`) and `setup.rs` (ignore it). Add footer and status strings, with tests for both strings and for the quiet warning taking precedence. Check: `cargo test` passes.
+- [x] S5 Live transcript UI (Q8): keep the normal recording status and the last transcript during a reconnect. Show live revisions in setup's Test dictation. Check: `cargo test` passes.
 - [x] S6 Move history into the library (Q10): no behaviour change. Check: `cargo test` passes and the existing `app.rs` history tests pass unchanged.
 - [x] S7 Tray history and failure handling (Q9, Q10). Tray tests in the existing windowed harness, with `app.path` in a temp dir:
   - Cleaned → 1 history file with the cleaned text;
@@ -144,7 +141,7 @@ Verified at Base `5b66918`.
 
 ## Acceptance checks
 - [x] `cargo test` → all pass, including the new `stream` tests (fake server, fake proxies), the recovery tests and the tray tests.
-- [ ] `cargo clippy --all-targets -- -D warnings` → clean.
+- [x] `cargo clippy --all-targets -- -D warnings` → clean.
 - [x] `rg -n "from_secs\(300|Chunker|keep up|跟不上|has_tail|available from the tray menu" src` → no matches.
 - [x] A sentinel-token test proves no error or update text contains the token.
 - [x] One backend (Q13): `rg -n "dictation/stream|tungstenite|openai-bearer" src` → matches only under `src/stream/` (and `Cargo.toml` for the dependency); `rg -n "Session::(start|start_from_config|test_dictation)" src/app.rs src/tray src/setup.rs` → still the three call sites, none of which builds its own connection.
@@ -152,9 +149,9 @@ Verified at Base `5b66918`.
 - [ ] Manual, owner, DFlow Dictation playtest, English UI, through the configured proxy: speak normally for about 30 s. Words appear in the pill while speaking, roughly a second behind. After Stop & Copy the text is on the clipboard within about 2 s (plus cleanup if enabled), and a new `history/*.md` file holds it.
 - [ ] Manual, owner, DFlow Dictation: dictate for **6–7 minutes**. Text keeps appearing past 5:00 (segment rotation), and the final text covers the whole recording with no gap or duplicated sentence around the rotation.
 - [ ] Manual, owner, DFlow Dictation: about 20 s in, disable the proxy for about 20 s while speaking, then re-enable it.
-  - The pill shows "Listening… · Live text paused, audio is kept", then live text resumes.
+  - The pill retains the last preview during the outage. Live text resumes after reconnecting.
   - After Stop, the sentences spoken during the outage appear (recovered through `/transcribe`).
-- [ ] Manual, owner, terminal `dflow.exe`: a 1-minute dictation inserts text word by word mid-note, keeps the surrounding text, and undoes as one step. The same outage test as for the tray shows the paused footer line and recovers the missing sentences.
+- [ ] Manual, owner, terminal `dflow.exe`: a 1-minute dictation inserts text word by word mid-note, keeps the surrounding text, and undoes as one step. During the same outage test, the normal recording footer and the inserted transcript stay visible. Live text resumes after reconnecting, and the sentences spoken during the outage appear after Stop.
 - [ ] Manual, owner, setup **Test dictation** (from either app) shows word-by-word text from the same stream.
 
 ## Out of scope
