@@ -6,7 +6,7 @@
 
 **ChatGPT-powered dictation for Windows using the subscription you already have.** DFlow reuses your ChatGPT sign-in from Codex CLI, including accounts on ChatGPT Plus or Pro. There's no separate DFlow subscription or OpenAI API key to set up.
 
-Use a global hotkey to dictate from the tray, or capture, edit, and save text in the scratchpad. Both apps send audio to ChatGPT's speech-to-text service and can refine earlier wording as more of the sentence comes in.
+Use a global hotkey to dictate from the tray, or capture, edit, and save text in the scratchpad. Both apps show words as you speak and can refine earlier wording as more of the sentence comes in.
 
 ## Install or upgrade on Windows
 
@@ -18,11 +18,13 @@ When upgrading, close both apps before replacing the executables. Keep the `conf
 
 ## Quick start
 
-On the first interactive launch, including an upgrade from a version without consent settings, choose **Enable cloud dictation** or **Continue without dictation**. Enabling uses your existing Codex sign-in and sends microphone audio to OpenAI at `chatgpt.com`. You can use the scratchpad for local editing after declining.
+On the first interactive launch, including an upgrade from a version without consent settings, choose **Enable cloud dictation** or **Continue without dictation**. DFlow uses your existing Codex sign-in to stream microphone audio to OpenAI at `chatgpt.com` while you dictate. The service may keep session audio. You can use the scratchpad for local editing after declining.
 
-In **Dictation setup**, check the sign-in, select a microphone, and configure a proxy if needed. The proxy starts disabled. Select **Test dictation**, speak, and stop the test to see its transcript in setup. You can skip the test. Its transcript stays out of the note and clipboard.
+In **Dictation setup**, check the sign-in, select a microphone, and configure a proxy if needed. The proxy starts disabled. Select **Test dictation** and speak to see the transcript in setup. You can skip the test. Its transcript stays out of the note and clipboard.
 
 Before enabling dictation, use **Check ChatGPT availability** to check the connection to `chatgpt.com` and whether DFlow can find Codex CLI. **Check proxy** tests the entered address even when the proxy is off. Use **Test dictation** after enabling to verify account access.
+
+If the connection drops during dictation, live text pauses. DFlow keeps recording and transcribes the audio that needs recovery when you stop. Live text resumes once DFlow reconnects.
 
 ### DFlow Dictation (`dflow-dictation.exe`)
 
@@ -31,6 +33,8 @@ Before enabling dictation, use **Check ChatGPT availability** to check the conne
 3. Tap the shortcut again within two seconds to discard the recording. After two seconds, tap it to stop and copy the full transcript when it’s ready. You can also click **Cancel** or **Stop & Copy** above the live preview. To discard an active recording, hold the shortcut or the top-right preview button for 750 ms. The orange bar shows how long you’ve held it.
 
 Paste the transcript into any app with **Ctrl+V**. To start another recording while **COPIED** is visible, press the dictation shortcut. Select **Copy last transcript** above the preview or in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, you can change the shortcut or enable **Start with Windows**.
+
+DFlow Dictation saves completed transcripts as Markdown files in `history/` beside `config/`. If dictation fails after producing some text, DFlow copies and saves that partial transcript. Cancelling a recording saves any text already shown in the preview to history.
 
 Look for the dark-red microphone icon in the Windows notification area. If the preview stops appearing, right-click the icon and choose **Restart DFlow**. Restarting discards any recording in progress.
 
