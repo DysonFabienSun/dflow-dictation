@@ -1,0 +1,169 @@
+# P3 — Streaming dictation
+
+Status: ready
+Base: 5b66918
+Branch: `p3-streaming-dictation` (created from `main` at Base; all P3 commits go here, not on `main`)
+Created: 2026-12-06 · Approved: 2026-12-06
+
+> **Executor:** read this whole file and `AGENTS.md` first. The Decisions are settled; don't relitigate them. Work the Steps in order, one commit per step where practical, and tick each box as it lands. Record baseline, results, deviations and follow-ups under Execution notes only. Stop and ask if a step conflicts with the code. Set Status to `review` when every step is done.
+
+## Goal
+Dictation streams audio continuously to ChatGPT's streaming dictation service. Text appears word by word while the owner speaks, and the final text is ready about half a second after Stop. Recordings have no length limit. A dropped connection never loses speech: audio is kept and transcribed through the existing batch endpoint when the stream can't finish it. In DFlow Dictation a failed session still copies its text and saves it to `history/`. This replaces the clip-and-stitch pipeline and supersedes the dropped P2.
+
+## Context
+Verified at Base `5b66918`.
+
+**Reference behaviour.** `.scratch/2026-12-06-dictation-re/findings.md` (git-ignored; copy anything you need, it may be pruned). Key facts:
+- The Codex desktop app streams to `wss://chatgpt.com/backend-api/dictation/stream`.
+- An owner-approved live probe (2026-12-06, `.scratch/2026-12-06-dictation-re/probe/src/main.rs`, logs `probe-*.log`) confirmed that the **Codex CLI login token works from DFlow**, with only:
+  - subprotocols `chatgpt-dictation, openai-bearer.<access token>`;
+  - headers `User-Agent` and `Origin: https://chatgpt.com`;
+  - no query string;
+  - transport through the configured HTTP proxy with CONNECT.
+- Protocol, as observed:
+  - Client sends `session.start {dictation_session_id, attempt_id, client_capabilities:["server_stop_requested"], config:{input_audio_format:"pcm16", sample_rate_hz, num_channels:1, max_buffer_size_bytes:4194304, max_utterance_duration_ms:30000, session_ttl_ms:300000, provider_mode:"streaming_sse", transcript_delivery_mode:"segment", vad:{type:"server_vad", threshold:0.5, prefix_padding_ms:300, silence_duration_ms:500}}}`, then `audio.append {audio: base64 PCM16 LE}`, then `session.close`.
+  - Server sends `session.started`, `session.updated` (one per audio frame; status `active|closed`), `speech.started/stopped {utterance_id}`, `transcript.segment|delta|final {utterance_id, revision, text}`, `session.stop_requested {reason, grace_period_ms}`, `transcript.failed {utterance_id?, error}`, `session.error {fatal, error{code,message,retryable}}`, `audio.frame_processed`.
+  - Measured timings: first word about 1.0 s after speech onset, then a word every 0.2–0.4 s. After `session.close`: `transcript.final` +0.52 s, `session.updated{closed}` +0.55 s. Segment text has a leading space; the final is trimmed.
+  - The desktop app splits recordings into new sessions because `session_ttl_ms` is 300 s, and recovers a failed session by posting that session's kept audio as a WAV to `/transcribe`.
+
+**DFlow today.**
+- `src/audio.rs` (956 lines) `record()` contains:
+  - capture: CPAL, mono f32 mixed in the callback, `sync_channel(48)` of `Vec<f32>`, `stream_failed` flag;
+  - `Chunker` (energy VAD, 350 ms pause / 7 s hard cut, downsample to 16 kHz in `send_chunk`);
+  - a bounded `sync_channel(8)` to `upload()`, which makes 1–2 `/transcribe` requests per clip under `REQUEST_SLOT` and stitches the results with `transcript::Transcript::merge`;
+  - a hard `300 s` capture limit (`audio.rs:227`).
+- What survives:
+  - `InputMonitor` (quiet-input warning);
+  - `complete_recording` (cleanup hand-off);
+  - `report_failure`;
+  - `wav()`;
+  - `request_transcript` / `REQUEST_SLOT` (for fallback).
+- **The UI contract is the `Update` enum and `Session` API** (`start`, `start_from_config`, `test_dictation`, `stop`, `test_channel`, `Drop` → cancel). Callers:
+  - `src/app.rs:518-562`: the terminal app. `Update::Transcript(text)` calls `editor.transcript(&mut range, &text)`, which replaces the whole dictated span, so a growing or revised full text just works.
+  - `src/tray/tray.rs:1380-1437`: the tray.
+  - `src/setup.rs:278-312`: setup's test dictation.
+- `src/transcript.rs`: `Transcript` (`has_tail/append/merge`) is used only by `audio.rs`. `clean_text` is used by `app.rs` and `audio.rs`; `needs_space` by `editor.rs`.
+- `src/codex.rs`:
+  - `settings_login` (`pub(crate)`) reads the login before each session;
+  - `Codex::transcribe` does `/transcribe` with UA `dsh-voice`, maps 401/403/429/other, and has a 35 s timeout;
+  - `client()` builds the proxy-aware reqwest client.
+- Proxy settings (`src/config.rs:53-95`): `ProxySettings {url, enabled}`; the scheme is `http`, `https` or `socks5`, without credentials, path or query. Default `http://127.0.0.1:10808`; the owner's playtest config uses it enabled.
+- Tray failure path: `App::fail` (`tray.rs:1558`) keeps `last_transcript`, shows a 2 s notice and does not copy. `finish_recording` (`tray.rs:1490`) copies through `CopyOrigin::Final`. `cancel_recording` drops the text.
+- History: `src/history.rs` is a terminal-binary module (`main.rs:4 mod history;`). It writes atomic `%Y-%m-%dT%H-%M-%S%.3fZ-<hex16>.md` files into `history/` beside `config/` (`main.rs:112-119`).
+- Live-state UI strings: terminal footer `app.rs:353-385` (`DictationPhase::Live {quiet}`); tray `Recording::status` (`tray.rs:253`).
+
+## Decisions
+- Q1 transport: a streaming WebSocket session to `wss://chatgpt.com/backend-api/dictation/stream` replaces the clip pipeline (owner, 2026-12-06: "Do that instead"). Remove `Chunker`, the speech-energy constants used only by it, `upload`/`transcribe_chunk`, the 300 s cap, and `transcript::Transcript` and its tests. Keep `clean_text` and `needs_space`. No setting to switch back to clips: `/transcribe` stays as the fallback (Q6).
+- Q2 identity (planner, probe-proven): the subprotocols are exactly `chatgpt-dictation` and `openai-bearer.<access token>`, with no `codex-desktop` and no query string. Headers: `User-Agent: DFlow/<CARGO_PKG_VERSION>` and `Origin: https://chatgpt.com`. No `chatgpt-account-id`. `dictation_session_id` is `dflow-<32 random hex>` per session; `attempt_id` is the 1-based segment number as a string. Read the login with `settings_login` before each session, as today.
+- Q3 library (planner): sync `tungstenite` (rustls with webpki roots, matching reqwest's rustls) on dedicated threads, like the current thread design. No new async runtime use.
+- Q4 proxy (planner): when the proxy is enabled, tunnel to `chatgpt.com:443`:
+  - `http`: plain `CONNECT`;
+  - `https`: TLS to the proxy, then `CONNECT`;
+  - `socks5`: no-auth method, domain address type.
+
+  Then do the WebSocket TLS inside the tunnel. A proxy failure maps to the existing "Could not reach Codex transcription. Check /proxy and your connection." text. Connect timeout 10 s; `session.started` timeout 10 s.
+- Q5 audio (planner): stream **24 kHz mono PCM16** (the probe-proven rate), downsampled from the device rate with the existing box-average method generalised to any target rate, in frames of 1024 samples (about 43 ms). Keep each session segment's 24 kHz samples in memory until that segment completes, then free them. The fallback WAV is resampled to 16 kHz (the format `/transcribe` is known to accept).
+- Q6 segments and recovery (planner, mirrors the desktop app). A recording is an ordered list of **segments**, each one server session, holding at most 300 s of audio.
+  - **Rotate:** start the next segment once a `speech.stopped` arrives after the current segment has 240 s of audio. Rotate anyway at 285 s, or immediately on `session.stop_requested`. Audio after the switch goes to the new segment and is queued until its `session.started` arrives. The old segment gets `session.close` and finishes in the background.
+  - **Failure mid-recording:** a connect, handshake, socket, `transcript.failed` or fatal `session.error` failure marks the segment `failed`. Its kept audio stays, capture continues, and a new segment connects, retrying with backoff of 1, 2, 4 then 8 s (capped) while recording. Audio captured while no connection is up is kept in the current segment.
+  - **Stop:** append 250 ms of silence, send `session.close` to every live segment, and wait up to 15 s each for `session.updated{status:"closed"}`. A segment that doesn't close cleanly, or has an utterance without a `transcript.final`, becomes `failed`.
+  - **Recovery:** each `failed` segment with audio is transcribed through `/transcribe` (existing `Codex::transcribe` under `REQUEST_SLOT`, 16 kHz WAV). Retry up to 2 times (1 s, 3 s) on timeout, connection error, 408, 429 or 5xx. Its text replaces that segment's partial text.
+  - **Errors:** 401 and 403 are not retryable. They end the session with the existing login or denied messages, keeping the text so far.
+- Q7 live text (planner): the transcript is built per segment, in segment order, with utterances in the order of their first event. For each utterance use `transcript.final` if present, else the highest-revision `segment`/`delta` text. Trim each part and join with `needs_space` rules (no space between CJK). Recovered text replaces a whole failed segment. Ignore `session.updated` except `status:"closed"`, `audio.frame_processed`, and unknown event types. After any change, send `Update::Transcript(full text)` with `clean_text` applied.
+- Q8 live-text-paused state (planner): add `Update::LiveText(bool)`. Send `false` when no segment has an open session while recording, and `true` when one is open again.
+  - Terminal footer while paused: EN "Live text paused · audio is kept and will be transcribed when you stop" / ZH "实时文字已暂停 · 录音会保留，停止后转写".
+  - Tray `Recording::status` while paused shows the same text instead of the preview, as EN "Listening… · Live text paused, audio is kept" / ZH "正在录音… · 实时文字已暂停，录音已保留". The preview returns when live text resumes.
+  - Quiet-input warnings keep their current behaviour and take precedence.
+- Q9 tray failure handling (carried from P2 Q8): `fail` keeps `last_transcript`, copies a non-empty partial to the clipboard with a new `CopyOrigin::Partial(u64)`, and shows the notice for 6 s (`FAILURE_NOTICE_TIME`) for every failure.
+  - Hint: EN "Partial transcript copied and saved to history." / ZH "已转写的内容已复制并保存到历史记录".
+  - On a `Failed` clipboard result for that id, re-show `{error}\n` + EN "Could not copy the partial transcript. It is in history and the tray menu." / ZH "无法复制已转写的内容，可在历史记录和托盘菜单中找到".
+- Q10 tray history (carried from P2 Q4, Q9, Q10):
+  - Move `history` into the library (`pub mod history;` in `lib.rs`; import it as `dflow_scratchpad::history`).
+  - The tray saves the non-empty final text after `finish_recording`, the partial after `fail`, and a non-empty transcript on `cancel_recording`. The folder is `history/` beside `config/`, derived from `app.path` at save time.
+  - If saving fails while no recording is active, show EN "Could not save the dictation to history." / ZH "无法将听写保存到历史记录" for 3 s.
+- Q11 cleanup: unchanged in P3. It still starts `codex app-server` per run with the 12 s deadline. A warm app-server and the cleanup prompt are F2.
+- Q13 one backend for both apps (owner, 2026-12-06): `dflow.exe`, `dflow-dictation.exe` and setup's test dictation all use the same streaming backend through `dflow_scratchpad::audio::Session`. The `src/stream/` module, the endpoint constant, segments and recovery live only in the library crate. The binaries (`src/app.rs`, `src/main.rs`, `src/tray/*`, `src/setup.rs`) contain no transport, endpoint or recovery code; they only react to `Update`s. Today all three already start `Session` (`app.rs:894`, `tray.rs:1298`, `setup.rs:235`); keep it that way.
+- Q12 docs (planner): update README "Quick start" and the dictation sections:
+  - DFlow streams microphone audio to OpenAI at `chatgpt.com` while you dictate;
+  - the service may keep session audio (the server reports `session_asset_mode: "session_wav"`);
+  - live text pauses if the connection drops, and the audio is transcribed when you stop;
+  - remove any 5-minute or "shorter dictation" wording.
+
+  Update the AGENTS.md "Transcription" section to describe the streaming endpoint, the `/transcribe` fallback, segments, and kept audio.
+
+## Constraints
+- The `Update`/`Session` contract stays source-compatible for the editor, the tray and setup, apart from adding `Update::LiveText`. `Session::test_channel` keeps working.
+- No audio, network or clipboard I/O on the terminal input loop or the tray message loop (AGENTS.md). Credentials never appear in settings, logs, errors or test output. The access token travels only in the subprotocol header.
+- One recording at a time per process. Keep `REQUEST_SLOT` and the behaviour pinned by `cancellation_keeps_the_request_slot_until_the_backend_returns` for fallback requests.
+- Cancellation (`Session` drop or `CANCELLED`): close every socket without sending `session.close`, discard kept audio, and send no further updates, as today.
+- Keep inserted text on cancellation or failure in the terminal app, and keep the dictated span as one undo step (`editor.begin`/`finish`).
+- Unrelated TOML keys and the settings schema are unchanged; there are no new settings.
+
+## Steps
+- [ ] S1 Protocol and transcript assembly, pure (Q7): add a `src/stream/` module with outgoing message builders (`session.start` per Q2/Q5, `audio.append`, `session.close`), serde parsing of incoming events (unknown types tolerated), and a `StreamTranscript` that applies events per Q7. Unit tests:
+  - revisions are applied and lower revisions ignored;
+  - a final replaces a partial;
+  - utterance order is kept;
+  - CJK joins without a space;
+  - recovered segment text replaces that segment;
+  - `session.updated` noise is ignored.
+
+  Check: `cargo test --lib stream` passes.
+- [ ] S2 Connection and tunnel (Q3, Q4): `tungstenite` dependency; a connect function taking an endpoint URL (production `wss://chatgpt.com/backend-api/dictation/stream`; tests use `ws://127.0.0.1:<port>`) plus `ProxySettings`. Add direct, `http` CONNECT, `https` CONNECT and `socks5` tunnels. Map handshake statuses (401, 403, 429, other) to the existing `codex.rs` texts, without the token. Tests:
+  - a local fake HTTP CONNECT proxy and a fake SOCKS5 proxy each relay to a local fake WebSocket server that checks the subprotocols and returns `session.started`;
+  - a 401 handshake maps to the login message;
+  - no error string contains the token (assert on a sentinel token).
+
+  Check: `cargo test --lib stream` passes.
+- [ ] S3 Segment manager (Q5, Q6, Q8): a worker that owns segments, takes 24 kHz PCM16 frames from capture over an unbounded channel, sends them to the open segment, applies events, rotates, reconnects with backoff, keeps and frees audio, emits `Update::Transcript` and `Update::LiveText`, and on stop closes segments and returns the list of failed segments with their audio. Drive it with a fake server, using injectable timings (rotation thresholds, backoff, close timeout) so tests run fast:
+  - (a) live segments produce growing `Transcript` updates;
+  - (b) `session.stop_requested` rotates, and text from both segments is kept in order;
+  - (c) a server drop mid-recording gives `LiveText(false)`, then reconnects and gives `LiveText(true)`; the dropped segment is reported failed with its audio;
+  - (d) a missing final at stop marks the segment failed;
+  - (e) cancel sends nothing further and sends no `session.close`.
+
+  Check: `cargo test --lib stream` passes.
+- [ ] S4 Wire into `Session` (Q1, Q6 recovery): `record()` keeps device setup, capture, `InputMonitor` and `stream_failed`, downsamples to 24 kHz and feeds the segment manager. On stop it runs recovery for failed segments through `request_transcript` with retries (fake `Transcriber` in tests), then `complete_recording`. Remove the cap, `Chunker`, `upload`, `transcribe_chunk`, `transcript::Transcript` and their tests; keep the slot/cancellation test. Tests:
+  - a failed segment's audio is recovered as a 16 kHz WAV whose duration matches the kept audio, and its text lands in its slot;
+  - a retryable `/transcribe` failure is retried, while 401 is not;
+  - if recovery fails, `Update::Failed` carries the error, and the earlier `Transcript` update still holds the other segments' text.
+
+  Check: `cargo test` passes; `rg -n "from_secs\(300|Chunker|fn upload|has_tail" src` finds nothing.
+- [ ] S5 Live-text-paused UI (Q8): handle `Update::LiveText` in `app.rs` (`DictationPhase::Live` gains `live_text: bool`), `tray.rs` (`Recording.live_text`) and `setup.rs` (ignore it). Add footer and status strings, with tests for both strings and for the quiet warning taking precedence. Check: `cargo test` passes.
+- [ ] S6 Move history into the library (Q10): no behaviour change. Check: `cargo test` passes and the existing `app.rs` history tests pass unchanged.
+- [ ] S7 Tray history and failure handling (Q9, Q10). Tray tests in the existing windowed harness, with `app.path` in a temp dir:
+  - Cleaned → 1 history file with the cleaned text;
+  - Failed with partial → 1 file, a clipboard copy requested with the partial, `status_until` about 6 s out, and the EN hint in the pill;
+  - `ClipboardFeedback::Failed` → the copy-failed line;
+  - cancel with text → 1 file;
+  - Failed with empty text → no file.
+
+  Check: `cargo test --bin dflow-dictation` passes; `rg -n "available from the tray menu" src` finds nothing.
+- [ ] S8 Docs (Q12): update README and AGENTS.md. Check: `rg -n -i "shorter dictation|5 min|five min" README.md AGENTS.md` finds nothing relevant; the README says audio streams and may be kept by the service.
+- [ ] S9 Build, playtest and live verification: `cargo build --release`, then replace both playtest executables per AGENTS.md. Run one short opt-in live dictation through the tray and record the timings in Execution notes. Check: the playtest executable timestamps match the build.
+
+## Acceptance checks
+- [ ] `cargo test` → all pass, including the new `stream` tests (fake server, fake proxies), the recovery tests and the tray tests.
+- [ ] `cargo clippy --all-targets -- -D warnings` → clean.
+- [ ] `rg -n "from_secs\(300|Chunker|keep up|跟不上|has_tail|available from the tray menu" src` → no matches.
+- [ ] A sentinel-token test proves no error or update text contains the token.
+- [ ] One backend (Q13): `rg -n "dictation/stream|tungstenite|openai-bearer" src` → matches only under `src/stream/` (and `Cargo.toml` for the dependency); `rg -n "Session::(start|start_from_config|test_dictation)" src/app.rs src/tray src/setup.rs` → still the three call sites, none of which builds its own connection.
+- [ ] `git branch --show-current` → `p3-streaming-dictation`; `main` is unchanged from Base.
+- [ ] Manual, owner, DFlow Dictation playtest, English UI, through the configured proxy: speak normally for about 30 s. Words appear in the pill while speaking, roughly a second behind. After Stop & Copy the text is on the clipboard within about 2 s (plus cleanup if enabled), and a new `history/*.md` file holds it.
+- [ ] Manual, owner, DFlow Dictation: dictate for **6–7 minutes**. Text keeps appearing past 5:00 (segment rotation), and the final text covers the whole recording with no gap or duplicated sentence around the rotation.
+- [ ] Manual, owner, DFlow Dictation: about 20 s in, disable the proxy for about 20 s while speaking, then re-enable it.
+  - The pill shows "Listening… · Live text paused, audio is kept", then live text resumes.
+  - After Stop, the sentences spoken during the outage appear (recovered through `/transcribe`).
+- [ ] Manual, owner, terminal `dflow.exe`: a 1-minute dictation inserts text word by word mid-note, keeps the surrounding text, and undoes as one step. The same outage test as for the tray shows the paused footer line and recovers the missing sentences.
+- [ ] Manual, owner, setup **Test dictation** (from either app) shows word-by-word text from the same stream.
+
+## Out of scope
+- Cleanup changes: warm app-server, Codex-style cleanup prompt, cleanup model (F2).
+- Language selection, dictation context or surrounding text sent to the server, speak-challenge mode, `v2/stream`.
+- Client-side noise suppression or echo cancellation; device sample rates other than through the downsampler.
+- Any setting to choose between streaming and clips.
+- Incremental history saves during a recording; history pruning; a tray item to open history.
+
+## Execution notes
+
+## Review
