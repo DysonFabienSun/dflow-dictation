@@ -140,7 +140,7 @@ Verified at Base `5b66918`.
 
   Check: `cargo test --bin dflow-dictation` passes; `rg -n "available from the tray menu" src` finds nothing.
 - [x] S8 Docs (Q12): update README and AGENTS.md. Check: `rg -n -i "shorter dictation|5 min|five min" README.md AGENTS.md` finds nothing relevant; the README says audio streams and may be kept by the service.
-- [ ] S9 Build, playtest and live verification: `cargo build --release`, then replace both playtest executables per AGENTS.md. Run one short opt-in live dictation through the tray and record the timings in Execution notes. Check: the playtest executable timestamps match the build.
+- [x] S9 Build, playtest and live verification: `cargo build --release`, then replace both playtest executables per AGENTS.md. Run one short opt-in live dictation through the tray and record the timings in Execution notes. Check: the playtest executable timestamps match the build.
 
 ## Acceptance checks
 - [x] `cargo test` → all pass, including the new `stream` tests (fake server, fake proxies), the recovery tests and the tray tests.
@@ -187,6 +187,9 @@ Baseline: 9bd586f (2026-12-06), clean worktree. HEAD differs from Base only by t
 - S9 (build and deployment): cargo build --offline --release --locked passed. Both playtest executables match the release outputs by SHA-256 and UTC timestamp. dflow.exe: 2026-12-06T10:27:30.5348030Z. dflow-dictation.exe: 2026-12-06T10:27:24.7614344Z. Closed the verified old tray process using the authorized fallback and relaunched the updated tray. The short opt-in live run and timings are pending.
 - Acceptance: cargo test --locked --quiet passed (71 passed, one fixture ignored). The obsolete-code search returned no matches. The sentinel tests checked both sanitized handshake errors and streaming transcript updates. Streaming transport references are all in src/stream/; the three UI entry points still call Session. The branch is p3-streaming-dictation and main remains at 5b66918.
 - Acceptance: strict Clippy reports pre-existing lints for Clipboard::new, two Win32 icon resource identifiers, a tray test iterator, and the tray settings test-module location. All are present at 5b66918. The diagnostic rerun with just those four lint categories allowed passed.
-- Blocked: Awaiting the owner’s decision on fixing baseline Clippy warnings and the owner’s opt-in live dictation results. S9 and all owner acceptance boxes remain open.
+- Owner update (2026-12-06): The owner reported very fast first words and fast Stop & Copy on the live tray playtest. Timing was qualitative. The playtest history folder contained new Markdown files after deployment. Recording length and the extended owner scenarios remain unverified.
+- Owner revision (2026-12-06, 3290595): Supersedes Q8 and the pause-message assertions in S3, S5, and the owner outage checks. Display the usual recording status and retain the last visible preview during a reconnect. Reconnection and audio recovery remain part of acceptance. Cleanup already defaulted to off. Set the shared playtest config's explicit cleanup override to false and document the opt-in use cases in both languages.
+- S9 follow-up: cargo test --offline --locked --quiet passed (71 passed, one fixture ignored). The diagnostic Clippy run allowing the same four baseline lint categories passed. cargo build --offline --release --locked passed. Both playtest files matched by SHA-256 and UTC timestamp after redeployment. dflow.exe: 2026-12-06T10:36:31.1549207Z. dflow-dictation.exe: 2026-12-06T10:36:23.2399169Z. Relaunched the tray with cleanup verified off.
+- Blocked: The strict Clippy check and remaining owner acceptance scenarios are open.
 
 ## Review
