@@ -125,6 +125,10 @@ cargo build --release --locked --bins
 
 项目维护者可参考[发布指南](.github/RELEASING.md)。
 
+## 反馈问题
+
+请注明 DFlow 版本、Windows 版本和应用启动方式，并附上复现步骤。[提交问题](https://github.com/DysonFabienSun/dflow-dictation/issues/new/choose)。
+
 ## 致谢
 
 DFlow 的灵感来自 [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice)。该项目展示了如何通过 Codex 登录使用 ChatGPT 听写。

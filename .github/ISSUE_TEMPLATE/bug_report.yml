@@ -1,0 +1,57 @@
+name: Bug report / 反馈问题
+description: Report a reproducible problem with DFlow / 反馈可以复现的 DFlow 问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Keep tokens, `auth.json`, and private transcripts out of your report.
+
+        问题反馈会公开显示。请勿粘贴令牌、`auth.json` 或包含隐私的听写结果。
+  - type: dropdown
+    id: app
+    attributes:
+      label: App / 应用
+      options:
+        - DFlow Dictation / DFlow 听写
+        - DFlow Scratchpad / DFlow 便笺
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DFlow version / DFlow 版本
+      description: Enter the release version or the Git commit if you built from source. / 请填写发布版本。自行编译时请填写 Git 提交编号。
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version / Windows 版本
+      description: Run `winver` to find your version and OS build. / 运行 `winver` 查看版本和操作系统内部版本号。
+    validations:
+      required: true
+  - type: input
+    id: launch
+    attributes:
+      label: How did you launch DFlow? / 如何启动 DFlow？
+      description: For example, double-click, Windows Terminal (include your shell), or Start with Windows. / 例如双击、在 Windows Terminal 中运行（请注明 shell）或开机自启动。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior / 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior / 实际结果
+    validations:
+      required: true

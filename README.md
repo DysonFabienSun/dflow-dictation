@@ -114,6 +114,10 @@ Launch `target\release\dflow-dictation.exe` to dictate to the clipboard or run `
 
 For maintainers, see the [release guide](.github/RELEASING.md).
 
+## Report a bug
+
+Include the DFlow version, Windows version, how you launched the app, and steps to reproduce the issue. [Open an issue](https://github.com/DysonFabienSun/dflow-dictation/issues/new/choose).
+
 ## Acknowledgements
 
 DFlow was inspired by [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice), which showed that ChatGPT dictation can be used through a Codex sign-in.
