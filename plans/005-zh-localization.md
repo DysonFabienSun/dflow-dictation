@@ -107,7 +107,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - 命令栏 → 命令列表 (line 54).
   - Keep "适合整理长段文字" (line 16); it means organizing text, not cleanup.
   - Check: `rg -n "便签|命令栏|关闭提示|词表|自动整理|跳过整理|正在整理|每次整理|DFlow Dictation|DFlow Scratchpad" README.zh-CN.md`. Only the two Q5 intro mentions of the English names remain.
-- [ ] S7 `AGENTS.md` `## Localization` (Q15), at most about 15 lines:
+- [x] S7 `AGENTS.md` `## Localization` (Q15), at most about 15 lines:
   - Follow the `dfs-localization` skill.
   - Glossary: 便笺, DFlow 听写 / DFlow 便笺, 转写 vs 听写结果, AI 润色 / 跳过润色环节, 按住说话, 知道了 / 关闭, 智能体 vs 代理, 麦克风, 跟随系统, 个字符.
   - Style overrides: “ ”, single …, no 。 on one-line strings, and the placeholder style from Q1.
@@ -141,6 +141,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **S4:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "关闭听写设置" src` returned no matches.
 - **S5:** `cargo test --locked` passed (75 passed, 1 ignored fixture). The regenerated inventory found sentence-final 。 only at `src/setup.rs:15`, `:22` and `:135`.
 - **S6:** The README `rg` check found only the two introductory English app names. The live-text wording, original transcript references, and 整理长段文字 were retained.
+- **S7 deviation:** The coordinator approved keeping `AGENTS.md` local. The file is untracked and explicitly ignored by `.gitignore:5`, so the planned `git diff --stat` check does not apply. Compared the current file with the original and verified that the only change is the new Localization section.
 
 ## Review
 <!-- Reviewer only. -->
