@@ -1,6 +1,6 @@
 # P5 — zh-CN localization pass
 
-Status: in progress
+Status: review
 Base: 1a2798f
 Created: 2026-12-08 · Approved: 2026-12-08
 
@@ -114,12 +114,12 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - Check: `git diff --stat` shows only `AGENTS.md`.
 
 ## Acceptance checks
-- [ ] `cargo fmt --check` → clean.
-- [ ] `cargo test --locked` → all pass, including the new placeholder test.
-- [ ] `cargo clippy --locked --all-targets` → no warnings.
-- [ ] `rg -n "整理|「|」|UTF-16 单元|关闭提示|按住可持续|跟随系统语言设置|本地代理|输入或听写便笺" src` → no matches.
-- [ ] A fresh inventory (the script in `.scratch/2026-12-08-l10n/`, or rerun its regex) has 。-final Chinese strings only at `src/setup.rs:15`, `:22` and `:135`.
-- [ ] `cargo build --release --locked --bins`; copy both executables to the playtest folder per AGENTS.md "Playtest Builds".
+- [x] `cargo fmt --check` → clean.
+- [x] `cargo test --locked` → all pass, including the new placeholder test.
+- [x] `cargo clippy --locked --all-targets` → no warnings.
+- [x] `rg -n "整理|「|」|UTF-16 单元|关闭提示|按住可持续|跟随系统语言设置|本地代理|输入或听写便笺" src` → no matches.
+- [x] A fresh inventory (the script in `.scratch/2026-12-08-l10n/`, or rerun its regex) has 。-final Chinese strings only at `src/setup.rs:15`, `:22` and `:135`.
+- [x] `cargo build --release --locked --bins`; copy both executables to the playtest folder per AGENTS.md "Playtest Builds".
 - [ ] The owner checks by hand (the executor does not automate keystrokes or windows):
   - The empty scratchpad in Windows Terminal 80 × 24, English and `language = "zh-CN"`, shows the Q1–Q3 placeholder: grey italic in English, grey upright in （ ） in Chinese.
   - The Chinese overlay shows 知道了 on the startup tip, 关闭 on an error notice, and 跳过润色环节 / 复制上次听写结果 on its buttons, and each label fits its button.
@@ -142,6 +142,18 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **S5:** `cargo test --locked` passed (75 passed, 1 ignored fixture). The regenerated inventory found sentence-final 。 only at `src/setup.rs:15`, `:22` and `:135`.
 - **S6:** The README `rg` check found only the two introductory English app names. The live-text wording, original transcript references, and 整理长段文字 were retained.
 - **S7 deviation:** The coordinator approved keeping `AGENTS.md` local. The file is untracked and explicitly ignored by `.gitignore:5`, so the planned `git diff --stat` check does not apply. Compared the current file with the original and verified that the only change is the new Localization section.
+
+**Step commits (S1–S7)** — `575dc18`, `224e16c`, `47563b1`, `c61dfa4`, `b88d184`, `a067b90`, `e6b0d16`.
+
+**Acceptance results**
+
+- `cargo fmt --check` passed. `cargo test --locked` passed all 75 active tests, including the placeholder test. The pre-existing fake app server fixture remains ignored. `cargo clippy --locked --all-targets` completed without warnings.
+- The source `rg` check returned no matches. The regenerated inventory found Chinese strings ending in 。 only at `src/setup.rs:15`, `:22` and `:135`. A direct source search for 。 before a closing quote found the same three strings. Evidence is in `.scratch/2026-12-08-l10n/inventory.py` and `.scratch/2026-12-08-l10n/strings-final.tsv`.
+- The changed footer and status samples fit within 78 content cells in an 80-column terminal. The widest was 54 cells.
+- `cargo build --release --locked --bins` passed. Replaced both executables in `D:\2. Library\.SYS\DFlow` and verified that each copy matched its release build by SHA-256. The existing playtest tray process had no main window and was terminated under the playtest instructions before copying.
+- **Owner checks pending:** Verify the English and Chinese placeholders in Windows Terminal at 80 × 24. Verify that 知道了, 关闭, 跳过润色环节 and 复制上次听写结果 appear in their respective overlay states and fit their buttons.
+
+**Summary** — The bilingual placeholder, Chinese UI copy and Chinese README are ready for review. The glossary is present in the local `AGENTS.md`. The baseline tray test fix and local glossary verification are recorded above.
 
 ## Review
 <!-- Reviewer only. -->
