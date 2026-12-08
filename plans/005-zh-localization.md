@@ -1,6 +1,6 @@
 # P5 — zh-CN localization pass
 
-Status: review
+Status: done
 Base: 1a2798f
 Created: 2026-12-08 · Approved: 2026-12-08
 

@@ -8,7 +8,7 @@ Status board for this repository. One plan is `in progress` at a time. Statuses:
 | P2 | [Long, robust dictation](002-long-dictation.md) | dropped | 2026-12-06 | Retracted: superseded by a streaming-dictation redesign (see .scratch/2026-12-06-dictation-re) |
 | P3 | [Streaming dictation](003-streaming-dictation.md) | done | 2026-12-06 | WebSocket streaming, segments, /transcribe recovery, tray history |
 | P4 | [UI findings: feedback, wording and dialog fixes](004-ui-findings.md) | done | 2026-12-08 | Accepted; R1-A waived. Overlay button fit in becc43d |
-| P5 | [zh-CN localization pass](005-zh-localization.md) | review | 2026-12-08 | R1 pass; owner manual checks pending |
+| P5 | [zh-CN localization pass](005-zh-localization.md) | done | 2026-12-08 | Accepted; R1 pass. Baseline tray test fixed in 6fb4379 |
 
 ## Ideas
 <!-- One line each, numbered F1, F2, … and never renumbered. When promoted, mark it "→ P<N>". -->
