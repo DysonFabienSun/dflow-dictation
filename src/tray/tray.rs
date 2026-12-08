@@ -1382,7 +1382,7 @@ impl App {
         if self
             .recording
             .as_ref()
-            .is_some_and(|recording| recording.previewing() && !recording.finishing)
+            .is_some_and(|recording| !recording.finishing)
         {
             if let Some(hold) = self.hold {
                 if matches!(hold.input, HoldInput::Button) {
