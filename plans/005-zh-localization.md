@@ -101,7 +101,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
     - `src/tray/tray.rs:1448` "无法重启 DFlow。"
   - Keep 。 in the multi-sentence strings at `src/setup.rs:15`, `:22` and `:135`.
   - Check: `cargo test --locked`. An awk pass over a fresh inventory shows 。-final Chinese strings only at those three lines.
-- [ ] S6 `README.zh-CN.md`:
+- [x] S6 `README.zh-CN.md`:
   - Apply Q4–Q11: 便签 → 便笺; app names per Q5; 自动整理/正在整理/跳过整理/每次整理 → the Q7 wording; 词表 → 词典; and the heading "ChatGPT 语音词典和自动 AI 润色".
   - Where the copied result is meant, 转写结果 → 听写结果: lines 9 and 15. Leave "转写结果会实时显示" (line 37, live text) and "原始转写" (line 82) as they are. Where a UI name is quoted, use the new label: **知道了** (line 42) and **复制上次听写结果**.
   - 命令栏 → 命令列表 (line 54).
@@ -140,6 +140,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **S3:** `cargo test --locked` passed (75 passed, 1 ignored fixture).
 - **S4:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "关闭听写设置" src` returned no matches.
 - **S5:** `cargo test --locked` passed (75 passed, 1 ignored fixture). The regenerated inventory found sentence-final 。 only at `src/setup.rs:15`, `:22` and `:135`.
+- **S6:** The README `rg` check found only the two introductory English app names. The live-text wording, original transcript references, and 整理长段文字 were retained.
 
 ## Review
 <!-- Reviewer only. -->
