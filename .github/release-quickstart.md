@@ -11,7 +11,7 @@ If you used `dflow-tray.exe`, launch `dflow-dictation.exe` instead and re-enable
 
 Install Codex CLI, run `codex login` with your ChatGPT account, and allow Windows microphone access. On first launch, choose **Enable cloud dictation** to use that sign-in and send audio to OpenAI at `chatgpt.com`. Choose **Continue without dictation** to use the scratchpad for local editing.
 
-Open **Dictation setup** to check sign-in, choose a microphone, and run an optional test recording. The proxy starts disabled. Use **ChatGPT Voice Dictionary** to add or remove entries for your account. Changes also affect dictation in ChatGPT.
+Open **Settings** from the tray menu or **Dictation setup** from the scratchpad's `/settings` menu to check sign-in, choose a microphone, and run an optional test recording. The proxy starts disabled. Use **ChatGPT Voice Dictionary** to add or remove entries for your account. Changes also affect dictation in ChatGPT.
 
 **Clean up after dictation** is off by default and needs a current Codex CLI on PATH. Each cleanup runs one GPT-6 Luna request and uses additional tokens from your ChatGPT plan’s Codex allowance. The amount varies with the transcript and vocabulary. Applicable credits or billing may apply. [Codex usage and billing](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 
