@@ -1,6 +1,6 @@
 # P5 — zh-CN localization pass
 
-Status: ready
+Status: in progress
 Base: 1a2798f
 Created: 2026-12-08 · Approved: 2026-12-08
 
@@ -46,7 +46,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **Scope:** don't touch English wording beyond Q16. Don't edit `ref-src/`.
 
 ## Steps
-- [ ] S1 Placeholder (Q1–Q3).
+- [x] S1 Placeholder (Q1–Q3).
   - In `src/ui.rs`, add `PLACEHOLDER` as described in Q1 and render the placeholder with the locale's text and style.
   - Add a `ui` test that draws an empty note in each locale into a `TestBackend` buffer. Assert the text, that English cells are italic and Chinese cells are not, and that the fg is DarkGray in both.
   - Check: `cargo test --locked --bin dflow ui::`
@@ -132,6 +132,10 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 
 ## Execution notes
 <!-- Executor only. -->
+
+- **Baseline (2026-12-08, `28d482c`, clean main):** `cargo fmt --check` passed. `cargo test --locked` passed 73 tests, failed 1, and left 1 ignored. The isolated rerun of `tray::tests::preview_shortcut_centres_labels_and_accepts_clicks` reproduced the failure at `src/tray/tray.rs:2789`. The Stop button rect was (385, 73, 560, 96) and the Transcribing rect was (457, 73, 560, 96).
+- **Baseline deviation:** The coordinator approved a separate test-only fix before S1. `6fb4379` replaces the stale equal-rectangle assertion with checks for label fit, shared top and right edges, and equal height. The isolated tray test passed after the fix.
+- **S1:** `cargo test --locked --bin dflow ui::` passed all four UI tests, including the new bilingual placeholder test at 80 × 24.
 
 ## Review
 <!-- Reviewer only. -->

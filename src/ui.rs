@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const SECONDARY: Style = Style::new().fg(Color::DarkGray);
+const PLACEHOLDER: Style = Style::new().fg(Color::DarkGray);
 const ACCENT: Style = Style::new().fg(Color::Cyan);
 const SELECTED: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const NOTE_SELECTION: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -146,10 +147,17 @@ fn draw_note(frame: &mut Frame, app: &mut App, area: Rect) {
         top
     };
     if app.editor.text().is_empty() && app.panes.is_empty() {
+        let style = match app.locale {
+            Locale::English => PLACEHOLDER.add_modifier(Modifier::ITALIC),
+            Locale::SimplifiedChinese => PLACEHOLDER,
+        };
         frame.render_widget(
-            Paragraph::new(app.locale.text("Type or dictate a note.", "输入或听写便笺"))
-                .style(SECONDARY)
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(app.locale.text(
+                "Type, or press Ctrl+Space to dictate",
+                "（输入文字，或按 Ctrl+Space 开始听写）",
+            ))
+            .style(style)
+            .wrap(Wrap { trim: false }),
             area,
         );
     } else {
@@ -309,6 +317,41 @@ mod tests {
     use crate::config::Config;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn empty_note_uses_the_localized_placeholder_style() {
+        for (locale, expected, italic) in [
+            (
+                Locale::English,
+                "Type, or press Ctrl+Space to dictate",
+                true,
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "（输入文字，或按 Ctrl+Space 开始听写）",
+                false,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = Config::load_for(directory.path().join("dflow.toml"), Some(locale));
+            let mut app = App::new(config, directory.path().join("history"));
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let frame = terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let mut column = app.note_area.x;
+            for symbol in expected.graphemes(true) {
+                let cell = &frame.buffer[(column, 0)];
+                assert_eq!(cell.symbol(), symbol);
+                assert_eq!(cell.fg, Color::DarkGray);
+                assert_eq!(cell.modifier.contains(Modifier::ITALIC), italic);
+                column += symbol.width() as u16;
+            }
+            assert!(
+                frame.buffer.content[usize::from(column)..80]
+                    .iter()
+                    .all(|cell| cell.symbol() == " ")
+            );
+        }
+    }
 
     #[test]
     fn chinese_footer_and_copy_message_use_display_cells() {
