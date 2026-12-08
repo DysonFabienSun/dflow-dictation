@@ -63,6 +63,7 @@ pub fn devices(locale: Locale) -> Result<Vec<InputDevice>, String> {
 pub enum Update {
     Live,
     QuietInput(bool),
+    Reconnecting(bool),
     Finishing,
     Transcript(String),
     Cleaning,
@@ -199,8 +200,12 @@ fn record(
         settings.clone(),
         locale,
         move || capture_state.load(Ordering::Acquire) == CANCELLED,
-        move |text| {
-            send_update(&update_state, &stream_updates, Update::Transcript(text));
+        move |update| {
+            let update = match update {
+                crate::stream::RecordingUpdate::Transcript(text) => Update::Transcript(text),
+                crate::stream::RecordingUpdate::Reconnecting(active) => Update::Reconnecting(active),
+            };
+            send_update(&update_state, &stream_updates, update);
         },
     );
     let mut pcm = PcmFrames::new(config.sample_rate);

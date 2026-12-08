@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 pub(super) const SAMPLE_RATE: u32 = 24_000;
 pub(super) const FRAME_SAMPLES: usize = 1024;
-pub(super) use recording::{Recording, ResultOfRecording};
+pub(super) use recording::{Recording, RecordingUpdate, ResultOfRecording};
 
 fn start(session_id: &str, segment: usize) -> Value {
     json!({

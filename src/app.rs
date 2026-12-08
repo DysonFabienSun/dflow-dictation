@@ -525,7 +525,7 @@ impl App {
                 Update::Live if dictation.phase == DictationPhase::Pending => {
                     dictation.phase = DictationPhase::Live { quiet: false };
                 }
-                Update::Live => {}
+                Update::Live | Update::Reconnecting(_) => {}
                 Update::QuietInput(quiet) => {
                     if let DictationPhase::Live {
                         quiet: input_quiet, ..

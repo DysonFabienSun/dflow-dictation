@@ -43,6 +43,11 @@ enum Input {
     Socket(usize, Reply),
 }
 
+pub(crate) enum RecordingUpdate {
+    Transcript(String),
+    Reconnecting(bool),
+}
+
 pub(crate) struct Recording {
     input: Sender<Input>,
     worker: JoinHandle<Option<ResultOfRecording>>,
@@ -53,7 +58,7 @@ impl Recording {
         settings: Settings,
         locale: Locale,
         cancelled: impl Fn() -> bool + Send + 'static,
-        notify: impl Fn(String) + Send + 'static,
+        notify: impl Fn(RecordingUpdate) + Send + 'static,
     ) -> Self {
         Self::spawn(
             Service::new(settings, locale),
@@ -67,7 +72,7 @@ impl Recording {
         service: Service,
         timings: Timings,
         cancelled: impl Fn() -> bool + Send + 'static,
-        notify: impl Fn(String) + Send + 'static,
+        notify: impl Fn(RecordingUpdate) + Send + 'static,
     ) -> Self {
         let (input, receive) = mpsc::channel();
         let send = input.clone();
@@ -208,6 +213,7 @@ struct Manager {
     stopping: bool,
     error: Option<String>,
     retries: usize,
+    published_reconnecting: bool,
     published_text: String,
     transcript_changed: bool,
 }
@@ -223,6 +229,7 @@ impl Manager {
             stopping: false,
             error: None,
             retries: 0,
+            published_reconnecting: false,
             published_text: String::new(),
             transcript_changed: false,
         };
@@ -363,12 +370,17 @@ impl Manager {
         }
     }
 
-    fn publish(&mut self, notify: &impl Fn(String)) {
+    fn publish(&mut self, notify: &impl Fn(RecordingUpdate)) {
+        let reconnecting = self.retries != 0;
+        if self.published_reconnecting != reconnecting {
+            self.published_reconnecting = reconnecting;
+            notify(RecordingUpdate::Reconnecting(reconnecting));
+        }
         if std::mem::take(&mut self.transcript_changed) {
             let text = self.transcript.text();
             if self.published_text != text {
                 self.published_text = text.clone();
-                notify(text);
+                notify(RecordingUpdate::Transcript(text));
             }
         }
     }
@@ -480,8 +492,11 @@ mod tests {
         );
     }
 
-    fn start_recording(service: Service) -> (Recording, Receiver<String>, Arc<AtomicBool>) {
+    fn start_recording(
+        service: Service,
+    ) -> (Recording, Receiver<String>, Receiver<bool>, Arc<AtomicBool>) {
         let (updates, received) = mpsc::channel();
+        let (connections, reconnects) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&cancelled);
         let recording = Recording::spawn(
@@ -493,11 +508,16 @@ mod tests {
                 close: Duration::from_secs(1),
             },
             move || state.load(Ordering::Acquire),
-            move |notice| {
-                let _ = updates.send(notice);
+            move |notice| match notice {
+                RecordingUpdate::Transcript(text) => {
+                    let _ = updates.send(text);
+                }
+                RecordingUpdate::Reconnecting(reconnecting) => {
+                    let _ = connections.send(reconnecting);
+                }
             },
         );
-        (recording, received, cancelled)
+        (recording, received, reconnects, cancelled)
     }
 
     fn next(received: &Receiver<String>) -> String {
@@ -536,7 +556,7 @@ mod tests {
             close(&mut first);
             close(&mut second);
         });
-        let (recording, updates, _) = start_recording(service);
+        let (recording, updates, _, _) = start_recording(service);
         recording.audio(vec![1; FRAME_SAMPLES]);
         assert_eq!(next(&updates), "First");
         assert_eq!(next(&updates), "First words");
@@ -574,7 +594,7 @@ mod tests {
             transcript(&mut second, "transcript.final", 1, TOKEN);
             close(&mut second);
         });
-        let (recording, updates, _) = start_recording(service);
+        let (recording, updates, reconnects, _) = start_recording(service);
         recording.audio(vec![123; FRAME_SAMPLES]);
         wait_for_second
             .recv_timeout(Duration::from_secs(3))
@@ -585,6 +605,7 @@ mod tests {
         recording.stop();
         let result = recording.join().unwrap().unwrap();
         assert_eq!(result.failed, vec![(0, vec![123; FRAME_SAMPLES])]);
+        assert_eq!(reconnects.into_iter().collect::<Vec<_>>(), [true, false]);
         fixture.join().unwrap();
     }
 
@@ -597,7 +618,7 @@ mod tests {
             transcript(&mut socket, "transcript.segment", 1, "Partial");
             close(&mut socket);
         });
-        let (recording, updates, _) = start_recording(service);
+        let (recording, updates, _, _) = start_recording(service);
         recording.audio(vec![1; FRAME_SAMPLES]);
         assert_eq!(next(&updates), "Partial");
         recording.stop();
@@ -621,7 +642,7 @@ mod tests {
                 ))
             ));
         });
-        let (recording, updates, cancelled) = start_recording(service);
+        let (recording, updates, _, cancelled) = start_recording(service);
         wait_for_start.recv_timeout(Duration::from_secs(3)).unwrap();
         cancelled.store(true, Ordering::Release);
         assert!(recording.join().unwrap().is_none());

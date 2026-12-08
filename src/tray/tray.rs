@@ -1412,7 +1412,7 @@ impl App {
                     recording.finishing = true;
                     redraw = true;
                 }
-                Ok(Update::Live | Update::QuietInput(_)) => {}
+                Ok(Update::Live | Update::QuietInput(_) | Update::Reconnecting(_)) => {}
                 Ok(Update::Transcript(text)) => {
                     if recording.transcript != text {
                         recording.transcript = text;
