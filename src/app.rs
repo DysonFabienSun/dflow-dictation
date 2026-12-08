@@ -240,7 +240,7 @@ impl Pane {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DictationPhase {
     Pending,
-    Live { quiet: bool },
+    Live { quiet: bool, reconnecting: bool },
     Finishing,
     Cleaning,
 }
@@ -349,11 +349,33 @@ impl App {
         let locale = self.locale;
         if let Some(dictation) = &self.dictation {
             return match dictation.phase {
-                DictationPhase::Pending => ("", false),
+                DictationPhase::Pending => (
+                    locale.text(
+                        "Starting microphone… · Esc cancel",
+                        "正在启动麦克风… · Esc 取消",
+                    ),
+                    false,
+                ),
+                DictationPhase::Live {
+                    reconnecting: true, ..
+                } => (
+                    if dictation.gesture == SpaceGesture::Hold {
+                        locale.text(
+                            "● Recording · Reconnecting… · release Space to stop",
+                            "● 正在录音 · 正在重新连接… · 松开空格键停止",
+                        )
+                    } else {
+                        locale.text(
+                            "● Recording · Reconnecting… · Ctrl+Space stop · Esc cancel",
+                            "● 正在录音 · 正在重新连接… · Ctrl+Space 停止 · Esc 取消",
+                        )
+                    },
+                    true,
+                ),
                 DictationPhase::Live { quiet: true, .. } => (
                     locale.text(
-                        "Mic input is quiet · check /device or input gain",
-                        "麦克风输入音量较低 · 请检查 /device 或提高输入音量",
+                        "● Recording · Mic is quiet, check /device · Esc cancel",
+                        "● 正在录音 · 麦克风音量较低，请检查 /device · Esc 取消",
                     ),
                     true,
                 ),
@@ -383,10 +405,7 @@ impl App {
                     false,
                 ),
                 DictationPhase::Finishing => (
-                    locale.text(
-                        "Finishing transcription… · Esc cancel",
-                        "正在完成转写… · Esc 取消",
-                    ),
+                    locale.text("Transcribing… · Esc cancel", "正在转写… · Esc 取消"),
                     false,
                 ),
                 DictationPhase::Cleaning => (
@@ -523,9 +542,17 @@ impl App {
             redraw = true;
             match update {
                 Update::Live if dictation.phase == DictationPhase::Pending => {
-                    dictation.phase = DictationPhase::Live { quiet: false };
+                    dictation.phase = DictationPhase::Live {
+                        quiet: false,
+                        reconnecting: false,
+                    };
                 }
-                Update::Live | Update::Reconnecting(_) => {}
+                Update::Live => {}
+                Update::Reconnecting(active) => {
+                    if let DictationPhase::Live { reconnecting, .. } = &mut dictation.phase {
+                        *reconnecting = active;
+                    }
+                }
                 Update::QuietInput(quiet) => {
                     if let DictationPhase::Live {
                         quiet: input_quiet, ..
@@ -2597,7 +2624,10 @@ mod tests {
         app.dictation = Some(Dictation {
             session,
             gesture: SpaceGesture::Toggle,
-            phase: DictationPhase::Live { quiet: false },
+            phase: DictationPhase::Live {
+                quiet: false,
+                reconnecting: false,
+            },
             range: cursor..cursor,
         });
 
@@ -2634,7 +2664,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_input_warning_restores_the_recording_footer_when_input_recovers() {
+    fn dictation_footer_tracks_starting_quiet_reconnecting_and_finishing() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
         let (session, send) = Session::test_channel();
@@ -2644,16 +2674,43 @@ mod tests {
             phase: DictationPhase::Pending,
             range: 0..0,
         });
+        app.locale = Locale::SimplifiedChinese;
+        assert_eq!(app.status(), ("正在启动麦克风… · Esc 取消", false));
         send.send(Update::Live).unwrap();
         app.tick();
-        app.locale = Locale::SimplifiedChinese;
         assert!(app.status().0.contains("Ctrl+Space"));
         send.send(Update::QuietInput(true)).unwrap();
         app.tick();
-        assert!(app.status().0.contains("麦克风输入音量较低"));
+        assert_eq!(
+            app.status(),
+            (
+                "● 正在录音 · 麦克风音量较低，请检查 /device · Esc 取消",
+                true
+            )
+        );
+        send.send(Update::Reconnecting(true)).unwrap();
+        app.tick();
+        assert_eq!(
+            app.status(),
+            (
+                "● 正在录音 · 正在重新连接… · Ctrl+Space 停止 · Esc 取消",
+                true
+            )
+        );
+        app.dictation.as_mut().unwrap().gesture = SpaceGesture::Hold;
+        assert_eq!(
+            app.status(),
+            ("● 正在录音 · 正在重新连接… · 松开空格键停止", true)
+        );
+        send.send(Update::Reconnecting(false)).unwrap();
+        app.tick();
+        assert!(app.status().0.contains("/device"));
         send.send(Update::QuietInput(false)).unwrap();
         app.tick();
-        assert!(app.status().0.contains("Ctrl+Space"));
+        assert!(app.status().0.contains("松开空格键停止"));
+        send.send(Update::Finishing).unwrap();
+        app.tick();
+        assert_eq!(app.status(), ("正在转写… · Esc 取消", false));
     }
 
     #[test]
