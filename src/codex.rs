@@ -78,7 +78,7 @@ fn read_login(path: &Path, locale: Locale) -> Result<Login, String> {
         if e.kind() == std::io::ErrorKind::NotFound {
             locale
                 .text(
-                    "Codex login file not found. Run codex login or set the path in /provider.",
+                    "Codex login file not found. Run codex login or set the auth file in Settings.",
                     "找不到 Codex 登录文件，请运行 codex login 或在设置中指定路径",
                 )
                 .to_owned()
@@ -195,7 +195,7 @@ pub(crate) fn client(
     if proxy.enabled {
         builder = builder.proxy(reqwest::Proxy::all(proxy.url.as_str()).map_err(|_| {
             locale.text(
-                "Invalid proxy configuration. Check /proxy.",
+                "Invalid proxy configuration. Check the proxy in Settings.",
                 "代理配置无效，请检查网络代理设置",
             )
         })?);
@@ -212,7 +212,7 @@ pub(crate) fn client(
 pub(crate) fn connection_error(proxied: bool, locale: Locale) -> &'static str {
     if proxied {
         locale.text(
-            "Could not reach Codex transcription. Check /proxy and your connection.",
+            "Could not reach Codex transcription. Check the proxy in Settings and your connection.",
             "无法连接 ChatGPT 转写服务，请检查网络连接和代理设置",
         )
     } else {
