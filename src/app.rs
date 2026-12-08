@@ -68,6 +68,7 @@ enum Action {
 pub struct Row {
     pub name: String,
     pub detail: String,
+    pub note: Option<&'static str>,
     action: Action,
 }
 
@@ -80,8 +81,14 @@ impl Row {
         Self {
             name: name.into(),
             detail: detail.into(),
+            note: None,
             action,
         }
+    }
+
+    fn with_note(mut self, note: &'static str) -> Self {
+        self.note = Some(note);
+        self
     }
 }
 
@@ -107,6 +114,8 @@ pub struct Menu {
     pub selected: usize,
 }
 
+pub const COMMAND_ROWS: usize = 5;
+
 pub struct CommandQuery {
     text: String,
     slash_prompt: bool,
@@ -123,21 +132,19 @@ impl CommandQuery {
 }
 
 impl Menu {
-    pub fn visible(&self) -> Vec<&Row> {
-        let limit = if self.query.is_some() {
-            5
-        } else {
-            self.rows.len()
-        };
+    pub fn matching_rows(&self) -> Vec<&Row> {
         self.rows
             .iter()
             .filter(|row| {
                 self.query.as_ref().is_none_or(|query| {
                     let text = query.text.strip_prefix('/').unwrap_or(&query.text);
-                    row.name.trim_start_matches('/').starts_with(text)
+                    if row.name.starts_with(':') {
+                        query.text.starts_with(':') && row.name.starts_with(text)
+                    } else {
+                        row.name.trim_start_matches('/').starts_with(text)
+                    }
                 })
             })
-            .take(limit)
             .collect()
     }
 
@@ -146,16 +153,17 @@ impl Menu {
             KeyCode::Esc => return Some(Action::Back),
             KeyCode::Enter => {
                 return self
-                    .visible()
+                    .matching_rows()
                     .get(self.selected)
                     .map(|row| row.action.clone());
             }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.visible().len().saturating_sub(1))
+                self.selected =
+                    (self.selected + 1).min(self.matching_rows().len().saturating_sub(1))
             }
             KeyCode::Tab if self.query.is_some() => {
-                if let Some(row) = self.visible().get(self.selected) {
+                if let Some(row) = self.matching_rows().get(self.selected) {
                     let text = row.name.trim_start_matches('/').to_owned();
                     self.query.as_mut().unwrap().text = text;
                     self.selected = 0;
@@ -432,14 +440,19 @@ impl App {
                 false,
             );
         }
-        if !self.panes.is_empty() {
-            return (
-                locale.text(
+        if let Some(pane) = self.panes.last() {
+            let footer = match pane {
+                Pane::Help => locale.text("Esc close", "Esc 关闭"),
+                Pane::TextInput { .. } => locale.text(
+                    "Ctrl+U clear · Enter save · Esc back",
+                    "Ctrl+U 清空 · Enter 保存 · Esc 返回",
+                ),
+                Pane::Menu(_) => locale.text(
                     "↑↓ select · Enter confirm · Esc back",
                     "↑↓ 选择 · Enter 确认 · Esc 返回",
                 ),
-                false,
-            );
+            };
+            return (footer, false);
         }
         if let Some(error) = self.cache_error {
             return (error, true);
@@ -1443,7 +1456,7 @@ impl App {
         } else {
             (
                 locale.text("Turn on", "启用代理"),
-                locale.text("Use this proxy for Codex", "使用此代理连接 ChatGPT"),
+                locale.text("Use this proxy for ChatGPT", "使用此代理连接 ChatGPT"),
             )
         };
         Menu {
@@ -1514,15 +1527,13 @@ impl App {
         let locale = self.locale;
         let settings = &self.config.settings;
         let enabled = settings.cloud_dictation == Some(true);
-        let mut context = vec![setup::consent_text(locale).into()];
+        let mut context = Vec::new();
         if !enabled {
+            context.push(setup::consent_text(locale).into());
             context.push(setup::availability_hint(locale).into());
         }
         if !self.network.status.is_empty() {
             context.push(self.network.status.clone());
-        }
-        if enabled {
-            context.push(setup::cleanup_disclosure(locale).into());
         }
         if let Some(error) = &self.config.error {
             context.push(error.clone());
@@ -1533,7 +1544,7 @@ impl App {
         if !self.setup.test_result.is_empty() {
             context.push(format!(
                 "{} · {}",
-                locale.text("Test dictation", "听写测试"),
+                locale.text("Test dictation", "测试听写"),
                 self.setup.test_result
             ));
         }
@@ -1566,7 +1577,8 @@ impl App {
                         locale.text("Off", "已关闭")
                     },
                     Action::ToggleCleanup,
-                ),
+                )
+                .with_note(setup::cleanup_disclosure(locale)),
                 Row::new(
                     locale.text("Microphone", "麦克风"),
                     settings
@@ -1589,7 +1601,8 @@ impl App {
                     locale.text("Disable cloud dictation", "关闭云端听写"),
                     "",
                     Action::SetConsent(false),
-                ),
+                )
+                .with_note(setup::consent_text(locale)),
                 Row::new(locale.text("Close setup", "关闭听写设置"), "", Action::Back),
             ]);
         } else {
@@ -1703,7 +1716,7 @@ impl App {
             context: Vec::new(),
             selected: 0,
             rows: vec![
-                Row::new(locale.text("Device", "麦克风"), label, Action::Devices),
+                Row::new(locale.text("Microphone", "麦克风"), label, Action::Devices),
                 Row::new(
                     locale.text("Codex sign-in", "Codex 登录"),
                     "",
@@ -1874,7 +1887,7 @@ impl App {
         }
         Menu {
             kind: MenuKind::Devices,
-            title: locale.text("Input device", "输入设备"),
+            title: locale.text("Microphone", "麦克风"),
             rows,
             context,
             query: None,
@@ -1973,7 +1986,7 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
             Row::new(
                 "/settings",
                 locale.text(
-                    "View device, provider, and proxy settings",
+                    "Microphone, sign-in, proxy, language and dictation setup",
                     "查看麦克风、登录、代理和界面设置",
                 ),
                 Action::Settings,
@@ -2008,12 +2021,12 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
             ),
             Row::new(
                 "/help",
-                locale.text("Show keyboard shortcuts", "显示键盘快捷键"),
+                locale.text("Show keyboard shortcuts · :h", "显示键盘快捷键 · :h"),
                 Action::Help,
             ),
             Row::new(
                 "/quit",
-                locale.text("Return to PowerShell", "返回 PowerShell"),
+                locale.text("Return to PowerShell · :q", "返回 PowerShell · :q"),
                 Action::Quit,
             ),
             Row::new(
@@ -2335,8 +2348,9 @@ mod tests {
             };
             assert_eq!(menu.query.as_ref().unwrap().display(), prefix);
             assert_eq!(
-                menu.visible()
+                menu.matching_rows()
                     .iter()
+                    .take(COMMAND_ROWS)
                     .map(|row| row.name.as_str())
                     .collect::<Vec<_>>(),
                 ["/clear", "/copy", "/history", "/lowercase", "/settings"]
@@ -2499,7 +2513,7 @@ mod tests {
             panic!("expected the language menu");
         };
         assert_eq!(
-            menu.visible()
+            menu.matching_rows()
                 .iter()
                 .map(|row| row.name.as_str())
                 .collect::<Vec<_>>(),
@@ -2517,6 +2531,32 @@ mod tests {
         assert_eq!(menu.title, "设置");
         assert_eq!(menu.rows[3].name, "界面语言");
         assert_eq!(menu.rows[3].detail, "简体中文");
+    }
+
+    #[test]
+    fn enabled_setup_keeps_disclosures_on_their_own_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load_for(
+            directory.path().join("dflow.toml"),
+            Some(Locale::English),
+        ));
+        app.config.settings.cloud_dictation = Some(true);
+        app.setup.test_result = "A test result.".into();
+        let menu = app.setup_menu();
+        assert_eq!(menu.context, ["Test dictation · A test result."]);
+        assert_eq!(menu.rows[menu.selected].note, None);
+        let cleanup = menu
+            .rows
+            .iter()
+            .find(|row| matches!(row.action, Action::ToggleCleanup))
+            .unwrap();
+        assert_eq!(cleanup.note, Some(setup::cleanup_disclosure(app.locale)));
+        let consent = menu
+            .rows
+            .iter()
+            .find(|row| matches!(row.action, Action::SetConsent(false)))
+            .unwrap();
+        assert_eq!(consent.note, Some(setup::consent_text(app.locale)));
     }
 
     #[test]

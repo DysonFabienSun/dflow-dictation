@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Menu, Pane},
+    app::{App, COMMAND_ROWS, Menu, Pane},
     editor::{caret_position, note_rows},
 };
 use dflow_scratchpad::locale::Locale;
@@ -44,16 +44,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             vec![
                 Line::styled(title, ACCENT),
                 Line::raw(clip_end(text, content.width as usize).to_owned()),
-                Line::styled(
-                    format!(
-                        "{hint} · {}",
-                        locale.text(
-                            "Ctrl+U clear · Enter save · Esc back",
-                            "Ctrl+U 清空 · Enter 保存 · Esc 返回"
-                        )
-                    ),
-                    SECONDARY,
-                ),
+                Line::styled(hint, SECONDARY),
             ]
         }
         Some(Pane::Help) => vec![
@@ -73,7 +64,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 "Esc or Ctrl+/ commands · :h help · :u undo · :q quit",
                 "Esc 或 Ctrl+/ 命令列表 · :h 帮助 · :u 撤销 · :q 退出",
             )),
-            Line::styled(locale.text("Esc close", "Esc 关闭"), SECONDARY),
         ],
         None => Vec::new(),
     };
@@ -202,25 +192,39 @@ fn menu_lines(menu: &Menu, width: u16, height: u16, locale: Locale) -> Vec<Line<
     if height == 0 {
         return Vec::new();
     }
-    let visible = menu.visible();
+    let visible = menu.matching_rows();
     let mut lines = vec![if let Some(query) = &menu.query {
-        Line::styled(query.display(), SELECTED)
+        let mut title = vec![Span::styled(query.display(), SELECTED)];
+        let more = visible.len().saturating_sub(COMMAND_ROWS);
+        if more > 0 {
+            let suffix = locale
+                .text(" · {count} more", " · 另有 {count} 项")
+                .replace("{count}", &more.to_string());
+            title.push(Span::styled(suffix, SECONDARY));
+        }
+        Line::from(title)
     } else {
         Line::styled(menu.title, SELECTED)
     }];
     let narrow = width < 55;
     let context_capacity = (height as usize).saturating_sub(2 + usize::from(narrow));
+    let selected_note = visible.get(menu.selected).and_then(|row| row.note);
     lines.extend(
         menu.context
             .iter()
+            .map(String::as_str)
+            .chain(selected_note)
             .filter(|line| !line.is_empty())
             .flat_map(|line| note_rows(line, width as usize))
             .take(context_capacity)
             .map(|line| Line::styled(line.text, SECONDARY)),
     );
-    let available = (height as usize)
+    let mut available = (height as usize)
         .saturating_sub(lines.len() + usize::from(narrow))
         .max(1);
+    if menu.query.is_some() {
+        available = available.min(COMMAND_ROWS);
+    }
     let first = menu.selected.saturating_sub(available - 1);
     let name_width = visible
         .iter()
@@ -343,6 +347,53 @@ mod tests {
             .collect();
         assert_eq!(rows[0], "便笺内容");
         assert!(rows.iter().any(|row| row == "键盘快捷键"));
+        assert_eq!(app.status(), ("Esc 关闭", false));
         assert!(!app.note_area.is_empty());
+    }
+
+    #[test]
+    fn command_window_scrolls_to_quit_and_text_input_has_its_own_footer() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::load_for(directory.path().join("dflow.toml"), Some(Locale::English));
+        let mut app = App::new(config, directory.path().join("history"));
+        let press = |app: &mut App, code| {
+            app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        app.event(Event::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::CONTROL,
+        )));
+        for _ in 0..11 {
+            press(&mut app, KeyCode::Down);
+        }
+        let Some(Pane::Menu(menu)) = app.panes.last() else {
+            panic!("expected the command menu");
+        };
+        let lines = menu_lines(menu, 78, 22, Locale::English);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0].to_string(), "/ · 7 more");
+        assert!(lines[5].to_string().starts_with("› /quit"));
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        for key in "/proxy".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            press(&mut app, key);
+        }
+        let Some(Pane::Menu(menu)) = app.panes.last() else {
+            panic!("expected the proxy menu");
+        };
+        let edit = menu
+            .rows
+            .iter()
+            .position(|row| row.name == "Edit address")
+            .unwrap();
+        for _ in 0..edit {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.status(),
+            ("Ctrl+U clear · Enter save · Esc back", false)
+        );
     }
 }
