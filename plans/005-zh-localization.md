@@ -157,3 +157,23 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 
 ## Review
 <!-- Reviewer only. -->
+
+### R1 — 2026-12-08
+Verdict: pass (owner's manual checks pending)
+Reviewed: 28d482c..45db530
+Checks run:
+- `git status` → clean. `git diff 28d482c..HEAD --stat` → 12 files, all in scope (src, README.zh-CN.md, plans).
+- Read the full diff of `src/` and `README.zh-CN.md`. Every S1–S6 string matches the plan's wording, including all three "完成" rows (S4) and the split 知道了 / 关闭 labels (S3). `src/codex.rs:318` is unchanged, as decided.
+- `cargo fmt --check` → clean.
+- `cargo clippy --locked --all-targets` → no warnings.
+- `cargo test --locked` → 75 passed, 1 ignored (the existing fake app server fixture), 0 failed.
+- `rg -n "整理|「|」|UTF-16 单元|关闭提示|按住可持续|跟随系统语言设置|本地代理|输入或听写便笺|关闭听写设置" src` → no matches.
+- `rg -n "便签|命令栏|关闭提示|词表|自动整理|跳过整理|正在整理|每次整理|DFlow Dictation|DFlow Scratchpad" README.zh-CN.md` → only line 9, the two Q5 introduction mentions.
+- `rg -n '[\p{Han}]。"' src` plus reading `setup.rs:17` and `:24` → strings ending in 。 appear only in the three multi-sentence strings (`setup.rs:15`, `:22`, `:135`).
+- `AGENTS.md` (local, git-ignored) → `## Localization` is 11 lines and covers the S7 glossary and style overrides.
+- `cargo build --release --locked --bins` → up to date. SHA-256 of `target/release/dflow.exe` and `dflow-dictation.exe` match the playtest copies.
+- Not run by the reviewer: the owner's manual checks (placeholder at 80 × 24 in both languages, overlay labels and fit).
+Findings:
+- **R1-A** [note] `6fb4379` replaced the stale equal-rectangle tray test with checks for label fit, shared top and right edges, and equal height. This is a fair test of the `becc43d` behaviour, not a weaker one. It was approved as a baseline deviation.
+- **R1-B** [note] The plan's S7 check (`git diff --stat` shows only `AGENTS.md`) could not work because `AGENTS.md` is git-ignored here. Future plans that edit `AGENTS.md` in this repo should check the file's contents instead.
+- **R1-C** [note] `src/dictionary.rs:101` "1–{} 个字符" counts UTF-16 units, so emoji and CJK Extension B characters count as two. Accepted as wording in Q14.
