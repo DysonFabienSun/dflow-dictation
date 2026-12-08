@@ -4,7 +4,7 @@
 
 <img src="assets/dflow.svg" alt="DFlow icon" width="72">
 
-**ChatGPT-powered dictation for Windows.** DFlow gives you a tray app for dictating into other apps and a keyboard-first scratchpad for longer drafts.
+**ChatGPT-powered dictation for Windows using the subscription you already have.** DFlow gives you a tray app for dictating into other apps and a keyboard-first scratchpad for longer drafts.
 
 ## Before you start
 

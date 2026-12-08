@@ -4,7 +4,7 @@
 
 <img src="assets/dflow.svg" alt="DFlow 图标" width="72">
 
-**基于 ChatGPT 的 Windows 听写工具。** DFlow 听写（DFlow Dictation）的听写结果可粘贴到其他应用。DFlow 便笺（DFlow Scratchpad）适合用键盘编辑长篇草稿。
+**使用现有 ChatGPT 订阅的 Windows 听写工具。** DFlow 听写（DFlow Dictation）的听写结果可粘贴到其他应用。DFlow 便笺（DFlow Scratchpad）适合用键盘编辑长篇草稿。
 
 ## 使用须知
 
@@ -22,7 +22,7 @@ DFlow 是非官方项目，与 OpenAI 无隶属关系，也未获得其认可。
 
 ### 系统要求
 
-支持 Windows 11。安装了 Windows Terminal 的 Windows 10 预计也能运行，目前尚未测试。 在 Windows Terminal 中使用任意 shell 打开 DFlow 便笺，例如 PowerShell（`pwsh`）、Windows PowerShell 或命令提示符。如果默认终端应用是 Windows Terminal，也可以直接双击 `dflow.exe`。DFlow 听写在通知区域运行，无需终端。
+支持 Windows 11。安装了 Windows Terminal 的 Windows 10 预计也能运行，目前尚未测试。在 Windows Terminal 中使用任意 shell 打开 DFlow 便笺，例如 PowerShell（`pwsh`）、Windows PowerShell 或命令提示符。如果默认终端应用是 Windows Terminal，也可以直接双击 `dflow.exe`。DFlow 听写在通知区域运行，无需终端。
 
 ### 下载与配置
 
