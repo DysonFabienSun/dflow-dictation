@@ -4,13 +4,31 @@
 
 <img src="assets/dflow.svg" alt="DFlow icon" width="72">
 
-**ChatGPT-powered dictation for Windows using the subscription you already have.** DFlow reuses your ChatGPT sign-in from Codex CLI, including accounts on ChatGPT Plus or Pro. There's no separate DFlow subscription or OpenAI API key to set up.
+**ChatGPT-powered dictation for Windows.** DFlow gives you a tray app for dictating into other apps and a keyboard-first scratchpad for longer drafts.
 
-Use a global hotkey to dictate from the tray, or capture, edit, and save text in the scratchpad. Both apps show words as you speak and can refine earlier wording as more of the sentence comes in.
+## Before you start
+
+DFlow is an unofficial project with no affiliation with or endorsement from OpenAI. Dictation and Voice Dictionary use private ChatGPT endpoints through your Codex sign-in. These endpoints may change or stop working at any time. DFlow sends dictation audio to OpenAI at `chatgpt.com`. Use DFlow at your discretion under the terms of your ChatGPT account.
+
+## Highlights
+
+- Use your existing ChatGPT Plus or Pro subscription without an API key or an extra dictation fee.
+- Dictate into any app via the tray hotkey and clipboard, or write longer drafts in the keyboard-first scratchpad.
+- See words as you speak. DFlow keeps recording through network drops and keeps the audio in memory for recovery.
+- Use the app in English or Simplified Chinese and configure a built-in HTTP or SOCKS5 proxy for dictation.
+- Use optional AI cleanup, manage your ChatGPT Voice Dictionary, and let local agents such as Codex CLI write into the note through MCP.
 
 ## Install or upgrade on Windows
 
+### Requirements
+
+Windows 11 is supported. Windows 10 with Windows Terminal installed should work and is untested. Open DFlow Scratchpad from any shell in Windows Terminal, including PowerShell (`pwsh`), Windows PowerShell, or Command Prompt. You can also double-click `dflow.exe` if Windows Terminal is your default terminal app. DFlow Dictation runs in the notification area and needs no terminal.
+
+### Download and setup
+
 Download either or both executables under **Assets** and save them to a writable folder. Choose **DFlow Dictation** (`dflow-dictation.exe`) to dictate to the clipboard or **DFlow Scratchpad** (`dflow.exe`) to dictate into a saved note. [GitHub Releases](https://github.com/DysonFabienSun/dflow-dictation/releases)
+
+The executables are unsigned, so Windows SmartScreen may show “Windows protected your PC.” Compare the file’s SHA-256 hash with the digest on the release page before choosing **More info → Run anyway**.
 
 For cloud dictation, install Codex CLI, run `codex login` with your ChatGPT account, and allow Windows microphone access. DFlow uses the existing file-backed Codex sign-in. Keep a current Codex CLI on PATH to use automatic cleanup. [OpenAI's Codex sign-in guide](https://learn.chatgpt.com/docs/auth)
 
@@ -40,7 +58,7 @@ Look for the dark-red microphone icon in the Windows notification area. If the p
 
 ### DFlow Scratchpad (`dflow.exe`)
 
-Run `.\dflow.exe` in PowerShell 7 under Windows Terminal. It works like Notepad and saves your note as you edit. Tap **Ctrl+Space** to start or stop dictation. After you stop, the footer shows **Transcribing…** while the transcript finishes.
+Run `.\dflow.exe` from any shell in Windows Terminal, or double-click it when Windows Terminal is the default terminal app. It works like Notepad and saves your note as you edit. Tap **Ctrl+Space** to start or stop dictation. After you stop, the footer shows **Transcribing…** while the transcript finishes.
 
 Drag to select text. Scroll with the wheel or drag to the top or bottom edge to extend a selection. `/copy` copies the whole note. **Ctrl+C** copies the selection, or the whole note if there’s no selection.
 
@@ -72,8 +90,6 @@ Each cleanup runs one GPT-6 Luna request and uses additional tokens from your Ch
 
 To keep the raw transcript, press **Esc** when **Cleaning up** appears in the scratchpad. In DFlow Dictation, press your dictation shortcut again, click **SKIP CLEANUP** above the preview, or choose **Skip cleanup** in the tray menu. DFlow also keeps the raw transcript if cleanup fails or reaches its 12-second deadline. The tray copies the raw transcript when cleanup starts and replaces it with the edited transcript when cleanup succeeds.
 
-Transcription and Voice Dictionary management use private ChatGPT endpoints. Availability depends on ChatGPT account access, and endpoint or authentication changes can interrupt these features.
-
 ## Connect a local agent
 
 Open DFlow normally and configure your local Windows MCP client to launch the same executable with `--mcp` over stdio. In PowerShell with Codex CLI, use the absolute path to your copy of DFlow.
@@ -97,3 +113,7 @@ cargo build --release --locked --bins
 Launch `target\release\dflow-dictation.exe` to dictate to the clipboard or run `.\target\release\dflow.exe` in Windows Terminal for the scratchpad.
 
 For maintainers, see the [release guide](.github/RELEASING.md).
+
+## Acknowledgements
+
+DFlow was inspired by [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice), which showed that ChatGPT dictation can be used through a Codex sign-in.

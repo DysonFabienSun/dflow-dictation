@@ -4,16 +4,34 @@
 
 <img src="assets/dflow.svg" alt="DFlow 图标" width="72">
 
-**使用现有 ChatGPT 订阅的 Windows 听写工具。** DFlow 沿用 Codex CLI 的 ChatGPT 登录，支持 Plus 和 Pro 等订阅，无需另购 DFlow 订阅或配置 OpenAI API 密钥。
+**基于 ChatGPT 的 Windows 听写工具。** DFlow 听写（DFlow Dictation）的听写结果可粘贴到其他应用。DFlow 便笺（DFlow Scratchpad）适合用键盘编辑长篇草稿。
 
-DFlow 听写（DFlow Dictation）通过全局快捷键录音，将听写结果复制到剪贴板。DFlow 便笺（DFlow Scratchpad）把结果写入便笺，编辑时自动保存。两款应用均使用 ChatGPT 的语音转文字服务，并可根据后续语音修正先前的转写结果。
+## 使用须知
+
+DFlow 是非官方项目，与 OpenAI 无隶属关系，也未获得其认可。听写和 ChatGPT 语音词典通过 Codex 登录访问 ChatGPT 的私有接口。这些接口随时可能变更或停止工作。听写音频会发送至 OpenAI 的 `chatgpt.com`。请遵守 ChatGPT 账号的使用条款，自行决定是否使用 DFlow。
+
+## 亮点
+
+- 沿用现有的 ChatGPT Plus 或 Pro 订阅，无需配置 API 密钥，也无需为听写额外付费。
+- 用托盘应用的全局快捷键听写，再通过剪贴板粘贴到任意应用，也可在便笺中用键盘编辑长篇草稿。
+- 边说边看转写。网络中断时，DFlow 会继续录音并将音频保留在内存中，以便补转。
+- 界面支持简体中文和英文，听写可使用内置的 HTTP 或 SOCKS5 代理。
+- 可开启听写后自动 AI 润色、管理 ChatGPT 语音词典，也可让 Codex CLI 等本地智能体通过 MCP 写入便笺。
 
 ## 安装与升级（Windows）
+
+### 系统要求
+
+支持 Windows 11。安装了 Windows Terminal 的 Windows 10 预计也能运行，目前尚未测试。 在 Windows Terminal 中使用任意 shell 打开 DFlow 便笺，例如 PowerShell（`pwsh`）、Windows PowerShell 或命令提示符。如果默认终端应用是 Windows Terminal，也可以直接双击 `dflow.exe`。DFlow 听写在通知区域运行，无需终端。
+
+### 下载与配置
 
 从 [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)的 **Assets** 下载所需的程序，放入有写入权限的文件夹。
 
 - **DFlow 听写**（`dflow-dictation.exe`）将听写结果复制到剪贴板，供其他应用粘贴。
 - **DFlow 便笺**（`dflow.exe`）在便笺中听写和编辑，适合整理长段文字。
+
+程序没有代码签名，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。请先核对文件的 SHA-256 哈希值是否与发布页一致，再选择**更多信息 → 仍要运行**。
 
 使用云端听写前，安装 Codex CLI，运行 `codex login` 登录 ChatGPT，并在 Windows 中允许访问麦克风。DFlow 使用 Codex 已保存到文件中的登录信息。使用自动 AI 润色时，请在 PATH 中安装新版 Codex CLI。[Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
@@ -47,7 +65,7 @@ DFlow 听写将听写结果保存为 `config/` 同级的 `history/` 文件夹中
 
 ### DFlow 便笺（`dflow.exe`）
 
-在 Windows Terminal 中用 PowerShell 7 运行 `.\dflow.exe`。便笺会随编辑自动保存。按一下 **Ctrl+Space** 开始听写，再按一下结束。停止录音后，底部状态栏会显示**正在转写…**，直到转写完成。
+在 Windows Terminal 中使用任意 shell 运行 `.\dflow.exe`。如果默认终端应用是 Windows Terminal，也可以直接双击启动。便笺会随编辑自动保存。按一下 **Ctrl+Space** 开始听写，再按一下结束。停止录音后，底部状态栏会显示**正在转写…**，直到转写完成。
 
 拖动鼠标选择文字。选取时可滚动滚轮，或拖到顶部或底部边缘扩大选区。`/copy` 复制整篇便笺。**Ctrl+C** 复制选中文字，未选中文字时复制整篇便笺。
 
@@ -81,8 +99,6 @@ DFlow 会给最近一次听写、粘贴或由本地智能体写入的文字加�
 
 便笺显示**正在润色…**时，按 **Esc** 可保留原始转写。在 DFlow 听写中，可以再次按下听写快捷键，也可以在预览条上方或托盘菜单中选择**跳过润色环节**。润色失败或超过 12 秒时也会保留原始转写。托盘程序在润色开始时复制原始转写，润色成功后再将结果写入剪贴板。
 
-语音转写和词典管理依赖 ChatGPT 的私有接口，实际可用性取决于账号权限。接口或登录验证方式变更时，这些功能可能中断。
-
 ## 接入本地智能体（MCP）
 
 先启动 DFlow 便笺，再将本地 Windows MCP 客户端配置为通过 stdio 启动同一个 `.exe`，并传入 `--mcp`。下面是在 PowerShell 中为 Codex CLI 添加 DFlow 的示例。将示例路径替换为本机 `dflow.exe` 的绝对路径。
@@ -108,3 +124,7 @@ cargo build --release --locked --bins
 编译完成后，运行 `target\release\dflow-dictation.exe` 以使用剪贴板听写。在 Windows Terminal 中运行 `.\target\release\dflow.exe` 以打开便笺。
 
 项目维护者可参考[发布指南](.github/RELEASING.md)。
+
+## 致谢
+
+DFlow 的灵感来自 [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice)。该项目展示了如何通过 Codex 登录使用 ChatGPT 听写。
