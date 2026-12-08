@@ -76,7 +76,7 @@ impl Screen {
         execute!(io::stdout(), EnterAlternateScreen, EnableFocusChange)?;
         execute!(io::stdout(), EnableMouseCapture)?;
         #[cfg(windows)]
-        if env::var_os("WT_SESSION").is_some() {
+        if terminal_input::windows_terminal() {
             terminal_input::enable_vt_input(guard.input_mode.handle)?;
             guard.bracketed_paste = true;
             let mut out = io::stdout().lock();

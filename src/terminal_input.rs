@@ -10,19 +10,44 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Console::{
-            ENABLE_VIRTUAL_TERMINAL_INPUT, FOCUS_EVENT, GetConsoleMode,
+            ENABLE_VIRTUAL_TERMINAL_INPUT, FOCUS_EVENT, GetConsoleMode, GetConsoleWindow,
             GetNumberOfConsoleInputEvents, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED,
             LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW,
             SHIFT_PRESSED, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
         },
         Threading::WaitForSingleObject,
     },
-    UI::Input::KeyboardAndMouse::*,
+    UI::{
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{GW_OWNER, GetClassNameW, GetWindow},
+    },
 };
 
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 const ESC: u16 = 27;
+
+pub fn windows_terminal() -> bool {
+    if std::env::var_os("WT_SESSION").is_some() {
+        return true;
+    }
+
+    // Default-terminal handoff can attach us to Windows Terminal without WT_SESSION.
+    let console = unsafe { GetConsoleWindow() };
+    if console.is_null() {
+        return false;
+    }
+    let owner = unsafe { GetWindow(console, GW_OWNER) };
+    if owner.is_null() {
+        return false;
+    }
+    let mut class = [0; 256];
+    let len = unsafe { GetClassNameW(owner, class.as_mut_ptr(), class.len() as i32) };
+    class[..len as usize]
+        .iter()
+        .copied()
+        .eq("CASCADIA_HOSTING_WINDOW_CLASS".encode_utf16())
+}
 
 pub fn enable_vt_input(handle: HANDLE) -> io::Result<()> {
     let mut mode = 0;
