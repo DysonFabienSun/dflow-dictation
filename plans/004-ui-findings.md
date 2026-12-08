@@ -152,3 +152,20 @@ Findings:
 - **R1-F** [note] For the zh-CN localization plan:
   - The placeholder at `src/ui.rs:150` uses `SECONDARY` (DarkGray) without `Modifier::DIM`, so it does not read as a placeholder under NO_COLOR or some themes. Add DIM, and give the Chinese version its own styling.
   - The zh `/settings` detail (`src/app.rs:1990`) still lacks 听写设置.
+
+### R2 — 2026-12-08
+Verdict: pass (code audit only; R1-A awaits the owner)
+Reviewed: 295d115..b2937b9
+Checks run:
+- Read the diff and the Response to R1. Cargo checks were not re-run: the owner paused test runs, and the tray tests open native windows. Codex reports fmt, test (74 passed, 1 ignored), clippy and the release build as clean.
+Earlier findings:
+- R1-A [should] still open. The owner runs acceptance checks 4–6 by hand, or waives them.
+- R1-B [should] fixed (`dd4bc38`).
+  - `recording_status` now gives the pill the Holding badge whenever `self.hold` is set, before the reconnect check. The pill falls back to amber when the hold ends.
+  - The extended native test covers Holding, then Reconnecting. Verified by reading `src/tray/tray.rs:2037` and the test.
+- R1-C [note] fixed (`2ac9b18`).
+  - `restart_failed` goes through `cancel_recording`, which saves the shown text to history and does not copy it. It then shows the restart error notice.
+  - Both failure sources are `io::Error`: `current_exe` and `spawn`.
+  - The test case covers history, no clipboard write and the notice text.
+- R1-D, R1-E, R1-F [note] unchanged; R1-F carries into the zh-CN localization plan.
+Findings: none new.
