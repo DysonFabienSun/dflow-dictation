@@ -142,15 +142,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.refresh_setup(hwnd);
             }
             if state.network.poll(state.config.locale) {
-                render_network(
-                    hwnd,
-                    &state.network,
-                    setup::availability_hint(state.config.locale),
-                );
+                state.refresh_network(hwnd);
             }
             1
         }
         WM_COMMAND => match (wp & 0xffff) as i32 {
+            LANGUAGE if (wp >> 16) as u32 == CBN_SELCHANGE => {
+                unsafe { &*state }.refresh_restart_hint(hwnd);
+                1
+            }
             CHECK_PROXY | CHECK_CHATGPT => {
                 let state = unsafe { &mut *state };
                 start_check(
@@ -254,7 +254,7 @@ impl Dialog {
                 LANGUAGE_LABEL,
                 locale.text("Interface language", "界面语言"),
             ),
-            (RESTART_HINT, locale.language_changed()),
+            (RESTART_HINT, ""),
             (SETUP_TITLE, locale.text("Dictation setup", "听写设置")),
             (
                 CLEANUP,
@@ -289,7 +289,7 @@ impl Dialog {
         set(hwnd, PROXY_URL, settings.proxy.url.as_str());
         check(hwnd, PROXY_ON, settings.proxy.enabled);
         label_network_buttons(hwnd, locale);
-        render_network(hwnd, &self.network, setup::availability_hint(locale));
+        self.refresh_network(hwnd);
         check(hwnd, CLEANUP, settings.cleanup);
         check(
             hwnd,
@@ -314,6 +314,19 @@ impl Dialog {
             self.setup
                 .check_login(self.config.settings.clone(), self.config.locale);
         }
+    }
+
+    fn refresh_network(&self, hwnd: HWND) {
+        let locale = self.config.locale;
+        let hint = if self.config.settings.cloud_dictation == Some(true) {
+            locale.text(
+                "Check the connection to chatgpt.com and whether Codex CLI is on PATH.",
+                "检查与 chatgpt.com 的连接，以及 PATH 中能否找到 Codex CLI。",
+            )
+        } else {
+            setup::availability_hint(locale)
+        };
+        render_network(hwnd, &self.network, hint);
     }
 
     fn refresh_setup(&self, hwnd: HWND) {
@@ -389,6 +402,7 @@ impl Dialog {
         self.setup = Setup::default();
         self.check_login();
         self.refresh_setup(hwnd);
+        self.refresh_network(hwnd);
         Ok(())
     }
 
@@ -461,12 +475,31 @@ impl Dialog {
         self.devices.get(index as usize)
     }
 
+    fn selected_language(&self, hwnd: HWND) -> Option<Language> {
+        let index = unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_GETCURSEL, 0, 0) };
+        Language::OPTIONS.get(index as usize).copied()
+    }
+
+    fn refresh_restart_hint(&self, hwnd: HWND) {
+        let changed = self
+            .selected_language(hwnd)
+            .is_some_and(|language| language != self.config.settings.language);
+        set(
+            hwnd,
+            RESTART_HINT,
+            if changed {
+                self.config.locale.language_changed()
+            } else {
+                ""
+            },
+        );
+    }
+
     fn save(&mut self, hwnd: HWND) -> Result<(), String> {
         let locale = self.config.locale;
         let hotkey = Hotkey::parse_localized(&get(hwnd, HOTKEY), locale)?;
         let mut settings = self.dictation_settings(hwnd, self.config.settings.clone())?;
-        let index = unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_GETCURSEL, 0, 0) };
-        if let Some(&language) = Language::OPTIONS.get(index as usize) {
+        if let Some(language) = self.selected_language(hwnd) {
             settings.language = language;
         }
         if settings.cloud_dictation == Some(true) {
@@ -862,16 +895,15 @@ impl DictionaryDialog {
                     )
                 };
             }
-            status.push_str(&match self.locale {
-                Locale::English => format!(
-                    " · Up to {} UTF-16 units per entry",
-                    dictionary.max_entry_utf16_units
-                ),
-                Locale::SimplifiedChinese => format!(
-                    " · 每个词条最多 {} 个 UTF-16 单元",
-                    dictionary.max_entry_utf16_units
-                ),
-            });
+            status.push_str(
+                &self
+                    .locale
+                    .text(
+                        " · Up to {count} characters per entry",
+                        " · 每个词条最多 {count} 个字符",
+                    )
+                    .replace("{count}", &dictionary.max_entry_utf16_units.to_string()),
+            );
         }
         set(hwnd, DICTIONARY_STATUS, &status);
         enable(hwnd, ADD, ready);
@@ -1029,13 +1061,29 @@ mod tests {
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
         assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动提示");
-        assert_eq!(get(hwnd, RESTART_HINT), "界面语言将在重启后生效");
+        assert_eq!(get(hwnd, RESTART_HINT), "");
         assert_eq!(
             unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_GETCURSEL, 0, 0) },
             2
         );
 
-        unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_SETCURSEL, 1, 0) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut dialog as *mut Dialog) as isize);
+        }
+        let select_language = |index| unsafe {
+            SendDlgItemMessageW(hwnd, LANGUAGE, CB_SETCURSEL, index, 0);
+            dialog_proc(
+                hwnd,
+                WM_COMMAND,
+                (CBN_SELCHANGE as usize) << 16 | LANGUAGE as usize,
+                0,
+            );
+        };
+        select_language(1);
+        assert_eq!(get(hwnd, RESTART_HINT), "界面语言将在重启后生效");
+        select_language(2);
+        assert_eq!(get(hwnd, RESTART_HINT), "");
+        select_language(1);
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
