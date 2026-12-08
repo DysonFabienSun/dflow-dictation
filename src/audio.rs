@@ -2,7 +2,7 @@ use crate::{
     codex::{Codex, Transcriber, TranscriptionError, login_status},
     config::{Config, Settings},
     locale::Locale,
-    stream::{FRAME_SAMPLES, Recording, ResultOfRecording, SAMPLE_RATE},
+    stream::{FRAME_SAMPLES, Recording, RecordingUpdate, ResultOfRecording, SAMPLE_RATE},
     transcript::clean_text,
 };
 use cpal::{
@@ -202,8 +202,8 @@ fn record(
         move || capture_state.load(Ordering::Acquire) == CANCELLED,
         move |update| {
             let update = match update {
-                crate::stream::RecordingUpdate::Transcript(text) => Update::Transcript(text),
-                crate::stream::RecordingUpdate::Reconnecting(active) => Update::Reconnecting(active),
+                RecordingUpdate::Transcript(text) => Update::Transcript(text),
+                RecordingUpdate::Reconnecting(active) => Update::Reconnecting(active),
             };
             send_update(&update_state, &stream_updates, update);
         },
