@@ -630,10 +630,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
                             }
                             Err(error) => error,
                         };
-                        app.recording.take();
-                        app.hide();
-                        let message = locale.text("Could not restart DFlow.", "无法重启 DFlow。");
-                        app.error_notice(&format!("{message}\n{error}"));
+                        app.restart_failed(&error);
                     }
                 }
                 RESTORE_ICON => {
@@ -1433,6 +1430,14 @@ impl App {
         if let Some(recording) = recording {
             self.save_history(&recording.transcript);
         }
+    }
+
+    fn restart_failed(&mut self, error: &io::Error) {
+        self.cancel_recording();
+        let message = self
+            .locale
+            .text("Could not restart DFlow.", "无法重启 DFlow。");
+        self.error_notice(&format!("{message}\n{error}"));
     }
 
     fn tick(&mut self) {
@@ -2925,20 +2930,35 @@ mod tests {
 
     #[test]
     fn tray_saves_cleaned_partial_and_cancelled_text_and_reports_partial_copy_failure() {
-        for (result, transcript, expected_history) in [
+        enum Ending {
+            Finished(Update),
+            Cancelled,
+            RestartFailed,
+        }
+
+        for (ending, transcript, expected_history) in [
             (
-                Some(Update::Cleaned("Cleaned text.".into())),
+                Ending::Finished(Update::Cleaned("Cleaned text.".into())),
                 "Raw text.",
                 Some("Cleaned text."),
             ),
             (
-                Some(Update::Failed("Connection failed.".into())),
+                Ending::Finished(Update::Failed("Connection failed.".into())),
                 "Partial text.",
                 Some("Partial text."),
             ),
-            (None, "Cancelled text.", Some("Cancelled text.")),
             (
-                Some(Update::Failed("Connection failed.".into())),
+                Ending::Cancelled,
+                "Cancelled text.",
+                Some("Cancelled text."),
+            ),
+            (
+                Ending::RestartFailed,
+                "Text before restart.",
+                Some("Text before restart."),
+            ),
+            (
+                Ending::Finished(Update::Failed("Connection failed.".into())),
                 "  ",
                 None,
             ),
@@ -2992,14 +3012,20 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let failed = matches!(result, Some(Update::Failed(_)));
-            let cancelled = result.is_none();
             let before = Instant::now();
-            if let Some(update) = result {
-                send.send(update).unwrap();
-                app.tick();
-            } else {
-                app.cancel_recording();
+            let failed = matches!(ending, Ending::Finished(Update::Failed(_)));
+            let cancelled = matches!(ending, Ending::Cancelled | Ending::RestartFailed);
+            match ending {
+                Ending::Finished(update) => {
+                    send.send(update).unwrap();
+                    app.tick();
+                }
+                Ending::Cancelled => app.cancel_recording(),
+                Ending::RestartFailed => {
+                    app.restart_failed(&io::Error::other("Spawn failed."));
+                    assert!(app.recording.is_none());
+                    assert!(pill_text().contains("Could not restart DFlow. Spawn failed."));
+                }
             }
             if failed {
                 let until = app.status_until.unwrap();
