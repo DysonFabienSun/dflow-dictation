@@ -189,6 +189,7 @@ pub(crate) fn client(
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
         .no_proxy()
+        .user_agent(concat!("DFlow/", env!("CARGO_PKG_VERSION")))
         .redirect(redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout);
@@ -275,8 +276,7 @@ impl Transcriber for Codex {
             .client
             .post(ENDPOINT)
             .bearer_auth(login.access_token)
-            .header("originator", "dsh-voice")
-            .header("User-Agent", "dsh-voice")
+            .header("originator", "dflow")
             .multipart(multipart::Form::new().part("file", part));
         if let Some(account_id) = login.account_id {
             request = request.header("chatgpt-account-id", account_id);
@@ -324,6 +324,51 @@ impl Transcriber for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn shared_client_sends_dflow_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            headers
+        });
+        client(
+            &ProxySettings::default(),
+            Locale::English,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .get(format!("http://{address}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+        let headers = server.join().unwrap();
+        assert!(headers.iter().any(|line| {
+            line.split_once(": ").is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("user-agent")
+                    && value == concat!("DFlow/", env!("CARGO_PKG_VERSION"))
+            })
+        }));
+    }
 
     #[test]
     fn recovery_client_allows_two_minutes_for_the_upload_and_response() {
