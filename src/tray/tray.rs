@@ -53,6 +53,7 @@ const PREVIEW_LINE_GAP: i32 = 3;
 const PREVIEW_ACCENT_WIDTH: i32 = 3;
 const SHORTCUT_HEIGHT: i32 = 23;
 const SHORTCUT_GAP: i32 = 4;
+const SHORTCUT_MIN_WIDTH: i32 = 72;
 const PROGRESS_CYCLE_MS: isize = 1100;
 const TICK_MS: u32 = 30;
 const PILL_WELCOME_SLOT: i32 = size_of::<isize>() as i32;
@@ -1182,7 +1183,6 @@ fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
             );
             FillRect(dc, &track, GetStockObject(DC_BRUSH));
         }
-        area.bottom -= scale_preview(2, dpi);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(
             dc,
@@ -1192,23 +1192,32 @@ fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
                 ink
             },
         );
-        let alignment = if matches!(badge, PreviewBadge::Cancel | PreviewBadge::Stop) {
-            area.right -= scale_preview(9, dpi);
-            DT_RIGHT
-        } else {
-            DT_CENTER
-        };
-        let font = create_indicator_font(dpi, 11);
+        let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+        let label = &text[..length];
+        let style = ShortcutStyle::for_label(label);
+        let font = style.font(dpi);
         if !font.is_null() {
             let previous = SelectObject(dc, font);
-            let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-            DrawTextW(
+            let tracking = style.tracking(dpi);
+            let previous_tracking = SetTextCharacterExtra(dc, tracking);
+            let width = shortcut_text_width(dc, label, tracking);
+            let mut metrics = TEXTMETRICW::default();
+            // Centre the glyphs, not the font's line box: capitals and CJK ideographs both
+            // have their visual middle about 0.37 em above the baseline.
+            let top = if GetTextMetricsW(dc, &mut metrics) != 0 {
+                let em = metrics.tmHeight - metrics.tmInternalLeading;
+                (area.top + area.bottom) / 2 + (em * 37 + 50) / 100 - metrics.tmAscent
+            } else {
+                area.top
+            };
+            TextOutW(
                 dc,
-                text.as_ptr(),
-                length,
-                &mut area,
-                alignment | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                (area.left + area.right - width) / 2,
+                top,
+                label.as_ptr(),
+                label.len() as i32,
             );
+            SetTextCharacterExtra(dc, previous_tracking);
             SelectObject(dc, previous);
             DeleteObject(font);
         }
@@ -1960,44 +1969,32 @@ impl App {
         let copy_button = badge == PreviewBadge::CopyLast;
         let hotkey = self.binding.map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
+        let style = ShortcutStyle::for_label(&label[..label.len() - 1]);
         let dismiss = matches!(badge, PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss);
-        let stop_label = if dismiss || badge == PreviewBadge::CopyLast {
-            None
-        } else {
-            Some(wide(&PreviewBadge::Stop.label(hotkey, self.locale)))
-        };
-        let height = scale_preview(SHORTCUT_HEIGHT, dpi);
+        let height = scale_preview(style.height, dpi);
         unsafe {
             let mut width = scale_preview(130, dpi);
             let dc = GetDC(self.pill);
             if !dc.is_null() {
-                let font = create_indicator_font(dpi, 11);
+                let font = style.font(dpi);
                 if !font.is_null() {
                     let previous = SelectObject(dc, font);
-                    let mut length = SIZE::default();
-                    GetTextExtentPoint32W(
-                        dc,
-                        label.as_ptr(),
-                        (label.len() - 1) as i32,
-                        &mut length,
-                    );
-                    width = length.cx;
-                    if let Some(stop_label) = stop_label {
-                        GetTextExtentPoint32W(
-                            dc,
-                            stop_label.as_ptr(),
-                            (stop_label.len() - 1) as i32,
-                            &mut length,
-                        );
-                        width = width.max(length.cx);
-                    }
+                    let tracking = style.tracking(dpi);
+                    let previous_tracking = SetTextCharacterExtra(dc, tracking);
+                    width = shortcut_text_width(dc, &label[..label.len() - 1], tracking);
+                    SetTextCharacterExtra(dc, previous_tracking);
                     SelectObject(dc, previous);
                     DeleteObject(font);
                 }
                 ReleaseDC(self.pill, dc);
             }
-            let padding = if dismiss { 42 } else { 18 };
-            let width = width + scale_preview(padding, dpi);
+            let padding = if dismiss {
+                42.max(style.padding)
+            } else {
+                style.padding
+            };
+            let width =
+                (width + scale_preview(padding, dpi)).max(scale_preview(SHORTCUT_MIN_WIDTH, dpi));
             let visible = IsWindowVisible(hwnd) != 0;
             let badge_changed = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != badge as isize;
             if badge_changed || !visible {
@@ -2017,8 +2014,12 @@ impl App {
             let label_changed = set_preview_text(hwnd, &label);
             let left = if copy_button { anchor } else { anchor - width };
             let top = top - height - scale_preview(SHORTCUT_GAP, dpi);
-            let holding_button = visible && badge == PreviewBadge::Holding && GetCapture() == hwnd;
-            if !holding_button {
+            let mut current = RECT::default();
+            if visible && GetCapture() == hwnd && GetWindowRect(hwnd, &mut current) != 0 {
+                // Keep a pressed button under the pointer: grow leftward only.
+                let width = width.max(current.right - current.left);
+                place_preview_window(hwnd, current.right - width, current.top, width, height);
+            } else {
                 place_preview_window(hwnd, left, top, width, height);
             }
             if badge_changed || label_changed {
@@ -2154,19 +2155,83 @@ fn history_directory(settings: &Path) -> Option<PathBuf> {
     Some(settings.parent()?.parent()?.join("history"))
 }
 
+fn is_ideographic(character: char) -> bool {
+    matches!(character, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+/// Type and box metrics for the small overlay buttons, in 96-dpi pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortcutStyle {
+    face: &'static str,
+    charset: u8,
+    size: i32,
+    tracking: i32,
+    padding: i32,
+    height: i32,
+}
+
+impl ShortcutStyle {
+    const LATIN: Self = Self {
+        face: "Segoe UI",
+        charset: ANSI_CHARSET,
+        size: 11,
+        tracking: 0,
+        padding: 18,
+        height: SHORTCUT_HEIGHT,
+    };
+    // Chinese glyphs borrowed by Segoe UI at 11 px set too close and too small; use the
+    // native CJK UI face a size up, with a pixel of tracking and a roomier box.
+    const IDEOGRAPHIC: Self = Self {
+        face: "Microsoft YaHei UI",
+        charset: DEFAULT_CHARSET,
+        size: 13,
+        tracking: 1,
+        padding: 32,
+        height: 27,
+    };
+
+    fn for_label(label: &[u16]) -> Self {
+        if char::decode_utf16(label.iter().copied()).any(|c| c.is_ok_and(is_ideographic)) {
+            Self::IDEOGRAPHIC
+        } else {
+            Self::LATIN
+        }
+    }
+
+    fn font(self, dpi: i32) -> HFONT {
+        create_font(dpi, self.size, FW_NORMAL, self.face, self.charset)
+    }
+
+    fn tracking(self, dpi: i32) -> i32 {
+        scale_preview(self.tracking, dpi)
+    }
+}
+
+/// Ink width of a label drawn with `tracking` set: GDI adds the extra after every
+/// character, including the last, which would push centred text off by a pixel.
+fn shortcut_text_width(dc: HDC, label: &[u16], tracking: i32) -> i32 {
+    let mut size = SIZE::default();
+    unsafe { GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32, &mut size) };
+    size.cx - if label.is_empty() { 0 } else { tracking }
+}
+
 fn create_indicator_font(dpi: i32, size: i32) -> HFONT {
     create_indicator_font_with_weight(dpi, size, FW_NORMAL)
 }
 
 fn create_indicator_font_with_weight(dpi: i32, size: i32, weight: u32) -> HFONT {
+    create_font(dpi, size, weight, "Segoe UI", ANSI_CHARSET)
+}
+
+fn create_font(dpi: i32, size: i32, weight: u32, face: &str, charset: u8) -> HFONT {
     let mut font = LOGFONTW {
         lfHeight: -(size * dpi + 48) / 96,
         lfWeight: weight as i32,
-        lfCharSet: ANSI_CHARSET,
+        lfCharSet: charset,
         lfQuality: CLEARTYPE_QUALITY,
         ..Default::default()
     };
-    for (slot, unit) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+    for (slot, unit) in font.lfFaceName.iter_mut().zip(face.encode_utf16()) {
         *slot = unit;
     }
     unsafe { CreateFontIndirectW(&font) }
@@ -2296,7 +2361,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_shortcut_paints_at_the_right_edge_and_accepts_clicks() {
+    fn preview_shortcut_centres_labels_and_accepts_clicks() {
         unsafe {
             let parent = create_preview_test_owner();
             let shortcut = create_preview_shortcut(parent);
@@ -2325,9 +2390,19 @@ mod tests {
             } else {
                 blend_color(face, GetSysColor(COLOR_BTNTEXT), 1)
             };
-            let left = GetPixel(dc, 10, 8);
-            let right_has_text = (0..SHORTCUT_HEIGHT)
-                .any(|y| ((width - 120)..(width - 9)).any(|x| GetPixel(dc, x, y) != background));
+            // Action labels are centred inside the frame, not pushed to the right edge.
+            let mut action_spans = Vec::new();
+            for badge in [PreviewBadge::Stop, PreviewBadge::Cancel] {
+                SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
+                SetWindowTextW(shortcut, wide(&badge.label(None, Locale::English)).as_ptr());
+                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
+                let mut ink = (1..width - 1).filter(|&x| {
+                    (1..SHORTCUT_HEIGHT - 3).any(|y| GetPixel(dc, x, y) != background)
+                });
+                let first = ink.next().unwrap();
+                let last = ink.next_back().unwrap();
+                action_spans.push((first, last));
+            }
             for badge in [PreviewBadge::Transcribing, PreviewBadge::Copying] {
                 SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
                 SetWindowTextW(shortcut, wide(&badge.label(None, Locale::English)).as_ptr());
@@ -2483,8 +2558,9 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(null_mut(), screen);
-            assert_eq!(left, background);
-            assert!(right_has_text);
+            for (first, last) in action_spans {
+                assert!((first + last - width).abs() <= 4);
+            }
 
             let pill = create_pill(parent);
             assert!(!pill.is_null());
