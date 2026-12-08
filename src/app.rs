@@ -2029,12 +2029,12 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
             ),
             Row::new(
                 "/quit",
-                locale.text("Return to PowerShell · :q", "返回 PowerShell · :q"),
+                locale.text("Quit DFlow · :q", "退出 DFlow 便笺 · :q"),
                 Action::Quit,
             ),
             Row::new(
                 ":q",
-                locale.text("Return to PowerShell", "返回 PowerShell"),
+                locale.text("Quit DFlow", "退出 DFlow 便笺"),
                 Action::Quit,
             ),
             Row::new(

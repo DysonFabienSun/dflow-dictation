@@ -248,8 +248,8 @@ fn main() -> std::process::ExitCode {
         match first.to_str() {
             Some("--help" | "-h") if arguments.next().is_none() => {
                 println!("{}", cli_locale().text(
-                    "DFlow Scratchpad\n\nUsage: dflow [--no-agent-access]\n       dflow --mcp\n\nOpen DFlow Scratchpad in PowerShell 7 under Windows Terminal.\nClick to place the caret or drag to select text.\nCtrl+Space dictates and Esc opens commands.\nCtrl+Z undoes, Ctrl+Y redoes, Ctrl+C copies, and Ctrl+X cuts.\nUse :q or /quit from the command menu to exit.",
-                    "DFlow 便笺\n\n用法：dflow [--no-agent-access]\n      dflow --mcp\n\n请在 Windows Terminal 的 PowerShell 7 中运行 DFlow 便笺\n单击定位光标，拖动选择文字\nCtrl+Space 听写，Esc 打开命令列表\nCtrl+Z 撤销，Ctrl+Y 重做，Ctrl+C 复制，Ctrl+X 剪切\n在命令列表中使用 :q 或 /quit 退出",
+                    "DFlow Scratchpad\n\nUsage: dflow [--no-agent-access]\n       dflow --mcp\n\nOpen DFlow Scratchpad in Windows Terminal.\nClick to place the caret or drag to select text.\nCtrl+Space dictates and Esc opens commands.\nCtrl+Z undoes, Ctrl+Y redoes, Ctrl+C copies, and Ctrl+X cuts.\nUse :q or /quit from the command menu to exit.",
+                    "DFlow 便笺\n\n用法：dflow [--no-agent-access]\n      dflow --mcp\n\n请在 Windows Terminal 中运行 DFlow 便笺\n单击定位光标，拖动选择文字\nCtrl+Space 听写，Esc 打开命令列表\nCtrl+Z 撤销，Ctrl+Y 重做，Ctrl+C 复制，Ctrl+X 剪切\n在命令列表中使用 :q 或 /quit 退出",
                 ));
                 return ExitCode::SUCCESS;
             }
@@ -291,7 +291,13 @@ fn main() -> std::process::ExitCode {
     };
     let locale = config.locale;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        eprintln!("{}", locale.text("DFlow needs an interactive terminal. Open it in PowerShell 7 under Windows Terminal.", "DFlow 需要交互式终端，请在 Windows Terminal 的 PowerShell 7 中运行"));
+        eprintln!(
+            "{}",
+            locale.text(
+                "DFlow needs an interactive terminal. Open DFlow Scratchpad in Windows Terminal.",
+                "DFlow 需要交互式终端。请在 Windows Terminal 中运行 DFlow 便笺。"
+            )
+        );
         return ExitCode::FAILURE;
     }
     if let Err(error) = run(config, agent_access) {
