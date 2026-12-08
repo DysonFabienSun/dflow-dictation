@@ -1,6 +1,6 @@
 # P4 — UI findings: feedback, wording and dialog fixes
 
-Status: review
+Status: done
 Base: b504200
 Created: 2026-12-08 · Approved: 2026-12-08
 
@@ -169,3 +169,5 @@ Earlier findings:
   - The test case covers history, no clipboard write and the notice text.
 - R1-D, R1-E, R1-F [note] unchanged; R1-F carries into the zh-CN localization plan.
 Findings: none new.
+
+Accepted by the owner on 2026-12-08. R1-A was waived: the owner checked the overlay by hand, and the remaining Windows Terminal checks were not run. A follow-up commit after review, `becc43d`, made each overlay button fit its own label and set Chinese labels in Microsoft YaHei UI. This came from the owner's overlay feedback.
