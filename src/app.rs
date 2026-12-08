@@ -400,7 +400,7 @@ impl App {
                     (
                         locale.text(
                             "● Recording · release to keep recording · hold for push-to-talk",
-                            "● 正在录音 · 松开后继续录音 · 按住可持续听写",
+                            "● 正在录音 · 松开后继续录音 · 继续按住切换为按住说话",
                         ),
                         false,
                     )

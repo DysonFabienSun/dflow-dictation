@@ -58,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Line::raw(locale.text("Ctrl+Z undo · Ctrl+Y redo", "Ctrl+Z 撤销 · Ctrl+Y 重做")),
             Line::raw(locale.text(
                 "Ctrl+Space dictate · hold for push-to-talk",
-                "Ctrl+Space 听写 · 按住可持续听写",
+                "Ctrl+Space 听写 · 长按切换为按住说话",
             )),
             Line::raw(locale.text("Ctrl+C copy · Ctrl+X cut", "Ctrl+C 复制 · Ctrl+X 剪切")),
             Line::raw(locale.text(

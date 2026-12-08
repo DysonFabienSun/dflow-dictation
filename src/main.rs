@@ -170,7 +170,7 @@ fn run_terminal(
             Err(error) => {
                 app.set_agent_error(match app.locale {
                     Locale::English => format!("Agent access unavailable: {error}"),
-                    Locale::SimplifiedChinese => format!("无法启用本地代理访问：{error}"),
+                    Locale::SimplifiedChinese => format!("无法启用本地智能体访问：{error}"),
                 });
                 None
             }

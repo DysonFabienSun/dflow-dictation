@@ -205,14 +205,15 @@ impl PreviewBadge {
             Self::Cancel => locale.text("CANCEL", "取消"),
             Self::Stop => locale.text("STOP & COPY", "停止并复制"),
             Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过润色环节"),
-            Self::Dismiss | Self::ErrorDismiss => locale.text("DISMISS", "关闭提示"),
+            Self::Dismiss => locale.text("DISMISS", "知道了"),
+            Self::ErrorDismiss => locale.text("DISMISS", "关闭"),
             Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
             Self::Copying => locale.text("COPYING…", "正在复制…"),
             Self::Copied => locale.text("COPIED", "已复制"),
             Self::CopyFailed => locale.text("COPY FAILED", "复制失败"),
             Self::Listening => locale.text("LISTENING…", "正在录音…"),
-            Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次转写结果"),
-            Self::Holding => locale.text("HOLD TO ABORT", "长按取消听写"),
+            Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
+            Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
             Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),
         };
         match hotkey {
@@ -295,7 +296,7 @@ impl Recording {
             locale
                 .text(
                     "Listening… · Waiting for transcript",
-                    "正在录音… · 等待转写结果",
+                    "正在录音… · 等待转写",
                 )
                 .into()
         } else {
@@ -1611,7 +1612,7 @@ impl App {
             {
                 let hint = self.locale.text(
                     "Could not copy the partial transcript. It is in history and the tray menu.",
-                    "无法复制已转写的内容，可在历史记录和托盘菜单中找到",
+                    "无法复制部分听写结果，可在历史记录和托盘菜单中找到",
                 );
                 self.error_notice(&format!("{error}\n{hint}"));
             }
@@ -1644,11 +1645,11 @@ impl App {
             return;
         }
         if copied {
-            self.notice(self.locale.text("Transcript copied.", "已复制转写结果"));
+            self.notice(self.locale.text("Transcript copied.", "已复制听写结果"));
         } else {
             self.error_notice(
                 self.locale
-                    .text("Could not copy the transcript.", "无法复制转写结果"),
+                    .text("Could not copy the transcript.", "无法复制听写结果"),
             );
         }
     }
@@ -1663,7 +1664,7 @@ impl App {
         {
             let hint = self.locale.text(
                 "Partial transcript copied and saved to history.",
-                "已转写的内容已复制并保存到历史记录",
+                "部分听写结果已复制并保存到历史记录",
             );
             self.partial_error = Some(error.into());
             self.error_notice(&format!("{error}\n{hint}"));
@@ -1708,7 +1709,7 @@ impl App {
         for (id, label, enabled) in [
             (
                 COPY,
-                self.locale.text("Copy last transcript", "复制上次转写结果"),
+                self.locale.text("Copy last transcript", "复制上次听写结果"),
                 self.last_transcript.is_some() && self.copies_pending.is_empty(),
             ),
             (

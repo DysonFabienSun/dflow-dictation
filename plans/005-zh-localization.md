@@ -65,7 +65,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - `src/setup.rs:135` disclosure: "每次整理" → "每次 AI 润色", and "用量取决于转写和词表" → "用量取决于听写结果和词典".
   - `src/tray/tray.rs:207` (SKIP CLEANUP) and `:1721` (tray menu) "跳过整理" → "跳过润色环节".
   - Check: `cargo test --locked` and `rg -n "整理" src` → no matches.
-- [ ] S3 Transcript, push-to-talk, dismiss, agent (Q6, Q8, Q9, Q10):
+- [x] S3 Transcript, push-to-talk, dismiss, agent (Q6, Q8, Q9, Q10):
   - `src/tray/tray.rs`:
     - :214 and :1711 "复制上次转写结果" → "复制上次听写结果"
     - :296 "正在录音… · 等待转写结果" → "正在录音… · 等待转写"
@@ -137,6 +137,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **Baseline deviation:** The coordinator approved a separate test-only fix before S1. `6fb4379` replaces the stale equal-rectangle assertion with checks for label fit, shared top and right edges, and equal height. The isolated tray test passed after the fix.
 - **S1:** `cargo test --locked --bin dflow ui::` passed all four UI tests, including the new bilingual placeholder test at 80 × 24.
 - **S2:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "整理" src` returned no matches.
+- **S3:** `cargo test --locked` passed (75 passed, 1 ignored fixture).
 
 ## Review
 <!-- Reviewer only. -->
