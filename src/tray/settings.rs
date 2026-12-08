@@ -249,7 +249,10 @@ impl Dialog {
             (AUTH_LABEL, locale.text("Codex auth file", "Codex 登录文件")),
             (PROXY_ON, locale.text("Use network proxy", "使用网络代理")),
             (STARTUP, locale.text("Start with Windows", "开机自启动")),
-            (LAUNCH_PREVIEW, locale.text("Show startup tip", "启动提示")),
+            (
+                LAUNCH_PREVIEW,
+                locale.text("Show startup tip", "启动时显示提示"),
+            ),
             (
                 LANGUAGE_LABEL,
                 locale.text("Interface language", "界面语言"),
@@ -448,7 +451,7 @@ impl Dialog {
             items.push((
                 Some(id.clone()),
                 locale
-                    .text("Saved microphone (unavailable)", "所选麦克风不可用")
+                    .text("Saved microphone (unavailable)", "所选麦克风（不可用）")
                     .to_owned(),
             ));
         }
@@ -1060,7 +1063,7 @@ mod tests {
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "界面语言");
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
-        assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动提示");
+        assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动时显示提示");
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert_eq!(
             unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_GETCURSEL, 0, 0) },

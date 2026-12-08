@@ -280,7 +280,7 @@ impl Recording {
         } else if self.quiet {
             locale.text(
                 "Listening… · Microphone is quiet",
-                "正在录音… · 麦克风输入音量较低",
+                "正在录音… · 麦克风音量过低",
             )
         } else if self.listening {
             locale.text("Listening…", "正在录音…")

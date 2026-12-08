@@ -28,7 +28,7 @@ impl Language {
 
     pub fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Auto => locale.text("Follow system language", "跟随系统语言设置"),
+            Self::Auto => locale.text("Follow system language", "跟随系统"),
             Self::English => "English",
             Self::SimplifiedChinese => "简体中文",
         }

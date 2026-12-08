@@ -79,7 +79,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - `src/ui.rs:58` "Ctrl+Space 听写 · 按住可持续听写" → "Ctrl+Space 听写 · 长按切换为按住说话".
   - `src/main.rs:173` "无法启用本地代理访问：{error}" → "无法启用本地智能体访问：{error}".
   - Check: `cargo test --locked`.
-- [ ] S4 One-off fixes (Q14):
+- [x] S4 One-off fixes (Q14):
   - `src/app.rs`:
     - :1561, :1606 and :1622 "关闭听写设置" → "完成" (all three rows)
     - :384 and `src/tray/tray.rs:280` "麦克风音量较低" / "麦克风输入音量较低" → "麦克风音量过低"
@@ -138,6 +138,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **S1:** `cargo test --locked --bin dflow ui::` passed all four UI tests, including the new bilingual placeholder test at 80 × 24.
 - **S2:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "整理" src` returned no matches.
 - **S3:** `cargo test --locked` passed (75 passed, 1 ignored fixture).
+- **S4:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "关闭听写设置" src` returned no matches.
 
 ## Review
 <!-- Reviewer only. -->

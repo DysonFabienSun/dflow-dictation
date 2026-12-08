@@ -383,7 +383,7 @@ impl App {
                 DictationPhase::Live { quiet: true, .. } => (
                     locale.text(
                         "● Recording · Mic is quiet, check /device · Esc cancel",
-                        "● 正在录音 · 麦克风音量较低，请检查 /device · Esc 取消",
+                        "● 正在录音 · 麦克风音量过低，请检查 /device · Esc 取消",
                     ),
                     true,
                 ),
@@ -1419,9 +1419,7 @@ impl App {
                 } else {
                     self.refresh_setup_menu();
                     self.notice = Some(if self.config.settings.proxy.enabled {
-                        locale
-                            .text("Proxy enabled for Codex.", "已启用网络代理")
-                            .into()
+                        locale.text("Proxy enabled.", "已启用网络代理").into()
                     } else {
                         locale
                             .text(
@@ -1558,7 +1556,7 @@ impl App {
                 ));
             }
             rows.push(Row::new(
-                locale.text("Close setup", "关闭听写设置"),
+                locale.text("Close setup", "完成"),
                 "",
                 Action::Back,
             ));
@@ -1603,7 +1601,7 @@ impl App {
                     Action::SetConsent(false),
                 )
                 .with_note(setup::consent_text(locale)),
-                Row::new(locale.text("Close setup", "关闭听写设置"), "", Action::Back),
+                Row::new(locale.text("Close setup", "完成"), "", Action::Back),
             ]);
         } else {
             rows.push(Row::new(
@@ -1619,7 +1617,7 @@ impl App {
                 ));
             } else {
                 rows.push(Row::new(
-                    locale.text("Close setup", "关闭听写设置"),
+                    locale.text("Close setup", "完成"),
                     "",
                     Action::Back,
                 ));
@@ -1874,13 +1872,13 @@ impl App {
             ),
         }
         if saved.is_none() || selected > 0 {
-            rows[selected].detail = locale.text("Current input", "当前输入设备").into();
+            rows[selected].detail = locale.text("Current input", "当前使用").into();
         } else if matches!(result, Some(Ok(_))) {
             context.push(
                 locale
                     .text(
                         "Saved microphone unavailable. Choose an input.",
-                        "所选麦克风不可用，请选择输入设备",
+                        "所选麦克风不可用，请选择麦克风",
                     )
                     .into(),
             );
@@ -1987,7 +1985,7 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
                 "/settings",
                 locale.text(
                     "Microphone, sign-in, proxy, language and dictation setup",
-                    "查看麦克风、登录、代理和界面设置",
+                    "麦克风、登录、代理、界面语言和听写设置",
                 ),
                 Action::Settings,
             ),
@@ -2724,7 +2722,7 @@ mod tests {
         assert_eq!(
             app.status(),
             (
-                "● 正在录音 · 麦克风音量较低，请检查 /device · Esc 取消",
+                "● 正在录音 · 麦克风音量过低，请检查 /device · Esc 取消",
                 true
             )
         );

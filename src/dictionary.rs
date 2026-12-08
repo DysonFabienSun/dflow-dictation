@@ -97,10 +97,9 @@ impl Dictionary {
                             "Enter a word or phrase of 1–{} UTF-16 units.",
                             self.max_entry_utf16_units
                         ),
-                        Locale::SimplifiedChinese => format!(
-                            "请输入占 1–{} 个 UTF-16 单元的词或短语",
-                            self.max_entry_utf16_units
-                        ),
+                        Locale::SimplifiedChinese => {
+                            format!("请输入 1–{} 个字符的词或短语", self.max_entry_utf16_units)
+                        }
                     });
                 }
                 if self.words.len() >= self.max_words {
