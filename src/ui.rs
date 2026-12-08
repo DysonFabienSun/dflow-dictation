@@ -194,15 +194,7 @@ fn menu_lines(menu: &Menu, width: u16, height: u16, locale: Locale) -> Vec<Line<
     }
     let visible = menu.matching_rows();
     let mut lines = vec![if let Some(query) = &menu.query {
-        let mut title = vec![Span::styled(query.display(), SELECTED)];
-        let more = visible.len().saturating_sub(COMMAND_ROWS);
-        if more > 0 {
-            let suffix = locale
-                .text(" · {count} more", " · 另有 {count} 项")
-                .replace("{count}", &more.to_string());
-            title.push(Span::styled(suffix, SECONDARY));
-        }
-        Line::from(title)
+        Line::styled(query.display(), SELECTED)
     } else {
         Line::styled(menu.title, SELECTED)
     }];
@@ -224,6 +216,13 @@ fn menu_lines(menu: &Menu, width: u16, height: u16, locale: Locale) -> Vec<Line<
         .max(1);
     if menu.query.is_some() {
         available = available.min(COMMAND_ROWS);
+        let more = visible.len().saturating_sub(available);
+        if more > 0 {
+            let suffix = locale
+                .text(" · {count} more", " · 另有 {count} 项")
+                .replace("{count}", &more.to_string());
+            lines[0].spans.push(Span::styled(suffix, SECONDARY));
+        }
     }
     let first = menu.selected.saturating_sub(available - 1);
     let name_width = visible
