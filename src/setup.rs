@@ -134,7 +134,7 @@ impl NetworkCheck {
 pub fn cleanup_disclosure(locale: Locale) -> &'static str {
     locale.text(
         "Off by default. Enable for polished formatting or uncommon abbreviations and terms. Each cleanup uses one GPT-6 Luna request from your ChatGPT plan’s Codex allowance. Usage varies with the transcript and vocabulary. Credits or billing may apply.",
-        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次整理会发起一次 GPT-6 Luna 请求，使用 ChatGPT 套餐中的 Codex 额度。用量取决于转写和词表，可能消耗积分或产生费用。",
+        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次 AI 润色会发起一次 GPT-6 Luna 请求，使用 ChatGPT 套餐中的 Codex 额度。用量取决于听写结果和词典，可能消耗积分或产生费用。",
     )
 }
 

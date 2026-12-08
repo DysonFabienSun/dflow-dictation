@@ -21,10 +21,10 @@ pub(crate) fn run(
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     let deadline = Instant::now() + DEADLINE;
-    let timed_out = locale.text("Cleanup timed out.", "听写整理超时");
+    let timed_out = locale.text("Cleanup timed out.", "AI 润色超时");
     let check = || {
         if cancelled() {
-            Err(locale.text("Cleanup skipped.", "已跳过听写整理"))
+            Err(locale.text("Cleanup skipped.", "已跳过润色环节"))
         } else if Instant::now() >= deadline {
             Err(timed_out)
         } else {
@@ -35,11 +35,11 @@ pub(crate) fn run(
     let login = codex::settings_login(settings, locale)?;
     let account = login.account_id.as_ref().ok_or(locale.text(
         "Cleanup needs a ChatGPT account ID. Run codex login.",
-        "听写整理需要 ChatGPT 账号 ID，请运行 codex login",
+        "AI 润色需要 ChatGPT 账号 ID，请运行 codex login",
     ))?;
     let executable = codex::find_codex().ok_or(locale.text(
         "Cleanup needs a current Codex CLI on PATH.",
-        "听写整理需要在 PATH 中安装新版 Codex CLI",
+        "AI 润色需要在 PATH 中安装新版 Codex CLI",
     ))?;
     check()?;
     let dictionary = Dictionary::load_with_login(
@@ -168,19 +168,19 @@ impl Failure {
             Self::Stopped(message) => message,
             Self::Transport => locale.text(
                 "Codex App Server could not complete cleanup. Check Codex CLI and the connection.",
-                "Codex App Server 未能完成整理，请检查 Codex CLI 和网络连接",
+                "Codex App Server 未能完成 AI 润色，请检查 Codex CLI 和网络连接",
             ),
             Self::Login => locale.text(
                 "Codex cleanup sign-in failed. Run codex login.",
-                "听写整理登录失败，请运行 codex login",
+                "AI 润色登录失败，请运行 codex login",
             ),
             Self::Allowance => locale.text(
                 "Codex cleanup hit an allowance or rate limit.",
-                "听写整理已达到 Codex 用量或速率上限",
+                "AI 润色已达到 Codex 用量或速率上限",
             ),
             Self::Model => locale.text(
                 "GPT-6 Luna is unavailable for cleanup.",
-                "GPT-6 Luna 暂无法用于听写整理",
+                "GPT-6 Luna 暂无法用于 AI 润色",
             ),
             Self::Turn => locale.text(
                 "GPT-6 Luna did not return a usable transcript.",

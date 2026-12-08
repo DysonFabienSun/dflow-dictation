@@ -258,7 +258,7 @@ impl Dialog {
             (SETUP_TITLE, locale.text("Dictation setup", "听写设置")),
             (
                 CLEANUP,
-                locale.text("Clean up after dictation", "听写后自动整理"),
+                locale.text("Clean up after dictation", "听写后自动 AI 润色"),
             ),
             (CLEANUP_DISCLOSURE, setup::cleanup_disclosure(locale)),
             (

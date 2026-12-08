@@ -50,7 +50,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - In `src/ui.rs`, add `PLACEHOLDER` as described in Q1 and render the placeholder with the locale's text and style.
   - Add a `ui` test that draws an empty note in each locale into a `TestBackend` buffer. Assert the text, that English cells are italic and Chinese cells are not, and that the fg is DarkGray in both.
   - Check: `cargo test --locked --bin dflow ui::`
-- [ ] S2 AI 润色 (Q7) — Chinese only:
+- [x] S2 AI 润色 (Q7) — Chinese only:
   - `src/app.rs:420` "正在整理… · Esc 跳过整理" → "正在润色… · Esc 跳过润色环节".
   - `src/app.rs:1573` and `src/tray/settings.rs:261` "听写后自动整理" → "听写后自动 AI 润色".
   - `src/cleanup.rs`:
@@ -136,6 +136,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **Baseline (2026-12-08, `28d482c`, clean main):** `cargo fmt --check` passed. `cargo test --locked` passed 73 tests, failed 1, and left 1 ignored. The isolated rerun of `tray::tests::preview_shortcut_centres_labels_and_accepts_clicks` reproduced the failure at `src/tray/tray.rs:2789`. The Stop button rect was (385, 73, 560, 96) and the Transcribing rect was (457, 73, 560, 96).
 - **Baseline deviation:** The coordinator approved a separate test-only fix before S1. `6fb4379` replaces the stale equal-rectangle assertion with checks for label fit, shared top and right edges, and equal height. The isolated tray test passed after the fix.
 - **S1:** `cargo test --locked --bin dflow ui::` passed all four UI tests, including the new bilingual placeholder test at 80 × 24.
+- **S2:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "整理" src` returned no matches.
 
 ## Review
 <!-- Reviewer only. -->

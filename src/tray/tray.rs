@@ -204,7 +204,7 @@ impl PreviewBadge {
         let label = match self {
             Self::Cancel => locale.text("CANCEL", "取消"),
             Self::Stop => locale.text("STOP & COPY", "停止并复制"),
-            Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过整理"),
+            Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过润色环节"),
             Self::Dismiss | Self::ErrorDismiss => locale.text("DISMISS", "关闭提示"),
             Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
             Self::Copying => locale.text("COPYING…", "正在复制…"),
@@ -1718,7 +1718,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|recording| recording.cleaning)
                 {
-                    self.locale.text("Skip cleanup", "跳过整理")
+                    self.locale.text("Skip cleanup", "跳过润色环节")
                 } else {
                     self.locale.text("Cancel recording", "取消录音")
                 },

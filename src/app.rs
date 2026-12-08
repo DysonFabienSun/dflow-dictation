@@ -419,7 +419,7 @@ impl App {
                 DictationPhase::Cleaning => (
                     locale.text(
                         "Cleaning up… · Esc skip cleanup",
-                        "正在整理… · Esc 跳过整理",
+                        "正在润色… · Esc 跳过润色环节",
                     ),
                     false,
                 ),
@@ -1570,7 +1570,7 @@ impl App {
                     Action::TestDictation,
                 ),
                 Row::new(
-                    locale.text("Clean up after dictation", "听写后自动整理"),
+                    locale.text("Clean up after dictation", "听写后自动 AI 润色"),
                     if settings.cleanup {
                         locale.text("On", "已启用")
                     } else {
