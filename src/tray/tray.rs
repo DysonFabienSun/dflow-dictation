@@ -97,6 +97,7 @@ struct Recording {
     can_stop: bool,
     listening: bool,
     quiet: bool,
+    reconnecting: bool,
     finishing: bool,
     cleaning: bool,
     cleanup_error: Option<String>,
@@ -136,11 +137,12 @@ enum PreviewBadge {
     Listening,
     CopyLast,
     Holding,
+    Reconnecting,
 }
 
 impl PreviewBadge {
     fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 11] = [
+        const BADGES: [PreviewBadge; 12] = [
             PreviewBadge::Cancel,
             PreviewBadge::Stop,
             PreviewBadge::SkipCleanup,
@@ -152,6 +154,7 @@ impl PreviewBadge {
             PreviewBadge::Listening,
             PreviewBadge::CopyLast,
             PreviewBadge::Holding,
+            PreviewBadge::Reconnecting,
         ];
         BADGES.get(id as usize).copied()
     }
@@ -181,6 +184,7 @@ impl PreviewBadge {
             Self::Copied => Some(rgb(0, 137, 77)),
             Self::CopyFailed => Some(rgb(184, 70, 24)),
             Self::Holding => Some(rgb(207, 66, 39)),
+            Self::Reconnecting => Some(rgb(191, 122, 0)),
             Self::Dismiss => None,
         }
     }
@@ -197,15 +201,16 @@ impl PreviewBadge {
         let label = match self {
             Self::Cancel => locale.text("CANCEL", "取消"),
             Self::Stop => locale.text("STOP & COPY", "停止并复制"),
-            Self::SkipCleanup => locale.text("Skip cleanup", "跳过整理"),
+            Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过整理"),
             Self::Dismiss => locale.text("DISMISS", "关闭提示"),
-            Self::Transcribing => locale.text("Finishing…", "正在完成转写…"),
-            Self::Copying => locale.text("Copying…", "正在复制…"),
+            Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
+            Self::Copying => locale.text("COPYING…", "正在复制…"),
             Self::Copied => locale.text("COPIED", "已复制"),
-            Self::CopyFailed => locale.text("Copy failed", "复制失败"),
-            Self::Listening => locale.text("Listening…", "正在录音…"),
-            Self::CopyLast => locale.text("Copy last transcript", "复制上次转写结果"),
-            Self::Holding => locale.text("Hold to abort", "长按取消听写"),
+            Self::CopyFailed => locale.text("COPY FAILED", "复制失败"),
+            Self::Listening => locale.text("LISTENING…", "正在录音…"),
+            Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次转写结果"),
+            Self::Holding => locale.text("HOLD TO ABORT", "长按取消听写"),
+            Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),
         };
         match hotkey {
             Some(hotkey) if matches!(self, Self::Cancel | Self::Stop | Self::SkipCleanup) => {
@@ -258,11 +263,19 @@ impl Recording {
         if self.previewing() {
             return self.transcript.clone();
         }
+        if self.reconnecting && !self.finishing {
+            return locale
+                .text(
+                    "Reconnecting… · Recording continues",
+                    "正在重新连接… · 录音仍在继续",
+                )
+                .into();
+        }
         let activity = if self.finishing {
             locale.text("Transcribing…", "正在转写…")
         } else if self.quiet {
             locale.text(
-                "Listening… microphone is quiet",
+                "Listening… · Microphone is quiet",
                 "正在录音… · 麦克风输入音量较低",
             )
         } else if self.listening {
@@ -273,7 +286,7 @@ impl Recording {
         if !self.can_stop {
             format!(
                 "{activity} · {}",
-                locale.text("Stop now to discard", "此时停止将丢弃录音")
+                locale.text("Press again to discard", "再按一次将丢弃录音")
             )
         } else if !self.finishing && self.listening && !self.quiet {
             locale
@@ -1310,6 +1323,7 @@ impl App {
                 can_stop: false,
                 listening: false,
                 quiet: false,
+                reconnecting: false,
                 finishing: false,
                 cleaning: false,
                 cleanup_error: None,
@@ -1405,6 +1419,10 @@ impl App {
                 }
                 Ok(Update::QuietInput(quiet)) if !recording.finishing => {
                     recording.quiet = quiet;
+                    redraw = true;
+                }
+                Ok(Update::Reconnecting(active)) if !recording.finishing => {
+                    recording.reconnecting = active;
                     redraw = true;
                 }
                 Ok(Update::Finishing) => {
@@ -1784,6 +1802,15 @@ impl App {
     }
 
     fn indicator(&mut self, text: &str, badge: Option<PreviewBadge>) {
+        self.indicator_with_pill_badge(text, badge, badge);
+    }
+
+    fn indicator_with_pill_badge(
+        &mut self,
+        text: &str,
+        badge: Option<PreviewBadge>,
+        pill_badge: Option<PreviewBadge>,
+    ) {
         if self.pill.is_null() {
             return;
         }
@@ -1838,7 +1865,7 @@ impl App {
         };
         let left = (work.left + work.right - width) / 2;
         let top = work.bottom - height - 24 * dpi / 96;
-        self.set_pill_badge(badge);
+        self.set_pill_badge(pill_badge);
         unsafe {
             SetWindowLongPtrW(
                 self.pill,
@@ -1976,13 +2003,20 @@ impl App {
     fn recording_status(&mut self) {
         if let Some(recording) = &self.recording {
             let badge = if self.hold.is_some() {
-                Some(PreviewBadge::Holding)
-            } else if recording.previewing() || recording.finishing {
-                Some(recording.preview_badge())
+                PreviewBadge::Holding
             } else {
-                (recording.listening && !recording.quiet).then_some(PreviewBadge::Listening)
+                recording.preview_badge()
             };
-            self.indicator(&recording.status(self.locale), badge);
+            let pill_badge = if recording.reconnecting && !recording.finishing {
+                PreviewBadge::Reconnecting
+            } else {
+                badge
+            };
+            self.indicator_with_pill_badge(
+                &recording.status(self.locale),
+                Some(badge),
+                Some(pill_badge),
+            );
         }
     }
 
@@ -2488,6 +2522,7 @@ mod tests {
                 can_stop: false,
                 listening: false,
                 quiet: false,
+                reconnecting: false,
                 finishing: false,
                 cleaning: false,
                 cleanup_error: None,
@@ -2646,8 +2681,9 @@ mod tests {
             session,
             started_at: now,
             can_stop: false,
-            listening: true,
+            listening: false,
             quiet: false,
+            reconnecting: false,
             finishing: false,
             cleaning: false,
             cleanup_error: None,
@@ -2655,8 +2691,10 @@ mod tests {
         };
         assert_eq!(
             recording.status(Locale::English),
-            "Listening… · Stop now to discard"
+            "Starting microphone… · Press again to discard"
         );
+        assert_eq!(recording.preview_badge(), PreviewBadge::Cancel);
+        recording.listening = true;
         recording.transcript = "Meet Wednesday.".into();
         assert!(recording.previewing());
         assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
@@ -2674,6 +2712,18 @@ mod tests {
             recording.status(Locale::English),
             "Listening… · Waiting for transcript"
         );
+        recording.quiet = true;
+        assert_eq!(
+            recording.status(Locale::English),
+            "Listening… · Microphone is quiet"
+        );
+        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
+        recording.reconnecting = true;
+        assert_eq!(
+            recording.status(Locale::English),
+            "Reconnecting… · Recording continues"
+        );
+        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
         recording.transcript = "Meet Wednesday.".into();
         assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
         assert_eq!(
@@ -2740,7 +2790,7 @@ mod tests {
                 .unwrap()
                 .preview_badge()
                 .label(Some(Hotkey::default()), Locale::English),
-            "Skip cleanup · CTRL+SHIFT+/"
+            "SKIP CLEANUP · CTRL+SHIFT+/"
         );
         assert_eq!(writes.try_recv().unwrap().text, final_transcript);
         let before_final = Instant::now();
@@ -2776,6 +2826,7 @@ mod tests {
             can_stop: true,
             listening: true,
             quiet: false,
+            reconnecting: false,
             finishing: false,
             cleaning: false,
             cleanup_error: None,
@@ -2834,6 +2885,7 @@ mod tests {
                     can_stop: true,
                     listening: true,
                     quiet: false,
+                    reconnecting: false,
                     finishing: false,
                     cleaning: false,
                     cleanup_error: None,
