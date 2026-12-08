@@ -1,0 +1,108 @@
+# P4 — UI findings: feedback, wording and dialog fixes
+
+Status: ready
+Base: b504200
+Created: 2026-12-08 · Approved: 2026-12-08
+
+> **Executor:** read this whole file and `AGENTS.md` first. The Decisions are settled; don't relitigate them. Work the Steps in order, one commit per step where practical, and tick each box as it lands. Record baseline, results, deviations and follow-ups under Execution notes only. Stop and ask if a step conflicts with the code. Set Status to `review` when every step is done.
+
+## Goal
+Both apps always say what dictation is doing. The overlay and the scratchpad footer show when the mic is starting, when it is quiet and when the stream is reconnecting, and the overlay always has a button to cancel or stop. Failures look like failures. The same state has the same name in both apps, error messages only name settings that exist in the app showing them, and the menus and dialogs lose their stale or redundant parts. Visual restyling is out of scope; a DFS design pass follows this plan.
+
+## Context
+Verified at Base `b504200`. The findings come from the UI atlas at `.scratch/2026-12-08-ui-atlas/dflow-ui-atlas.html` (git-ignored; open it in a browser for mockups of every state). Finding IDs F1–F13 below are the atlas's IDs, not backlog `F` items.
+
+**Shared session updates.**
+- `src/audio.rs:63` `pub enum Update { Live, QuietInput(bool), Finishing, Transcript(String), Cleaning, Cleaned(String), CleanupFailed(String), Done, Failed(String) }`. There is no connection state.
+- `src/stream/recording.rs:52` `Recording::start(settings, locale, cancelled, notify: impl Fn(String))`; `notify` only carries transcript text. `audio.rs:196-205` wires it to `Update::Transcript`.
+- Reconnects: `recording.rs:356` `fn failed(&mut self, index, current, now)` settles the segment and, when `current`, schedules `next_segment(now + backoff)` (backoff 1/2/4/8 s, `recording.rs:28`). `Event::Started` (`recording.rs:327`) resets `retries`. Test `a_drop_reconnects_and_keeps_failed_audio` at `recording.rs:564`.
+
+**Scratchpad (`src/app.rs`, `src/ui.rs`).**
+- `App::status` at `app.rs:348` builds every footer. `DictationPhase::Pending => ("", false)` (`app.rs:352`); quiet input replaces the whole recording line (`app.rs:353`); `Finishing` says "Finishing transcription… · Esc cancel" (`app.rs:385`); any open pane gets "↑↓ select · Enter confirm · Esc back" (`app.rs:416`), including `Pane::Help` and `Pane::TextInput`.
+- `DictationPhase` enum at `app.rs:241` (`Pending`, `Live { quiet }`, `Finishing`, `Cleaning`). Updates are handled around `app.rs:520-560`. Esc during dictation calls `self.end()` (`app.rs:759`), including in `Pending`.
+- `Menu::visible` (`app.rs:126`) caps a query list at **5** rows (`limit = 5`) and filters with `trim_start_matches('/').starts_with(text)`; with the query `/` it shows `/clear` … `/settings` and the other 10 commands are unreachable by arrow keys. (The atlas card S10 drew 13 rows; the 5-row cap is the real behavior.)
+- `commands()` at `app.rs:1909`: rows `:q`, `:h`, `:u` are separate aliases; the English `/settings` detail is "View device, provider, and proxy settings" while the Chinese one also names 界面 (interface).
+- `setup_menu` at `app.rs:1486` pushes consent text, the cleanup disclosure (`setup::cleanup_disclosure`, ~240 chars), network status, config error, login and test result into `context`; `ui.rs:221` `menu_lines` gives context up to `height − 2` rows. With dictation enabled at 16 rows only 6 of 9 options fit.
+- Microphone naming: `/settings` row "Device" (`app.rs:1679`), setup row "Microphone" (`app.rs:1544`), picker title "Input device" (`app.rs:1850`).
+- Proxy menu detail "Use this proxy for Codex" vs Chinese 使用此代理连接 ChatGPT (`app.rs:1419`). Setup context prefix 听写测试 (`app.rs:1509`) vs row 测试听写 (`app.rs:1530`).
+- `ui.rs:41-58` renders `Pane::TextInput` as title / text / "{hint} · Ctrl+U clear · Enter save · Esc back".
+
+**Tray (`src/tray/tray.rs`).**
+- `struct Recording` at `tray.rs:94` (`listening`, `quiet`, `finishing`, `cleaning`, …). Updates handled at `tray.rs:1402-1443`.
+- `Recording::status` (`tray.rs:255`) builds "Starting microphone… / Listening… · Stop now to discard", "Listening… · Waiting for transcript", "Listening… microphone is quiet", "Transcribing…".
+- `recording_status` (`tray.rs:1976`) picks the badge: `Holding`, else `preview_badge()` only when previewing or finishing, else `Listening` (when listening and not quiet). `indicator` (`tray.rs:1786`) drops `Listening` as a button (`tray.rs:1790`), so no button shows before the first words.
+- `PreviewBadge::label` (`tray.rs:196`): CANCEL, STOP & COPY, DISMISS, COPIED in caps; "Skip cleanup", "Finishing…", "Copying…", "Copy failed", "Listening…", "Copy last transcript", "Hold to abort" in sentence case. `accent()` at `tray.rs:175`.
+- `draw_pill` (`tray.rs:812`) takes the edge and tint from the badge accent; plain notices (`notice_for`, `tray.rs:2040`) have no badge, so failures and confirmations look identical. Failure callers: `fail` (`tray.rs:1592`, 6 s), partial-copy failure in `copy_feedback` (`tray.rs:1549`, 6 s), "Could not copy the transcript." (`tray.rs:1586`, 2 s), `history_failed` (3 s), restart failure (`tray.rs:610`).
+- `menu` at `tray.rs:1641`: Settings, Dictation setup, Cancel recording/Skip cleanup, Copy last transcript, Restart DFlow, Exit; no separators. `SETTINGS | SETUP` both call `settings::open` (`tray.rs:1709`); the wizard flag only changes the title (`settings.rs:233`). `settings::open(..., true)` is also used for first run at `tray.rs:532`, which stays.
+
+**Tray dialogs (`src/tray/settings.rs`, `assets/tray.rc`).**
+- `render_network` (`settings.rs:719`) shows `setup::availability_hint` ("…To verify account access, enable dictation and run Test dictation.") whenever no check has run, even with dictation enabled.
+- `RESTART_HINT` (205) is set at populate (`settings.rs:257`) and always visible. Test `settings_dialog_displays_and_saves_the_shared_language` asserts its text at `settings.rs:1032`.
+- Test result `EDITTEXT 113, 16, 309, 278, 15, ES_AUTOHSCROLL | ES_READONLY` in dialog 100 (`tray.rc`), one line.
+- Dictionary status " · Up to {} UTF-16 units per entry" (`settings.rs:867`).
+
+**Shared error text (`src/codex.rs`).** Strings shown by both apps name scratchpad commands: `codex.rs:81` "…or set the path in /provider.", `codex.rs:198` "Invalid proxy configuration. Check /proxy.", `codex.rs:215` "Could not reach Codex transcription. Check /proxy and your connection." The Chinese versions say 设置 / 代理设置. `connection.rs:428` asserts only "Run codex login".
+
+**Docs and theme.** `README.md` lines 23, 33, 35, 55, 73 and the matching lines in `README.zh-CN.md` describe the tray buttons, the tray "Dictation setup" item and "Cleaning up". The tray palette is recorded in the art library at `D:/1. Workflow/2. Resources (for Projects)/DFS/DFDesign/art/app-themes/dflow.md`.
+
+**Tests.** 18 tests in `app.rs`, 6 in `tray.rs`, 2 in `settings.rs`, 4 in `stream/recording.rs`, 2 in `ui.rs`. None assert the footer, badge or menu strings being changed here except `settings.rs:1032` (restart hint text, still valid) and the tray status tests at `tray.rs:2662`/`2678` (transcript text, still valid).
+
+## Decisions
+- Q1 Reconnect display (F1): (owner: Q1a). A new `Update::Reconnecting(bool)`. Overlay: while reconnecting, the pill's left edge and tint use amber `rgb(191, 122, 0)` (#BF7A00). With no transcript the pill text is "Reconnecting… · Recording continues" (zh "正在重新连接… · 录音仍在继续"); with a transcript it keeps showing the transcript. The action button is unchanged. Scratchpad footer: "● Recording · Reconnecting… · Ctrl+Space stop · Esc cancel" (zh "● 正在录音 · 正在重新连接… · Ctrl+Space 停止 · Esc 取消"), styled as a notice (yellow); in push-to-talk hold it reads "● Recording · Reconnecting… · release Space to stop" (zh "● 正在录音 · 正在重新连接… · 松开空格键停止"). Reconnecting takes priority over the quiet-mic text.
+- Q2 Overlay button before the first words (F2): (owner: Q2b). The action button shows from the first frame of a recording: CANCEL in the 2 s cancel window, then STOP & COPY, for every state (starting, listening, waiting, quiet, reconnecting). The status suffix "Stop now to discard" becomes "Press again to discard" (zh "再按一次将丢弃录音").
+- Q3 Failure notices (F5): (owner: Q3a). Error notices use the preview layout (560 px) with the Copy failed rust accent `rgb(184, 70, 24)` as edge and tint, and a clickable DISMISS button in the same rust with a 6 s countdown bar. Confirmations and "No speech detected." stay as plain grey notices. Error notices are: `fail` (with or without partial text), the partial-copy failure, "Could not copy the transcript.", `history_failed`, and "Could not restart DFlow.". All of them last 6 s (`FAILURE_NOTICE_TIME`).
+- Q4 Finishing state name (F7): "Transcribing…" everywhere (owner: Q4b). Overlay pill "Transcribing…", overlay button "TRANSCRIBING…" (zh "正在转写…"), scratchpad footer "Transcribing… · Esc cancel" (zh "正在转写… · Esc 取消").
+- Q5 Microphone setting name (F7): "Microphone" everywhere (owner: Q5a). The `/settings` row "Device" and the picker title "Input device" become "Microphone" (zh 麦克风 for both).
+- Q6 Overlay button casing (F8): all caps for every English overlay button (owner: Q6b): CANCEL, STOP & COPY, SKIP CLEANUP, DISMISS, TRANSCRIBING…, COPYING…, COPIED, COPY FAILED, LISTENING…, COPY LAST TRANSCRIPT, HOLD TO ABORT. Hotkeys on buttons stay uppercase. Chinese labels are unchanged except Q4. Tray menu items and dialogs keep sentence case.
+- Q7 Scratchpad Dictation setup context (F10): (owner: Q7a). With dictation enabled, the consent text shows only while "Disable cloud dictation" is selected and the cleanup disclosure only while "Clean up after dictation" is selected. Other context (network status, config error, login, test result) stays always visible. Before consent (dictation not enabled) the menu is unchanged. Implement as an optional per-row note on `Row`, rendered after the menu's own context while that row is selected.
+- Q8 Tray menu (F12): (owner: Q8a). Items, in order: Copy last transcript, Cancel recording / Skip cleanup, separator, Settings, separator, Restart DFlow, Exit. Remove the "Dictation setup" item and its `SETUP` command id; keep `settings::open`'s `wizard` parameter for first run (`tray.rs:532`). Enabled/greyed rules stay as today.
+- Q9 Settings test result (F13): (owner: Q9a). EDITTEXT 113 becomes two lines: height 30 DLU, `ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL`, no `ES_AUTOHSCROLL`. Group box 206 grows by 15 DLU (144 → 159), Save/Cancel move from y 336 to 351, dialog 100 grows from 358 to 373 DLU.
+- Q10 Mic starting in the scratchpad (F3): planner decision. `Pending` footer: "Starting microphone… · Esc cancel" (zh "正在启动麦克风… · Esc 取消").
+- Q11 Quiet mic (F4): planner decision. Scratchpad: "● Recording · Mic is quiet, check /device · Esc cancel" (zh "● 正在录音 · 麦克风音量较低，请检查 /device · Esc 取消"), styled as a notice, for every gesture. Overlay: the pill keeps the teal listening edge; text "Listening… · Microphone is quiet" (zh "正在录音… · 麦克风输入音量较低"), with the Q2 button.
+- Q12 Shared error wording (F6): planner decision. English strings name the setting, not a command, matching the Chinese: `codex.rs:81` "Codex login file not found. Run codex login or set the auth file in Settings."; `codex.rs:198` "Invalid proxy configuration. Check the proxy in Settings."; `codex.rs:215` "Could not reach Codex transcription. Check the proxy in Settings and your connection." Chinese unchanged.
+- Q13 Pane footers (F9): planner decision. `Pane::Help` footer "Esc close" (zh "Esc 关闭"). `Pane::TextInput` footer "Ctrl+U clear · Enter save · Esc back" (existing string); the pane's third line shows only the kind's format hint. Menus without a query keep "↑↓ select · Enter confirm · Esc back".
+- Q14 Command list (F11, revised): planner decision. Keep the 5-row window but let ↑↓ move through every match, scrolling the window (`menu_lines` already scrolls by `selected`). When more matches exist than fit, the title row shows a dim " · N more" after the query (zh " · 另有 N 项"). Rows whose name starts with `:` match only when the query starts with `:`. Details of `/quit`, `/help` become "Return to PowerShell · :q", "Show keyboard shortcuts · :h" (zh appends the same alias). English `/settings` detail: "Microphone, sign-in, proxy, language and dictation setup".
+- Q15 Small wording (F7): planner decision. Proxy menu detail "Use this proxy for ChatGPT". Chinese setup context prefix 听写测试 → 测试听写.
+- Q16 Settings dialog hints (F13): planner decision. With dictation enabled, the network line's idle hint is "Check the connection to chatgpt.com and whether Codex CLI is on PATH." (zh "检查与 chatgpt.com 的连接，以及 PATH 中能否找到 Codex CLI。"); the existing hint stays when dictation is off. The restart hint (205) is empty at populate and shows only after the language combo selection differs from the saved language (CBN_SELCHANGE). Dictionary status: " · Up to {} characters per entry" (zh " · 每个词条最多 {} 个字符").
+- Q17 Docs and theme: planner decision. Update both READMEs for the button labels, the removed tray "Dictation setup" item (point to tray **Settings**) and the "Transcribing" name. Add the reconnect amber and the failure-notice rust to the art library's `app-themes/dflow.md` tray table.
+
+## Constraints
+- No visual restyle beyond the colours named above: same fonts, sizes, positions, pill widths and layout code. The DFS design pass comes after P4.
+- Keep audio, network and clipboard work off the input loops (AGENTS.md). The reconnect callback must not block the stream thread.
+- The cancel window (2 s), hold-to-abort (750 ms), cleanup deadline (12 s) and copy behaviour don't change.
+- Every new or changed string has both English and Simplified Chinese text through `Locale::text`.
+- Don't change config keys, history files or the MCP tools.
+
+## Steps
+- [ ] S1 Reconnect plumbing. Add `Update::Reconnecting(bool)`. Give `Recording::start`/`spawn` a connection callback (or widen `notify` to an enum) and call it with `true` when `failed` runs for the current segment while not stopping, and `false` on the next `Event::Started` of a current segment after a failure. Forward it from `audio.rs`. Both apps ignore the update for now. Extend `a_drop_reconnects_and_keeps_failed_audio` to assert one `true` then one `false`. — check: `cargo test --locked stream::recording`
+- [ ] S2 Scratchpad dictation footers (Q1, Q4, Q10, Q11). Track `reconnecting` in `DictationPhase::Live`; update `App::status` and the update handler. Add `app.rs` tests for the Pending, quiet and reconnecting footers. — check: `cargo test --locked --bin dflow app::`
+- [ ] S3 Scratchpad panes and menus (Q5, Q7, Q13, Q14, Q15). Per-row notes for setup, pane footers, command-list scrolling with "N more" and `:` aliases, Microphone naming, wording. Add tests: help footer, text-input footer, a `/` query reaching `/quit` with ↓, setup context with the cleanup row selected vs not. — check: `cargo test --locked --bin dflow app:: ui::`
+- [ ] S4 Shared error wording (Q12) in `codex.rs`. — check: `cargo test --locked codex stream::connection`
+- [ ] S5 Overlay recording states (Q1, Q2, Q4, Q6, Q11). Show the action button from the first frame, add the reconnect amber to the pill (badge or pill-accent override, the button keeps its own badge), keep teal while quiet, rename and recase labels. Extend the `tray.rs` tests on `Recording::status`/`preview_badge` for starting, quiet and reconnecting. — check: `cargo test --locked --bin dflow-dictation`
+- [ ] S6 Overlay failure notices (Q3). Add an error-notice path with the rust DISMISS badge and 6 s countdown; route the listed failures through it; Dismiss hides the notice. Adjust `tray.rs:2877`'s test if the pill text path changes. — check: `cargo test --locked --bin dflow-dictation`
+- [ ] S7 Tray menu (Q8). Reorder, add separators, remove the `SETUP` item. — check: `cargo build --release --locked --bins`; right-click the tray icon idle and while recording
+- [ ] S8 Settings and Dictionary dialogs (Q9, Q16). `tray.rc` layout, conditional network hint, restart hint on change, "characters". Update `settings_dialog_displays_and_saves_the_shared_language` so it changes the language before asserting the restart hint. — check: `cargo test --locked --bin dflow-dictation settings`
+- [ ] S9 Docs and theme (Q17). READMEs and `app-themes/dflow.md` (outside the repo; no commit for that file, note it in Execution notes). — check: `git diff --stat` shows only the two READMEs
+
+## Acceptance checks
+- [ ] `cargo test --locked` → all tests pass.
+- [ ] `cargo clippy --locked --all-targets` → no warnings beyond those at Base (record the Base count in Baseline).
+- [ ] `cargo build --release --locked --bins` → both executables build; copy `target/release/dflow.exe` and `dflow-dictation.exe` to the playtest folder per AGENTS.md "Playtest Builds".
+- [ ] Scratchpad, Windows Terminal 80 × 24, English: Ctrl+Space shows "Starting microphone… · Esc cancel" before "● Recording…"; staying silent shows the yellow quiet line with "● Recording"; stopping shows "Transcribing… · Esc cancel"; `/help` footer reads "Esc close"; `/proxy` → Edit address footer reads "Ctrl+U clear · Enter save · Esc back"; typing `/` then ↓ ten times reaches `/quit`; `/settings` → Dictation setup (enabled) shows every option row at 24 rows. Capture under `.scratch/2026-12-DD-004/`.
+- [ ] Scratchpad, Chinese (`language = "zh-CN"`): the same footers appear in Chinese and fit at 80 columns.
+- [ ] Overlay, English, light Windows theme: a recording shows CANCEL · CTRL+SHIFT+/ on the first frame, STOP & COPY after 2 s, with no transcript; disconnecting the network during a recording (or setting the proxy to a dead address mid-recording) turns the edge amber with "Reconnecting… · Recording continues", and reconnecting restores teal; stopping shows TRANSCRIBING…; a failed dictation shows the rust edge and a rust DISMISS that hides it on click. Compare with atlas cards D02–D16; capture under `.scratch/2026-12-DD-004/`.
+- [ ] Tray menu idle and while recording matches Q8 (order, separators, no "Dictation setup").
+- [ ] Settings dialog with dictation enabled: the network line shows the Q16 enabled hint, no restart notice until the language changes, a long test result wraps onto two lines, Save/Cancel are below the group box.
+- [ ] `rg -n "/provider|/proxy" src/codex.rs` → no matches in user-facing English strings.
+- [ ] Reference for visual checks: the tray table in `art/app-themes/dflow.md` and the atlas mockups; layout must match today's except for the listed colour, label and dialog-height changes.
+
+## Out of scope
+- The DFS visual restyle of the overlay, a live input-level meter, buttons inside the pill, a hotkey-capture control and Settings regrouping (the follow-up design pass).
+- Typed errors that would let a failure notice offer an "Open Settings" button.
+- Changing reconnect timing, segment rotation or fallback upload.
+
+## Execution notes
+<!-- Executor only. -->
+
+## Review
+<!-- Reviewer only. -->
