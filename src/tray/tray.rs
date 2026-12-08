@@ -2779,6 +2779,7 @@ mod tests {
             app.show_preview_shortcut(Some(PreviewBadge::Stop), 560, 100, 96);
             assert_ne!(GetWindowRect(shortcut, &mut area), 0);
             for badge in [
+                PreviewBadge::Stop,
                 PreviewBadge::Transcribing,
                 PreviewBadge::Copying,
                 PreviewBadge::Copied,
@@ -2786,10 +2787,27 @@ mod tests {
                 app.show_preview_shortcut(Some(badge), 560, 100, 96);
                 let mut updated = RECT::default();
                 assert_ne!(GetWindowRect(shortcut, &mut updated), 0);
-                assert_eq!(
-                    (area.left, area.top, area.right, area.bottom),
-                    (updated.left, updated.top, updated.right, updated.bottom),
-                );
+                assert_eq!(updated.right, area.right);
+                assert_eq!(updated.top, area.top);
+                assert_eq!(updated.bottom - updated.top, area.bottom - area.top);
+
+                let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
+                assert!(length > 0);
+                let label = &title[..length as usize];
+                let style = ShortcutStyle::for_label(label);
+                let font = style.font(96);
+                assert!(!font.is_null());
+                let dc = GetDC(shortcut);
+                assert!(!dc.is_null());
+                let previous = SelectObject(dc, font);
+                let tracking = style.tracking(96);
+                let previous_tracking = SetTextCharacterExtra(dc, tracking);
+                let label_width = shortcut_text_width(dc, label, tracking);
+                SetTextCharacterExtra(dc, previous_tracking);
+                SelectObject(dc, previous);
+                DeleteObject(font);
+                ReleaseDC(shortcut, dc);
+                assert!(label_width > 0 && label_width <= updated.right - updated.left);
             }
             for badge in [PreviewBadge::Transcribing, PreviewBadge::Copying] {
                 app.indicator("A short transcript.", Some(badge));
