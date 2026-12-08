@@ -1765,13 +1765,7 @@ impl App {
                 {
                     self.hide();
                 }
-                settings::open(
-                    self.hwnd,
-                    &self.path,
-                    &mut self.binding,
-                    self.locale,
-                    false,
-                );
+                settings::open(self.hwnd, &self.path, &mut self.binding, self.locale, false);
                 self.set_tooltip();
                 unsafe {
                     Shell_NotifyIconW(NIM_MODIFY, &self.icon);
@@ -2036,15 +2030,17 @@ impl App {
                 recording.preview_badge()
             };
             let pill_badge = if recording.reconnecting && !recording.finishing {
-                PreviewBadge::Reconnecting
+                Some(PreviewBadge::Reconnecting)
+            } else if recording.listening
+                || recording.finishing
+                || recording.previewing()
+                || self.hold.is_some()
+            {
+                Some(badge)
             } else {
-                badge
+                None
             };
-            self.indicator_with_pill_badge(
-                &recording.status(self.locale),
-                Some(badge),
-                Some(pill_badge),
-            );
+            self.indicator_with_pill_badge(&recording.status(self.locale), Some(badge), pill_badge);
         }
     }
 
@@ -2588,9 +2584,31 @@ mod tests {
             );
             let initial_body = bounds(pill);
             let initial_copy = bounds(app.copy_shortcut);
-            let recording = app.recording.as_mut().unwrap();
-            recording.listening = true;
-            app.recording_status();
+            assert_eq!(GetWindowLongPtrW(pill, PILL_BADGE_SLOT), 0);
+            updates.send(Update::Live).unwrap();
+            updates.send(Update::QuietInput(true)).unwrap();
+            app.tick();
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::Cancel as isize + 1
+            );
+            updates.send(Update::Reconnecting(true)).unwrap();
+            app.tick();
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::Reconnecting as isize + 1
+            );
+            assert_eq!(
+                GetWindowLongPtrW(shortcut, GWLP_USERDATA),
+                PreviewBadge::Cancel as isize
+            );
+            updates.send(Update::Reconnecting(false)).unwrap();
+            updates.send(Update::QuietInput(false)).unwrap();
+            app.tick();
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::Cancel as isize + 1
+            );
             assert_eq!(bounds(pill), initial_body);
             for transcript in ["First words.", "The current transcript."] {
                 app.recording.as_mut().unwrap().transcript = transcript.into();
