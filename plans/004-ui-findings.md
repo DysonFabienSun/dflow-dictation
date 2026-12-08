@@ -124,6 +124,13 @@ Open verification: The Windows Terminal run reached the Chinese quiet footer wit
 
 Summary: Implemented S1–S9 and installed both playtest builds. Review the shared reconnect events, the overlay badge transitions and the Settings resource layout first.
 
+### Response to R1 — 2026-12-08
+
+- R1-B [should] fixed in `dd4bc38`. The pill and button both show the red hold-to-abort state during reconnect, and the pill returns to amber when the hold ends while reconnection is pending. The native tray test checks all three badge states.
+- R1-C [note] fixed in `2ac9b18`. A failed restart cancels through the existing history path and shows the restart error. The tray test injects a launch failure and checks that the partial transcript reaches history and the clipboard receives no write.
+
+Checks: `cargo fmt --check` passed, `cargo test --locked` passed 74 tests with one fixture ignored, `cargo clippy --locked --all-targets` reported zero warnings, and `cargo build --release --locked --bins` passed. Both playtest executables match the release build hashes. The updated tray was relaunched.
+
 ## Review
 <!-- Reviewer only. -->
 

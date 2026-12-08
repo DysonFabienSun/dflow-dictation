@@ -7,7 +7,7 @@ Status board for this repository. One plan is `in progress` at a time. Statuses:
 | P1 | [Separate tray icon for DFlow Dictation](001-tray-icon.md) | done | 2026-12-06 | Design: art library dflow-dictation D1–D5 |
 | P2 | [Long, robust dictation](002-long-dictation.md) | dropped | 2026-12-06 | Retracted: superseded by a streaming-dictation redesign (see .scratch/2026-12-06-dictation-re) |
 | P3 | [Streaming dictation](003-streaming-dictation.md) | done | 2026-12-06 | WebSocket streaming, segments, /transcribe recovery, tray history |
-| P4 | [UI findings: feedback, wording and dialog fixes](004-ui-findings.md) | review | 2026-12-08 | R1 pass (code only); owner UI checks 4–6 pending (R1-A) |
+| P4 | [UI findings: feedback, wording and dialog fixes](004-ui-findings.md) | review | 2026-12-08 | R1-B and R1-C fixed. Owner UI checks 4–6 pending (R1-A). |
 
 ## Ideas
 <!-- One line each, numbered F1, F2, … and never renumbered. When promoted, mark it "→ P<N>". -->
