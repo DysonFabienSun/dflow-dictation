@@ -45,7 +45,6 @@ const CANCEL_WINDOW: Duration = Duration::from_secs(2);
 const ABORT_HOLD: Duration = Duration::from_millis(750);
 const COMPLETED_PREVIEW_TIME: Duration = Duration::from_secs(3);
 const FAILURE_NOTICE_TIME: Duration = Duration::from_secs(6);
-const HISTORY_NOTICE_TIME: Duration = Duration::from_secs(3);
 const LAUNCH_PREVIEW_TIME: Duration = Duration::from_secs(7);
 const PREVIEW_LINES: usize = 3;
 const PREVIEW_SIDE_PADDING: i32 = 12;
@@ -138,11 +137,12 @@ enum PreviewBadge {
     CopyLast,
     Holding,
     Reconnecting,
+    ErrorDismiss,
 }
 
 impl PreviewBadge {
     fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 12] = [
+        const BADGES: [PreviewBadge; 13] = [
             PreviewBadge::Cancel,
             PreviewBadge::Stop,
             PreviewBadge::SkipCleanup,
@@ -155,6 +155,7 @@ impl PreviewBadge {
             PreviewBadge::CopyLast,
             PreviewBadge::Holding,
             PreviewBadge::Reconnecting,
+            PreviewBadge::ErrorDismiss,
         ];
         BADGES.get(id as usize).copied()
     }
@@ -170,6 +171,7 @@ impl PreviewBadge {
                 | Self::Stop
                 | Self::SkipCleanup
                 | Self::Dismiss
+                | Self::ErrorDismiss
                 | Self::CopyLast
                 | Self::Holding
         )
@@ -182,7 +184,7 @@ impl PreviewBadge {
             Self::SkipCleanup => Some(rgb(126, 69, 211)),
             Self::Copying => Some(rgb(0, 119, 193)),
             Self::Copied => Some(rgb(0, 137, 77)),
-            Self::CopyFailed => Some(rgb(184, 70, 24)),
+            Self::CopyFailed | Self::ErrorDismiss => Some(rgb(184, 70, 24)),
             Self::Holding => Some(rgb(207, 66, 39)),
             Self::Reconnecting => Some(rgb(191, 122, 0)),
             Self::Dismiss => None,
@@ -192,6 +194,7 @@ impl PreviewBadge {
     fn countdown(action: isize) -> Option<Duration> {
         match action {
             value if value == Self::Dismiss as isize => Some(LAUNCH_PREVIEW_TIME),
+            value if value == Self::ErrorDismiss as isize => Some(FAILURE_NOTICE_TIME),
             value if value == Self::Copied as isize => Some(COMPLETED_PREVIEW_TIME),
             _ => None,
         }
@@ -202,7 +205,7 @@ impl PreviewBadge {
             Self::Cancel => locale.text("CANCEL", "取消"),
             Self::Stop => locale.text("STOP & COPY", "停止并复制"),
             Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过整理"),
-            Self::Dismiss => locale.text("DISMISS", "关闭提示"),
+            Self::Dismiss | Self::ErrorDismiss => locale.text("DISMISS", "关闭提示"),
             Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
             Self::Copying => locale.text("COPYING…", "正在复制…"),
             Self::Copied => locale.text("COPIED", "已复制"),
@@ -424,20 +427,24 @@ fn last_error() -> String {
     io::Error::last_os_error().to_string()
 }
 
-pub fn run(mut config: Config) -> Result<(), String> {
-    let locale = config.locale;
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+fn acquire_single_instance() -> Result<Option<Handle>, String> {
     let handle = unsafe { CreateMutexW(null(), 0, wide(r"Local\DFlow.Tray").as_ptr()) };
     let error = unsafe { GetLastError() };
     if handle.is_null() {
         return Err(last_error());
     }
-    let single_instance = Handle(handle);
-    if error == ERROR_ALREADY_EXISTS {
-        return Ok(());
+    let handle = Handle(handle);
+    Ok((error != ERROR_ALREADY_EXISTS).then_some(handle))
+}
+
+pub fn run(mut config: Config) -> Result<(), String> {
+    let locale = config.locale;
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let Some(mut single_instance) = acquire_single_instance()? else {
+        return Ok(());
+    };
     let class = wide("DFlowTrayWindow");
     let icon_resource = std::ptr::without_provenance(1);
     let tray_resource = std::ptr::without_provenance(2);
@@ -567,10 +574,10 @@ pub fn run(mut config: Config) -> Result<(), String> {
     app.sync_timer();
 
     let mut msg = MSG::default();
-    let restart = loop {
+    loop {
         match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
             -1 => return Err(last_error()),
-            0 => break false,
+            0 => break,
             _ => {}
         }
         if msg.hwnd == hwnd {
@@ -594,7 +601,40 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 WM_TIMER if msg.wParam == TIMER => app.tick(),
                 OPEN_MENU => {
                     if app.menu() {
-                        break true;
+                        let error = match std::env::current_exe() {
+                            Ok(exe) => {
+                                let binding = app.binding.take();
+                                if let Some(binding) = binding {
+                                    unsafe { UnregisterHotKey(hwnd, binding.id) };
+                                }
+                                // Release these before the replacement initializes.
+                                drop(single_instance);
+                                match Command::new(exe).spawn() {
+                                    Ok(_) => break,
+                                    Err(error) => {
+                                        let Some(handle) = acquire_single_instance()? else {
+                                            return Ok(());
+                                        };
+                                        single_instance = handle;
+                                        if let Some(binding) = binding {
+                                            app.binding = Binding::register(
+                                                hwnd,
+                                                binding.hotkey,
+                                                binding.id,
+                                                locale,
+                                            )
+                                            .ok();
+                                        }
+                                        error
+                                    }
+                                }
+                            }
+                            Err(error) => error,
+                        };
+                        app.recording.take();
+                        app.hide();
+                        let message = locale.text("Could not restart DFlow.", "无法重启 DFlow。");
+                        app.error_notice(&format!("{message}\n{error}"));
                     }
                 }
                 RESTORE_ICON => {
@@ -612,17 +652,6 @@ pub fn run(mut config: Config) -> Result<(), String> {
             }
         }
         app.sync_timer();
-    };
-    if restart {
-        // Release the shortcut and singleton before the replacement starts.
-        drop(app);
-        drop(single_instance);
-        std::env::current_exe()
-            .and_then(|exe| Command::new(exe).spawn())
-            .map_err(|error| {
-                let message = locale.text("Could not restart DFlow.", "无法重启 DFlow。");
-                format!("{message}\n{error}")
-            })?;
     }
     Ok(())
 }
@@ -1367,7 +1396,10 @@ impl App {
             }
             return;
         }
-        if action == PreviewBadge::Dismiss as isize {
+        if matches!(
+            PreviewBadge::from_id(action),
+            Some(PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss)
+        ) {
             if self.recording.is_none()
                 && !self.preview_shortcut.is_null()
                 && unsafe {
@@ -1568,7 +1600,7 @@ impl App {
                     "Could not copy the partial transcript. It is in history and the tray menu.",
                     "无法复制已转写的内容，可在历史记录和托盘菜单中找到",
                 );
-                self.notice_for(&format!("{error}\n{hint}"), FAILURE_NOTICE_TIME);
+                self.error_notice(&format!("{error}\n{hint}"));
             }
             return;
         }
@@ -1598,12 +1630,14 @@ impl App {
         } else if self.completed_preview.is_some() {
             return;
         }
-        self.notice(if copied {
-            self.locale.text("Transcript copied.", "已复制转写结果")
+        if copied {
+            self.notice(self.locale.text("Transcript copied.", "已复制转写结果"));
         } else {
-            self.locale
-                .text("Could not copy the transcript.", "无法复制转写结果")
-        });
+            self.error_notice(
+                self.locale
+                    .text("Could not copy the transcript.", "无法复制转写结果"),
+            );
+        }
     }
 
     fn fail(&mut self, error: &str) {
@@ -1619,12 +1653,12 @@ impl App {
                 "已转写的内容已复制并保存到历史记录",
             );
             self.partial_error = Some(error.into());
-            self.notice_for(&format!("{error}\n{hint}"), FAILURE_NOTICE_TIME);
+            self.error_notice(&format!("{error}\n{hint}"));
             self.save_history(&recording.transcript);
             self.last_transcript = Some(recording.transcript);
             self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
         } else {
-            self.notice_for(error, FAILURE_NOTICE_TIME);
+            self.error_notice(error);
         }
     }
 
@@ -1646,13 +1680,10 @@ impl App {
 
     fn history_failed(&mut self) {
         if self.recording.is_none() {
-            self.notice_for(
-                self.locale.text(
-                    "Could not save the dictation to history.",
-                    "无法将听写保存到历史记录",
-                ),
-                HISTORY_NOTICE_TIME,
-            );
+            self.error_notice(self.locale.text(
+                "Could not save the dictation to history.",
+                "无法将听写保存到历史记录",
+            ));
         }
     }
 
@@ -1930,7 +1961,8 @@ impl App {
         let copy_button = badge == PreviewBadge::CopyLast;
         let hotkey = self.binding.map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
-        let stop_label = if matches!(badge, PreviewBadge::Dismiss | PreviewBadge::CopyLast) {
+        let dismiss = matches!(badge, PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss);
+        let stop_label = if dismiss || badge == PreviewBadge::CopyLast {
             None
         } else {
             Some(wide(&PreviewBadge::Stop.label(hotkey, self.locale)))
@@ -1965,11 +1997,7 @@ impl App {
                 }
                 ReleaseDC(self.pill, dc);
             }
-            let padding = if badge == PreviewBadge::Dismiss {
-                42
-            } else {
-                18
-            };
+            let padding = if dismiss { 42 } else { 18 };
             let width = width + scale_preview(padding, dpi);
             let visible = IsWindowVisible(hwnd) != 0;
             let badge_changed = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != badge as isize;
@@ -2075,6 +2103,12 @@ impl App {
         self.completed_preview = None;
         self.indicator(text, None);
         self.status_until = Some(Instant::now() + duration);
+    }
+
+    fn error_notice(&mut self, text: &str) {
+        self.completed_preview = None;
+        self.indicator(text, Some(PreviewBadge::ErrorDismiss));
+        self.status_until = Some(Instant::now() + FAILURE_NOTICE_TIME);
     }
 
     fn hide(&mut self) {
@@ -2513,6 +2547,19 @@ mod tests {
             assert_eq!(IsWindowVisible(pill), 0);
             assert_eq!(IsWindowVisible(shortcut), 0);
 
+            app.error_notice("Connection failed.");
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::ErrorDismiss as isize + 1
+            );
+            assert_eq!(
+                GetWindowLongPtrW(shortcut, 0),
+                FAILURE_NOTICE_TIME.as_millis() as isize
+            );
+            app.activate_preview_shortcut(PreviewBadge::ErrorDismiss as isize);
+            assert_eq!(IsWindowVisible(pill), 0);
+            assert_eq!(IsWindowVisible(shortcut), 0);
+
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
             app.last_transcript = Some("Previous transcript.".into());
             let (session, updates) = Session::test_channel();
@@ -2534,6 +2581,11 @@ mod tests {
                 (area.left, area.top, area.right, area.bottom)
             };
             app.recording_status();
+            assert_ne!(IsWindowVisible(shortcut), 0);
+            assert_eq!(
+                GetWindowLongPtrW(shortcut, GWLP_USERDATA),
+                PreviewBadge::Cancel as isize
+            );
             let initial_body = bounds(pill);
             let initial_copy = bounds(app.copy_shortcut);
             let recording = app.recording.as_mut().unwrap();
@@ -2905,6 +2957,9 @@ mod tests {
                 let mut text = [0; 256];
                 let length = unsafe { GetWindowTextW(pill, text.as_mut_ptr(), text.len() as i32) };
                 String::from_utf16_lossy(&text[..length as usize])
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
             };
             let failed = matches!(result, Some(Update::Failed(_)));
             let cancelled = result.is_none();
