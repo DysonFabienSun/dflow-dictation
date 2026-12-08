@@ -126,3 +126,22 @@ Summary: Implemented S1–S9 and installed both playtest builds. Review the shar
 
 ## Review
 <!-- Reviewer only. -->
+
+### R1 — 2026-12-08
+Verdict: pass (code audit only; UI acceptance checks 4–6 unverified, see R1-A)
+Reviewed: b504200..c26e5f6
+Checks run:
+- `cargo fmt --check` → clean
+- `cargo test --locked` → 74 passed, 1 ignored
+- `cargo clippy --locked --all-targets` → no warnings
+- Read the full source diff against Q1–Q17 and S1–S9: reconnect plumbing (`retries != 0` published on change, emitted only after `Update::Live`), scratchpad footers and pane footers, per-row setup notes, command window with " · N more" and `:`-only aliases, overlay badges and pill colours, error notices, tray menu order, Settings hints and `tray.rc` layout, `codex.rs` wording, READMEs. All match the Decisions.
+- Reviewed Codex's evidence in `.scratch/2026-12-08-004/`. The overlay pixel checks match: listening #008192, reconnecting #BF7A00, failure #B84618. No new captures; the owner asked for a code-only audit after a faulty capture attempt.
+Findings:
+- **R1-A** [should] Acceptance checks 4–6 are unticked, and the evidence is weaker than the Execution notes say. `en-dictation-setup.png` and `zh-CN-dictation-setup.png` show the note with stray typed text and an idle footer, not the enabled setup menu. All scratchpad captures ran under the agent shell's `NO_COLOR=1`, so the yellow notice footers are not evidenced. Live ChatGPT reconnect recovery is untested. Expected: the owner runs checks 4–6 by hand before setting `done`, or waives them.
+- **R1-B** [should] `src/tray/tray.rs:2032`: while reconnecting, `pill_badge` is Reconnecting even during a hold-to-abort. The pill stays amber instead of the hold red `rgb(207, 66, 39)`; only the button and bar show the hold. Expected: `self.hold.is_some()` wins over reconnecting, because the hold is the user's active gesture.
+- **R1-C** [note] `src/tray/tray.rs:633`: if Restart fails to spawn, the app stays running but drops the in-progress recording without saving it to history. `cancel_recording` saves it. This matches the README's "Restarting discards any recording in progress", but saving would be kinder because the app survives.
+- **R1-D** [note] Restart now spawns the replacement before the old `App` drops, so two tray icons can show for a moment. This is harmless; fold it into F1 if tray-icon work resumes.
+- **R1-E** [note] `src/tray/settings.rs:905`: "characters" is a UTF-16 unit count, so emoji and other astral characters count as 2. Acceptable wording; no change proposed.
+- **R1-F** [note] For the zh-CN localization plan:
+  - The placeholder at `src/ui.rs:150` uses `SECONDARY` (DarkGray) without `Modifier::DIM`, so it does not read as a placeholder under NO_COLOR or some themes. Add DIM, and give the Chinese version its own styling.
+  - The zh `/settings` detail (`src/app.rs:1990`) still lacks 听写设置.
