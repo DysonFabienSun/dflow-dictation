@@ -63,7 +63,6 @@ const SETTINGS: u32 = 1;
 const CANCEL: u32 = 2;
 const COPY: u32 = 3;
 const EXIT: u32 = 4;
-const SETUP: u32 = 5;
 const RESTART: u32 = 6;
 
 thread_local! {
@@ -1694,14 +1693,9 @@ impl App {
         }
         for (id, label, enabled) in [
             (
-                SETTINGS,
-                self.locale.text("Settings", "设置"),
-                self.recording.is_none(),
-            ),
-            (
-                SETUP,
-                self.locale.text("Dictation setup", "听写设置"),
-                self.recording.is_none(),
+                COPY,
+                self.locale.text("Copy last transcript", "复制上次转写结果"),
+                self.last_transcript.is_some() && self.copies_pending.is_empty(),
             ),
             (
                 CANCEL,
@@ -1716,11 +1710,13 @@ impl App {
                 },
                 self.recording.is_some(),
             ),
+            (0, "", false),
             (
-                COPY,
-                self.locale.text("Copy last transcript", "复制上次转写结果"),
-                self.last_transcript.is_some() && self.copies_pending.is_empty(),
+                SETTINGS,
+                self.locale.text("Settings", "设置"),
+                self.recording.is_none(),
             ),
+            (0, "", false),
             (
                 RESTART,
                 self.locale.text("Restart DFlow", "重启 DFlow"),
@@ -1729,12 +1725,16 @@ impl App {
             (EXIT, self.locale.text("Exit", "退出"), true),
         ] {
             unsafe {
-                AppendMenuW(
-                    menu,
-                    MF_STRING | if enabled { 0 } else { MF_GRAYED },
-                    id as usize,
-                    wide(label).as_ptr(),
-                );
+                if id == 0 {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                } else {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | if enabled { 0 } else { MF_GRAYED },
+                        id as usize,
+                        wide(label).as_ptr(),
+                    );
+                }
             }
         }
         let mut cursor = POINT::default();
@@ -1755,7 +1755,7 @@ impl App {
             command as u32
         };
         match command {
-            SETTINGS | SETUP => {
+            SETTINGS => {
                 if !self.preview_shortcut.is_null()
                     && unsafe {
                         GetWindowLongPtrW(self.preview_shortcut, GWLP_USERDATA)
@@ -1770,7 +1770,7 @@ impl App {
                     &self.path,
                     &mut self.binding,
                     self.locale,
-                    command == SETUP,
+                    false,
                 );
                 self.set_tooltip();
                 unsafe {
