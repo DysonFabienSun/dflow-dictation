@@ -1045,6 +1045,11 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    pub fn set_notice(&mut self, message: &str) {
+        self.notice = Some(message.into());
+    }
+
     pub fn set_agent_error(&mut self, error: String) {
         self.agent_error = Some(error);
     }

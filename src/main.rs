@@ -160,6 +160,13 @@ fn run_terminal(
 ) -> io::Result<()> {
     let screen = Screen::enter()?;
     #[cfg(windows)]
+    if !screen.bracketed_paste {
+        app.set_notice(app.locale.text(
+            "For full display, open DFlow in Windows Terminal",
+            "建议在 Windows Terminal 中打开 DFlow 便笺，以完整显示内容",
+        ));
+    }
+    #[cfg(windows)]
     let mut input = screen
         .bracketed_paste
         .then(|| terminal_input::TerminalInput::new(screen.input_mode.handle));
