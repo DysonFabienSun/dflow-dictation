@@ -1,6 +1,6 @@
 # P4 — UI findings: feedback, wording and dialog fixes
 
-Status: ready
+Status: review
 Base: b504200
 Created: 2026-12-08 · Approved: 2026-12-08
 
@@ -74,27 +74,27 @@ Verified at Base `b504200`. The findings come from the UI atlas at `.scratch/202
 - Don't change config keys, history files or the MCP tools.
 
 ## Steps
-- [ ] S1 Reconnect plumbing. Add `Update::Reconnecting(bool)`. Give `Recording::start`/`spawn` a connection callback (or widen `notify` to an enum) and call it with `true` when `failed` runs for the current segment while not stopping, and `false` on the next `Event::Started` of a current segment after a failure. Forward it from `audio.rs`. Both apps ignore the update for now. Extend `a_drop_reconnects_and_keeps_failed_audio` to assert one `true` then one `false`. — check: `cargo test --locked stream::recording`
-- [ ] S2 Scratchpad dictation footers (Q1, Q4, Q10, Q11). Track `reconnecting` in `DictationPhase::Live`; update `App::status` and the update handler. Add `app.rs` tests for the Pending, quiet and reconnecting footers. — check: `cargo test --locked --bin dflow app::`
-- [ ] S3 Scratchpad panes and menus (Q5, Q7, Q13, Q14, Q15). Per-row notes for setup, pane footers, command-list scrolling with "N more" and `:` aliases, Microphone naming, wording. Add tests: help footer, text-input footer, a `/` query reaching `/quit` with ↓, setup context with the cleanup row selected vs not. — check: `cargo test --locked --bin dflow app:: ui::`
-- [ ] S4 Shared error wording (Q12) in `codex.rs`. — check: `cargo test --locked codex stream::connection`
-- [ ] S5 Overlay recording states (Q1, Q2, Q4, Q6, Q11). Show the action button from the first frame, add the reconnect amber to the pill (badge or pill-accent override, the button keeps its own badge), keep teal while quiet, rename and recase labels. Extend the `tray.rs` tests on `Recording::status`/`preview_badge` for starting, quiet and reconnecting. — check: `cargo test --locked --bin dflow-dictation`
-- [ ] S6 Overlay failure notices (Q3). Add an error-notice path with the rust DISMISS badge and 6 s countdown; route the listed failures through it; Dismiss hides the notice. Adjust `tray.rs:2877`'s test if the pill text path changes. — check: `cargo test --locked --bin dflow-dictation`
-- [ ] S7 Tray menu (Q8). Reorder, add separators, remove the `SETUP` item. — check: `cargo build --release --locked --bins`; right-click the tray icon idle and while recording
-- [ ] S8 Settings and Dictionary dialogs (Q9, Q16). `tray.rc` layout, conditional network hint, restart hint on change, "characters". Update `settings_dialog_displays_and_saves_the_shared_language` so it changes the language before asserting the restart hint. — check: `cargo test --locked --bin dflow-dictation settings`
-- [ ] S9 Docs and theme (Q17). READMEs and `app-themes/dflow.md` (outside the repo; no commit for that file, note it in Execution notes). — check: `git diff --stat` shows only the two READMEs
+- [x] S1 Reconnect plumbing. Add `Update::Reconnecting(bool)`. Give `Recording::start`/`spawn` a connection callback (or widen `notify` to an enum) and call it with `true` when `failed` runs for the current segment while not stopping, and `false` on the next `Event::Started` of a current segment after a failure. Forward it from `audio.rs`. Both apps ignore the update for now. Extend `a_drop_reconnects_and_keeps_failed_audio` to assert one `true` then one `false`. — check: `cargo test --locked stream::recording`
+- [x] S2 Scratchpad dictation footers (Q1, Q4, Q10, Q11). Track `reconnecting` in `DictationPhase::Live`; update `App::status` and the update handler. Add `app.rs` tests for the Pending, quiet and reconnecting footers. — check: `cargo test --locked --bin dflow app::`
+- [x] S3 Scratchpad panes and menus (Q5, Q7, Q13, Q14, Q15). Per-row notes for setup, pane footers, command-list scrolling with "N more" and `:` aliases, Microphone naming, wording. Add tests: help footer, text-input footer, a `/` query reaching `/quit` with ↓, setup context with the cleanup row selected vs not. — check: `cargo test --locked --bin dflow app:: ui::`
+- [x] S4 Shared error wording (Q12) in `codex.rs`. — check: `cargo test --locked codex stream::connection`
+- [x] S5 Overlay recording states (Q1, Q2, Q4, Q6, Q11). Show the action button from the first frame, add the reconnect amber to the pill (badge or pill-accent override, the button keeps its own badge), keep teal while quiet, rename and recase labels. Extend the `tray.rs` tests on `Recording::status`/`preview_badge` for starting, quiet and reconnecting. — check: `cargo test --locked --bin dflow-dictation`
+- [x] S6 Overlay failure notices (Q3). Add an error-notice path with the rust DISMISS badge and 6 s countdown; route the listed failures through it; Dismiss hides the notice. Adjust `tray.rs:2877`'s test if the pill text path changes. — check: `cargo test --locked --bin dflow-dictation`
+- [x] S7 Tray menu (Q8). Reorder, add separators, remove the `SETUP` item. — check: `cargo build --release --locked --bins`; right-click the tray icon idle and while recording
+- [x] S8 Settings and Dictionary dialogs (Q9, Q16). `tray.rc` layout, conditional network hint, restart hint on change, "characters". Update `settings_dialog_displays_and_saves_the_shared_language` so it changes the language before asserting the restart hint. — check: `cargo test --locked --bin dflow-dictation settings`
+- [x] S9 Docs and theme (Q17). READMEs and `app-themes/dflow.md` (outside the repo; no commit for that file, note it in Execution notes). — check: `git diff --stat` shows only the two READMEs
 
 ## Acceptance checks
-- [ ] `cargo test --locked` → all tests pass.
-- [ ] `cargo clippy --locked --all-targets` → no warnings beyond those at Base (record the Base count in Baseline).
-- [ ] `cargo build --release --locked --bins` → both executables build; copy `target/release/dflow.exe` and `dflow-dictation.exe` to the playtest folder per AGENTS.md "Playtest Builds".
+- [x] `cargo test --locked` → all tests pass.
+- [x] `cargo clippy --locked --all-targets` → no warnings beyond those at Base (record the Base count in Baseline).
+- [x] `cargo build --release --locked --bins` → both executables build; copy `target/release/dflow.exe` and `dflow-dictation.exe` to the playtest folder per AGENTS.md "Playtest Builds".
 - [ ] Scratchpad, Windows Terminal 80 × 24, English: Ctrl+Space shows "Starting microphone… · Esc cancel" before "● Recording…"; staying silent shows the yellow quiet line with "● Recording"; stopping shows "Transcribing… · Esc cancel"; `/help` footer reads "Esc close"; `/proxy` → Edit address footer reads "Ctrl+U clear · Enter save · Esc back"; typing `/` then ↓ ten times reaches `/quit`; `/settings` → Dictation setup (enabled) shows every option row at 24 rows. Capture under `.scratch/2026-12-DD-004/`.
 - [ ] Scratchpad, Chinese (`language = "zh-CN"`): the same footers appear in Chinese and fit at 80 columns.
 - [ ] Overlay, English, light Windows theme: a recording shows CANCEL · CTRL+SHIFT+/ on the first frame, STOP & COPY after 2 s, with no transcript; disconnecting the network during a recording (or setting the proxy to a dead address mid-recording) turns the edge amber with "Reconnecting… · Recording continues", and reconnecting restores teal; stopping shows TRANSCRIBING…; a failed dictation shows the rust edge and a rust DISMISS that hides it on click. Compare with atlas cards D02–D16; capture under `.scratch/2026-12-DD-004/`.
-- [ ] Tray menu idle and while recording matches Q8 (order, separators, no "Dictation setup").
-- [ ] Settings dialog with dictation enabled: the network line shows the Q16 enabled hint, no restart notice until the language changes, a long test result wraps onto two lines, Save/Cancel are below the group box.
-- [ ] `rg -n "/provider|/proxy" src/codex.rs` → no matches in user-facing English strings.
-- [ ] Reference for visual checks: the tray table in `art/app-themes/dflow.md` and the atlas mockups; layout must match today's except for the listed colour, label and dialog-height changes.
+- [x] Tray menu idle and while recording matches Q8 (order, separators, no "Dictation setup").
+- [x] Settings dialog with dictation enabled: the network line shows the Q16 enabled hint, no restart notice until the language changes, a long test result wraps onto two lines, Save/Cancel are below the group box.
+- [x] `rg -n "/provider|/proxy" src/codex.rs` → no matches in user-facing English strings.
+- [x] Reference for visual checks: the tray table in `art/app-themes/dflow.md` and the atlas mockups; layout must match today's except for the listed colour, label and dialog-height changes.
 
 ## Out of scope
 - The DFS visual restyle of the overlay, a live input-level meter, buttons inside the pill, a hotkey-capture control and Settings regrouping (the follow-up design pass).
@@ -103,6 +103,26 @@ Verified at Base `b504200`. The findings come from the UI atlas at `.scratch/202
 
 ## Execution notes
 <!-- Executor only. -->
+
+Baseline: `f6d94a9`, 2026-12-08. The diff from `b504200` contains only P4 and its index row. `cargo test --locked` passed 72 tests with one fixture ignored. `cargo clippy --locked --all-targets` reported zero warnings.
+
+- S1: `0a8eb32`, `42aaafb`. `cargo test --locked stream::recording` passed all four recording tests. The drop test asserts the exact reconnect sequence.
+- S2: `db74781`. `cargo test --locked --bin dflow app::` passed all 18 app tests at this step.
+- S3: `9658ad2`, `4aaa01d`. The `app::` and `ui::` filters passed separately with 19 and 3 tests. Cargo accepts one test-name filter per invocation. The existing list has 12 slash commands, so `/quit` remains last and takes eleven Down presses from the first row.
+- S4: `7b668f6`. `cargo test --locked codex` and `cargo test --locked stream::connection` passed one and two tests respectively. The command-reference search returned no matches.
+- S5: `f45e5b1`, `4325811`, `3084fff`. `cargo test --locked --bin dflow-dictation` passed all eight tests. The native indicator test checks the amber-to-teal change after an injected recovery update and verifies the active button badge.
+- S6: `bae4174`. All eight tray binary tests passed. On Windows the rust notice closed on click, and the native test checks its six-second countdown. Restart now keeps the current window available on a launch error so it can display the failure notice.
+- S7: `e1e7b9f`. `cargo build --release --locked --bins` passed. The Windows right-click callback opened the native menu both idle and while recording. The captures show the new order, separators and enabled states.
+- S8: `d035a97`. `cargo test --locked --bin dflow-dictation settings` passed both tests. The native dialog also passed the enabled-hint, language-selection, wrapped-text and button-position checks.
+- S9: `678515d`. The docs commit contains only the two READMEs. Updated the external DFDesign `art/app-themes/dflow.md` tray table with `#BF7A00` and the failure-notice use of `#B84618`.
+
+Final checks: `cargo fmt --check` passed. `cargo test --locked` passed 74 tests with one fixture ignored. `cargo clippy --locked --all-targets` reported zero warnings. `cargo build --release --locked --bins` built both binaries. Both playtest executables in `D:\2. Library\.SYS\DFlow` matched the built SHA-256 hashes. The existing tray instance closed normally and the updated tray was relaunched.
+
+Evidence: `.scratch/2026-12-08-004/` contains the Cargo logs, tray menu captures, Settings captures, atlas reference, overlay captures for Cancel, reconnecting, Transcribing and failure, and 80 × 24 Windows Terminal captures for startup, Help, command scrolling and the enabled setup menu. The separate 80 × 24 ConPTY traces cover both languages through starting, recording, stopping, Help and proxy address editing using the release scratchpad.
+
+Open verification: The Windows Terminal run reached the Chinese quiet footer with the shell's `NO_COLOR=1` setting. A color-enabled quiet capture and the complete Windows Terminal screenshot sequence in both languages are pending. Overlay reconnection was captured with an isolated failing loopback proxy. Recovery to teal was verified with the fake WebSocket and native indicator tests. Recovery through a live ChatGPT session remains unverified.
+
+Summary: Implemented S1–S9 and installed both playtest builds. Review the shared reconnect events, the overlay badge transitions and the Settings resource layout first.
 
 ## Review
 <!-- Reviewer only. -->
