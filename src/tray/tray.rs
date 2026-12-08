@@ -2029,13 +2029,11 @@ impl App {
             } else {
                 recording.preview_badge()
             };
-            let pill_badge = if recording.reconnecting && !recording.finishing {
+            let pill_badge = if badge == PreviewBadge::Holding {
+                Some(badge)
+            } else if recording.reconnecting && !recording.finishing {
                 Some(PreviewBadge::Reconnecting)
-            } else if recording.listening
-                || recording.finishing
-                || recording.previewing()
-                || self.hold.is_some()
-            {
+            } else if recording.listening || recording.finishing || recording.previewing() {
                 Some(badge)
             } else {
                 None
@@ -2601,6 +2599,21 @@ mod tests {
             assert_eq!(
                 GetWindowLongPtrW(shortcut, GWLP_USERDATA),
                 PreviewBadge::Cancel as isize
+            );
+            app.begin_hold(HoldInput::Button, Instant::now());
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::Holding as isize + 1
+            );
+            assert_eq!(
+                GetWindowLongPtrW(shortcut, GWLP_USERDATA),
+                PreviewBadge::Holding as isize
+            );
+            app.hold = None;
+            app.recording_status();
+            assert_eq!(
+                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
+                PreviewBadge::Reconnecting as isize + 1
             );
             updates.send(Update::Reconnecting(false)).unwrap();
             updates.send(Update::QuietInput(false)).unwrap();
