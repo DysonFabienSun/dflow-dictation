@@ -21,7 +21,7 @@ pub fn consent_text(locale: Locale) -> &'static str {
 pub fn availability_hint(locale: Locale) -> &'static str {
     locale.text(
         "Check the connection and Codex CLI here. To verify account access, enable dictation and run Test dictation.",
-        "启用听写前可以检查连接和 Codex CLI。要确认账号权限，请启用听写并运行「测试听写」。",
+        "启用听写前可以检查连接和 Codex CLI。要确认账号权限，请启用听写并运行“测试听写”。",
     )
 }
 
@@ -73,7 +73,7 @@ impl NetworkCheck {
                         if response.status().is_success() || response.status().is_redirection() =>
                     {
                         locale
-                            .text("chatgpt.com responded.", "chatgpt.com 已响应。")
+                            .text("chatgpt.com responded.", "chatgpt.com 已响应")
                             .into()
                     }
                     Ok(response) => match locale {
@@ -81,19 +81,19 @@ impl NetworkCheck {
                             format!("chatgpt.com returned HTTP {}.", response.status().as_u16())
                         }
                         Locale::SimplifiedChinese => {
-                            format!("chatgpt.com 返回 HTTP {}。", response.status().as_u16())
+                            format!("chatgpt.com 返回 HTTP {}", response.status().as_u16())
                         }
                     },
                     Err(error) if error.is_timeout() => locale
                         .text(
                             "Connection to chatgpt.com timed out.",
-                            "连接 chatgpt.com 超时。",
+                            "连接 chatgpt.com 超时",
                         )
                         .into(),
                     Err(_) => locale
                         .text(
                             "Could not reach chatgpt.com. Check the connection or proxy address.",
-                            "无法连接 chatgpt.com，请检查网络连接或代理地址。",
+                            "无法连接 chatgpt.com，请检查网络连接或代理地址",
                         )
                         .into(),
                 },
@@ -103,11 +103,11 @@ impl NetworkCheck {
             if matches!(target, NetworkTarget::ChatGpt) {
                 status.push(' ');
                 status.push_str(if codex::find_codex().is_some() {
-                    locale.text("Codex CLI found.", "已找到 Codex CLI。")
+                    locale.text("Codex CLI found.", "已找到 Codex CLI")
                 } else {
                     locale.text(
                         "Install Codex CLI and add it to PATH.",
-                        "请安装 Codex CLI 并将其加入 PATH。",
+                        "请安装 Codex CLI 并将其加入 PATH",
                     )
                 });
             }
@@ -123,7 +123,7 @@ impl NetworkCheck {
             Ok(status) => status,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => locale
-                .text("Connection check ended unexpectedly.", "连接检查意外中断。")
+                .text("Connection check ended unexpectedly.", "连接检查意外中断")
                 .into(),
         };
         self.worker = None;
@@ -141,14 +141,14 @@ pub fn cleanup_disclosure(locale: Locale) -> &'static str {
 pub fn dictionary_disclosure(locale: Locale) -> &'static str {
     locale.text(
         "Changes to your ChatGPT Voice Dictionary also affect dictation in ChatGPT.",
-        "修改 ChatGPT 语音词典也会影响 ChatGPT 中的听写。",
+        "修改 ChatGPT 语音词典也会影响 ChatGPT 中的听写",
     )
 }
 
 fn login_hint(locale: Locale) -> &'static str {
     locale.text(
         "Install Codex CLI and run codex login with your ChatGPT account.",
-        "请安装 Codex CLI，并运行 codex login 使用 ChatGPT 账号登录。",
+        "请安装 Codex CLI，并运行 codex login 使用 ChatGPT 账号登录",
     )
 }
 

@@ -93,7 +93,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
   - `src/locale.rs:31` "跟随系统语言设置" → "跟随系统".
   - `src/dictionary.rs:96` "请输入占 1–{} 个 UTF-16 单元的词或短语" → "请输入 1–{} 个字符的词或短语".
   - Check: `cargo test --locked` and `rg -n "关闭听写设置" src` → no matches.
-- [ ] S5 Punctuation (Q11, Q13):
+- [x] S5 Punctuation (Q11, Q13):
   - `src/setup.rs:22`: replace 「测试听写」 with “测试听写”.
   - Drop the final 。 from these one-sentence strings:
     - `src/setup.rs`: :76, :80, :88, :94, :106, :108, :126, :142, :149
@@ -139,6 +139,7 @@ Make DFlow's Simplified Chinese read like native Chinese UI copy, with one term 
 - **S2:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "整理" src` returned no matches.
 - **S3:** `cargo test --locked` passed (75 passed, 1 ignored fixture).
 - **S4:** `cargo test --locked` passed (75 passed, 1 ignored fixture). `rg -n "关闭听写设置" src` returned no matches.
+- **S5:** `cargo test --locked` passed (75 passed, 1 ignored fixture). The regenerated inventory found sentence-final 。 only at `src/setup.rs:15`, `:22` and `:135`.
 
 ## Review
 <!-- Reviewer only. -->

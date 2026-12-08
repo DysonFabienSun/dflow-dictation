@@ -1446,7 +1446,7 @@ impl App {
         self.cancel_recording();
         let message = self
             .locale
-            .text("Could not restart DFlow.", "无法重启 DFlow。");
+            .text("Could not restart DFlow.", "无法重启 DFlow");
         self.error_notice(&format!("{message}\n{error}"));
     }
 

@@ -324,7 +324,7 @@ impl Dialog {
         let hint = if self.config.settings.cloud_dictation == Some(true) {
             locale.text(
                 "Check the connection to chatgpt.com and whether Codex CLI is on PATH.",
-                "检查与 chatgpt.com 的连接，以及 PATH 中能否找到 Codex CLI。",
+                "检查与 chatgpt.com 的连接，以及 PATH 中能否找到 Codex CLI",
             )
         } else {
             setup::availability_hint(locale)
