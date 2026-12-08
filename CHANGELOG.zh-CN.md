@@ -2,6 +2,25 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v1.4.0"></a>
+
+## v1.4.0
+
+### 改进
+
+- 将 Windows Terminal 设为默认终端应用后，双击 `dflow.exe` 即可启动 DFlow 便笺。多行文字会作为一个文本块粘贴，按一次 **Ctrl+Z** 即可撤销整次粘贴。
+- 在旧版 Windows 控制台中启动 DFlow 便笺时，底栏会提示使用 Windows Terminal 以完整显示内容。该提示可以关闭。
+- DFlow 便笺的帮助和安装说明现在明确支持在 Windows Terminal 中使用任意 shell。退出命令显示为**退出 DFlow 便笺**。
+- DFlow 直接向 ChatGPT 发送的所有请求均使用自身的 `DFlow/1.4.0` User-Agent，包括流式听写、补转和 ChatGPT 语音词典请求。
+
+### 文档
+
+- 中英文使用指南开头新增使用须知，说明 ChatGPT 私有接口和音频处理方式，随后列出两款应用的亮点。
+- 安装说明新增 Windows 系统要求，并说明遇到 Windows SmartScreen 提示时如何核对下载文件的 SHA-256 哈希值。
+- 中英文使用指南均链接到双语问题反馈表，并注明 DFlow 的灵感来自 KotDath/dsh-voice。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v1.3.0...v1.4.0)
+
 <a name="release-v1.3.0"></a>
 
 ## v1.3.0
