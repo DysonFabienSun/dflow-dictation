@@ -2,6 +2,19 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v2.1.0"></a>
+
+## v2.1.0
+
+### 改进
+
+- 在 DFlow 设置中点击快捷键按钮，再按下新的组合键即可更换听写快捷键，无需手动输入。按 **Esc** 保留当前快捷键。
+- 更改界面语言后，提示旁会显示**立即重启**，可保存设置并马上重启 DFlow。
+- 拼接中文听写结果或将其插入笔记时，中文标点前后不再多出空格。
+- 简体中文界面用词更新：**检查 ChatGPT 连接**、**测试听写功能**、**ChatGPT 听写词典**，登录和云端听写状态的表述更清楚，AI 润色说明更简短。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v2.0.0...v2.1.0)
+
 <a name="release-v2.0.0"></a>
 
 ## v2.0.0
