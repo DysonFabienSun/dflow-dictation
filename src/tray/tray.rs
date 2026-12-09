@@ -41,7 +41,7 @@ const RESTORE_ICON: u32 = WM_APP + 3;
 const PREVIEW_ACTION: u32 = WM_APP + 4;
 const PREVIEW_HOLD: u32 = WM_APP + 5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const CANCEL_WINDOW: Duration = Duration::from_secs(2);
+const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
 const ABORT_HOLD: Duration = Duration::from_millis(750);
 const COMPLETED_PREVIEW_TIME: Duration = Duration::from_secs(3);
 const FAILURE_NOTICE_TIME: Duration = Duration::from_secs(6);
@@ -229,7 +229,8 @@ impl Recording {
     fn update_cancel_window(&mut self, now: Instant) -> bool {
         if !self.finishing
             && !self.can_stop
-            && now.saturating_duration_since(self.started_at) >= CANCEL_WINDOW
+            && (self.previewing()
+                || now.saturating_duration_since(self.started_at) >= CANCEL_WINDOW)
         {
             self.can_stop = true;
             return true;
@@ -238,7 +239,7 @@ impl Recording {
     }
 
     fn finish_requested(&mut self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.started_at) < CANCEL_WINDOW {
+        if !self.previewing() && now.saturating_duration_since(self.started_at) < CANCEL_WINDOW {
             return false;
         }
         self.can_stop = true;
@@ -1453,10 +1454,7 @@ impl App {
     fn tick(&mut self) {
         let now = Instant::now();
         self.tick_hold(now);
-        let mut redraw = self
-            .recording
-            .as_mut()
-            .is_some_and(|recording| recording.update_cancel_window(now));
+        let mut redraw = false;
         while let Some(recording) = &mut self.recording {
             match recording.session.updates.try_recv() {
                 Ok(Update::Live) if !recording.finishing => {
@@ -1512,6 +1510,10 @@ impl App {
                 Err(TryRecvError::Empty) => break,
             }
         }
+        redraw |= self
+            .recording
+            .as_mut()
+            .is_some_and(|recording| recording.update_cancel_window(now));
         if redraw {
             self.recording_status();
         }
@@ -2877,20 +2879,19 @@ mod tests {
             "Starting microphone… · Press again to discard"
         );
         assert_eq!(recording.preview_badge(), PreviewBadge::Cancel);
+        let early = now + CANCEL_WINDOW - Duration::from_millis(1);
+        assert!(!recording.update_cancel_window(early));
+        assert!(!recording.finish_requested(early));
+        assert!(!recording.finishing);
         recording.listening = true;
         recording.transcript = "Meet Wednesday.".into();
         assert!(recording.previewing());
         assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
-        assert_eq!(
-            recording
-                .preview_badge()
-                .label(Some(Hotkey::default()), Locale::English),
-            "CANCEL · CTRL+SHIFT+/"
-        );
-        assert!(!recording.finish_requested(now + CANCEL_WINDOW - Duration::from_millis(1)));
-        assert!(!recording.finishing);
+        assert!(recording.update_cancel_window(early));
+        assert!(recording.can_stop);
+        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
+        assert!(!recording.update_cancel_window(early));
         recording.transcript.clear();
-        assert!(recording.update_cancel_window(now + CANCEL_WINDOW));
         assert_eq!(
             recording.status(Locale::English),
             "Listening… · Waiting for transcript"
@@ -2915,7 +2916,6 @@ mod tests {
                 .label(Some(Hotkey::default()), Locale::English),
             "STOP & COPY · CTRL+SHIFT+/"
         );
-        recording.started_at = now - CANCEL_WINDOW;
         let (clipboard, writes, feedback) = Clipboard::test_sink();
         let directory = tempfile::tempdir().unwrap();
         let mut app = App {
@@ -2946,6 +2946,7 @@ mod tests {
         feedback.send(ClipboardFeedback::Copied(17)).unwrap();
 
         let press = Instant::now();
+        app.recording.as_mut().unwrap().started_at = press - (early - now);
         app.begin_hold(HoldInput::Button, press);
         assert!(!app.recording.as_ref().unwrap().finishing);
         app.activate_preview_shortcut(PreviewBadge::Holding as isize);
