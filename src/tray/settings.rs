@@ -232,7 +232,7 @@ impl Dialog {
         let title = if self.wizard {
             locale.text("Dictation setup", "听写设置").to_owned()
         } else {
-            format!("{APP_NAME}{}", locale.text(" Settings", "设置"))
+            format!("{APP_NAME}{}", locale.text(" Settings", " 设置"))
         };
         unsafe { SetWindowTextW(hwnd, wide(&title).as_ptr()) };
         for (id, name) in [
