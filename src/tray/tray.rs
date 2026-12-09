@@ -172,6 +172,8 @@ impl PreviewBadge {
                 | Self::SkipCleanup
                 | Self::Dismiss
                 | Self::ErrorDismiss
+                | Self::Copied
+                | Self::CopyFailed
                 | Self::CopyLast
                 | Self::Holding
         )
@@ -209,8 +211,8 @@ impl PreviewBadge {
             Self::ErrorDismiss => locale.text("DISMISS", "关闭"),
             Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
             Self::Copying => locale.text("COPYING…", "正在复制…"),
-            Self::Copied => locale.text("COPIED", "已复制"),
-            Self::CopyFailed => locale.text("COPY FAILED", "复制失败"),
+            Self::Copied => locale.text("COPIED ×", "已复制 ×"),
+            Self::CopyFailed => locale.text("COPY FAILED ×", "复制失败 ×"),
             Self::Listening => locale.text("LISTENING…", "正在录音…"),
             Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
             Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
@@ -1405,7 +1407,12 @@ impl App {
         }
         if matches!(
             PreviewBadge::from_id(action),
-            Some(PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss)
+            Some(
+                PreviewBadge::Dismiss
+                    | PreviewBadge::ErrorDismiss
+                    | PreviewBadge::Copied
+                    | PreviewBadge::CopyFailed
+            )
         ) {
             if self.recording.is_none()
                 && !self.preview_shortcut.is_null()
@@ -2494,6 +2501,8 @@ mod tests {
                 PreviewBadge::Stop,
                 PreviewBadge::Dismiss,
                 PreviewBadge::SkipCleanup,
+                PreviewBadge::Copied,
+                PreviewBadge::CopyFailed,
                 PreviewBadge::CopyLast,
             ] {
                 SetWindowLongPtrW(shortcut, GWLP_USERDATA, action as isize);
@@ -2545,6 +2554,7 @@ mod tests {
                     );
                 }
             }
+            SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::Copying as isize);
             SendMessageW(shortcut, WM_LBUTTONDOWN, 0, 0);
             SendMessageW(shortcut, WM_LBUTTONUP, 0, 10);
             assert_eq!(
@@ -2752,7 +2762,7 @@ mod tests {
             let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "COPIED"
+                "COPIED ×"
             );
             assert_eq!(
                 GetWindowLongPtrW(app.copy_shortcut, SHORTCUT_COPY_READY_SLOT),
@@ -2844,6 +2854,69 @@ mod tests {
                 widths.push(area.right - area.left);
             }
             assert!(widths[0] > 0 && widths[1] > widths[0]);
+        }
+    }
+
+    #[test]
+    fn preview_shortcut_closes_completed_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let parent = create_preview_test_owner();
+        let pill = create_pill(parent);
+        let mut app = App {
+            locale: Locale::English,
+            hwnd: parent,
+            pill,
+            preview_shortcut: create_preview_shortcut(pill),
+            copy_shortcut: create_preview_shortcut(pill),
+            pill_font: None,
+            icon: NOTIFYICONDATAW::default(),
+            path: directory.path().join("config/dflow.toml"),
+            history: History::new(directory.path().join("history")),
+            history_pending: 0,
+            binding: None,
+            recording: None,
+            hold: None,
+            last_transcript: Some("Completed transcript.".into()),
+            recording_id: 1,
+            completed_preview: None,
+            status_until: None,
+            partial_error: None,
+            clipboard,
+            copies_pending: VecDeque::new(),
+            timer: false,
+        };
+        let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
+        for (badge, english, chinese) in [
+            (PreviewBadge::Copied, "COPIED ×", "已复制 ×"),
+            (PreviewBadge::CopyFailed, "COPY FAILED ×", "复制失败 ×"),
+        ] {
+            assert_eq!(badge.label(None, Locale::English), english);
+            assert_eq!(badge.label(None, Locale::SimplifiedChinese), chinese);
+            app.completed_preview = Some(badge);
+            app.status_until = Some(Instant::now() + COMPLETED_PREVIEW_TIME);
+            app.indicator("Completed transcript.", Some(badge));
+            assert!(
+                windows
+                    .iter()
+                    .all(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
+            );
+
+            app.activate_preview_shortcut(PreviewBadge::Dismiss as isize);
+            assert_eq!(app.completed_preview, Some(badge));
+            app.activate_preview_shortcut(badge as isize);
+            assert!(app.completed_preview.is_none());
+            assert!(app.status_until.is_none());
+            assert!(
+                windows
+                    .iter()
+                    .all(|&hwnd| unsafe { IsWindowVisible(hwnd) } == 0)
+            );
+            assert_eq!(
+                app.last_transcript.as_deref(),
+                Some("Completed transcript.")
+            );
+            assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
         }
     }
 
