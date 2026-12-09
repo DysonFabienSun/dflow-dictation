@@ -64,7 +64,7 @@ pub fn login_status(settings: &Settings, locale: Locale) -> Result<&'static str,
             "ChatGPT 登录可能已过期，请运行 codex login 重新登录",
         ))
     } else {
-        Ok(locale.text("ChatGPT login found.", "已找到 ChatGPT 登录信息"))
+        Ok(locale.text("ChatGPT login found.", "已登录 ChatGPT"))
     }
 }
 

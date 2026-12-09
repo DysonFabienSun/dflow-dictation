@@ -52,7 +52,7 @@ impl Dictionary {
             serde_json::from_reader(response.take(1024 * 1024)).map_err(|_| {
                 locale.text(
                     "Voice Dictionary returned an invalid response.",
-                    "语音词典返回了无效的响应",
+                    "听写词典返回了无效的响应",
                 )
             })?;
         dictionary.account_id.clone_from(&login.account_id);
@@ -106,7 +106,7 @@ impl Dictionary {
                     return Err(locale
                         .text(
                             "Voice Dictionary is full. Remove an entry first.",
-                            "语音词典已满，请先移除一个词条",
+                            "听写词典已满，请先移除一个词条",
                         )
                         .into());
                 }
@@ -114,7 +114,7 @@ impl Dictionary {
                     return Err(locale
                         .text(
                             "This entry is already in your Voice Dictionary.",
-                            "语音词典中已有该词条",
+                            "听写词典中已有该词条",
                         )
                         .into());
                 }
@@ -157,20 +157,20 @@ fn request(
     }
     let response = request.send().map_err(|error| {
         if error.is_timeout() {
-            locale.text("Voice Dictionary timed out.", "语音词典请求超时")
+            locale.text("Voice Dictionary timed out.", "听写词典请求超时")
         } else {
             locale.text(
                 "Could not reach Voice Dictionary. Check the connection and proxy.",
-                "无法连接语音词典，请检查网络连接和代理设置",
+                "无法连接听写词典，请检查网络连接和代理设置",
             )
         }
     })?;
     match response.status().as_u16() {
         200..=299 => Ok(response),
-        401 | 403 => Err(locale.text("Voice Dictionary access was denied. Check your ChatGPT account and run codex login.", "语音词典访问被拒绝，请检查 ChatGPT 账号并运行 codex login").into()),
+        401 | 403 => Err(locale.text("Voice Dictionary access was denied. Check your ChatGPT account and run codex login.", "听写词典访问被拒绝，请检查 ChatGPT 账号并运行 codex login").into()),
         status => Err(match locale {
             Locale::English => format!("Voice Dictionary request failed (HTTP {status})."),
-            Locale::SimplifiedChinese => format!("语音词典请求失败（HTTP {status}）"),
+            Locale::SimplifiedChinese => format!("听写词典请求失败（HTTP {status}）"),
         }),
     }
 }

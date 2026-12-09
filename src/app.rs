@@ -1547,7 +1547,7 @@ impl App {
         if !self.setup.test_result.is_empty() {
             context.push(format!(
                 "{} · {}",
-                locale.text("Test dictation", "测试听写"),
+                locale.text("Test dictation", "测试听写功能"),
                 self.setup.test_result
             ));
         }
@@ -1568,7 +1568,7 @@ impl App {
         } else if enabled {
             rows.extend([
                 Row::new(
-                    locale.text("Test dictation", "测试听写"),
+                    locale.text("Test dictation", "测试听写功能"),
                     locale.text("Optional · result stays here", "可跳过 · 结果仅在此显示"),
                     Action::TestDictation,
                 ),
@@ -1596,7 +1596,7 @@ impl App {
                     Action::Provider,
                 ),
                 Row::new(
-                    locale.text("ChatGPT Voice Dictionary", "ChatGPT 语音词典"),
+                    locale.text("ChatGPT Voice Dictionary", "ChatGPT 听写词典"),
                     "",
                     Action::Dictionary,
                 ),
@@ -1693,7 +1693,7 @@ impl App {
         }
         Menu {
             kind: MenuKind::Dictionary,
-            title: locale.text("ChatGPT Voice Dictionary", "ChatGPT 语音词典"),
+            title: locale.text("ChatGPT Voice Dictionary", "ChatGPT 听写词典"),
             context: vec![
                 setup::dictionary_disclosure(locale).into(),
                 self.setup.dictionary_status.clone(),

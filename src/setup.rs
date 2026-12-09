@@ -21,7 +21,7 @@ pub fn consent_text(locale: Locale) -> &'static str {
 pub fn availability_hint(locale: Locale) -> &'static str {
     locale.text(
         "Check the connection and Codex CLI here. To verify account access, enable dictation and run Test dictation.",
-        "启用听写前可以检查连接和 Codex CLI。要确认账号权限，请启用听写并运行“测试听写”。",
+        "启用听写前可以检查连接和 Codex CLI。要确认账号权限，请启用听写并运行“测试听写功能”。",
     )
 }
 
@@ -34,7 +34,7 @@ pub enum NetworkTarget {
 impl NetworkTarget {
     pub fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::ChatGpt => locale.text("Check ChatGPT availability", "检查 ChatGPT 可用性"),
+            Self::ChatGpt => locale.text("Check ChatGPT availability", "检查 ChatGPT 连接"),
             Self::Proxy => locale.text("Check proxy", "检查代理"),
         }
     }
@@ -134,14 +134,14 @@ impl NetworkCheck {
 pub fn cleanup_disclosure(locale: Locale) -> &'static str {
     locale.text(
         "Off by default. Enable for polished formatting or uncommon abbreviations and terms. Each cleanup uses one GPT-6 Luna request from your ChatGPT plan’s Codex allowance. Usage varies with the transcript and vocabulary. Credits or billing may apply.",
-        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次 AI 润色会发起一次 GPT-6 Luna 请求，使用 ChatGPT 套餐中的 Codex 额度。用量取决于听写结果和词典，可能消耗积分或产生费用。",
+        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次 AI 润色会发起一次 GPT-6 Luna 请求，消耗绑定的 ChatGPT 订阅额度。",
     )
 }
 
 pub fn dictionary_disclosure(locale: Locale) -> &'static str {
     locale.text(
         "Changes to your ChatGPT Voice Dictionary also affect dictation in ChatGPT.",
-        "修改 ChatGPT 语音词典也会影响 ChatGPT 中的听写",
+        "修改 ChatGPT 听写词典也会影响 ChatGPT 中的听写",
     )
 }
 
@@ -209,7 +209,7 @@ impl Setup {
         }
         let previous = self.dictionary.take();
         self.dictionary_status = locale
-            .text("Loading Voice Dictionary…", "正在加载语音词典…")
+            .text("Loading Voice Dictionary…", "正在加载听写词典…")
             .into();
         self.worker(move || {
             let timeout = Duration::from_secs(10);
