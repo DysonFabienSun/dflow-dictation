@@ -251,6 +251,29 @@ mod tests {
     }
 
     #[test]
+    fn stream_joins_cjk_utterances_without_spaces_at_punctuation() {
+        let mut text = StreamTranscript::default();
+        let segment = text.begin_segment();
+        text.apply(segment, &transcript("transcript.final", "a", 1, "第一句。"));
+        text.apply(segment, &transcript("transcript.final", "b", 1, "第二句，"));
+        text.apply(
+            segment,
+            &transcript("transcript.final", "c", 1, "然后 DFlow 继续。"),
+        );
+        assert_eq!(text.text(), "第一句。第二句，然后 DFlow 继续。");
+    }
+
+    #[test]
+    fn stream_joins_recovered_cjk_punctuation_to_latin_text() {
+        let mut text = StreamTranscript::default();
+        let first = text.begin_segment();
+        let second = text.begin_segment();
+        text.recover(first, "你好：".into());
+        text.apply(second, &transcript("transcript.final", "a", 1, "Hello"));
+        assert_eq!(text.text(), "你好：Hello");
+    }
+
+    #[test]
     fn stream_ignores_noise_and_detects_nested_close_status() {
         let mut text = StreamTranscript::default();
         let segment = text.begin_segment();

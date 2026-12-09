@@ -625,6 +625,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_inserts_without_spaces_at_cjk_boundaries() {
+        let mut editor = Editor::from_note("说：。".into(), "说：".len());
+        let mut range = editor.cursor()..editor.cursor();
+        assert!(editor.transcript(&mut range, "Hello"));
+        assert_eq!(editor.text(), "说：Hello。");
+
+        let mut editor = Editor::from_note("你好".into(), "你好".len());
+        let mut range = editor.cursor()..editor.cursor();
+        assert!(editor.transcript(&mut range, "世界"));
+        assert_eq!(editor.text(), "你好世界");
+    }
+
+    #[test]
     fn lowercase_preserves_acronyms_and_maps_unicode_caret() {
         let mut editor = Editor::from_note("Before After".into(), 7);
         let incoming = "İtem NASA OpenAI APIs ";
