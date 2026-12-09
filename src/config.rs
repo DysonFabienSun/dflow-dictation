@@ -156,9 +156,9 @@ impl SaveError {
                 let path = config.path.display();
                 match config.locale {
                     Locale::English => {
-                        format!("{path} changed on disk. Restart DFlow before saving.")
+                        format!("{path} changed on disk. Restart the app before saving.")
                     }
-                    Locale::SimplifiedChinese => format!("{path} 已被修改，请重启 DFlow 后再保存"),
+                    Locale::SimplifiedChinese => format!("{path} 已被修改，请重启应用后再保存"),
                 }
             }
             Self::Message(message) => message,
@@ -274,8 +274,8 @@ impl Config {
         let path = self.path.display();
         if self.error.is_some() {
             return Err(SaveError::Message(match locale {
-                Locale::English => format!("Correct {path} and restart DFlow before saving."),
-                Locale::SimplifiedChinese => format!("请修正 {path} 并重启 DFlow 后再保存"),
+                Locale::English => format!("Correct {path} and restart the app before saving."),
+                Locale::SimplifiedChinese => format!("请修正 {path} 并重启应用后再保存"),
             }));
         }
         let mut document = self.document.clone();

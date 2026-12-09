@@ -110,8 +110,8 @@ fn run(config: Config, agent_access: bool) -> io::Result<()> {
     let locale = config.locale;
     let directory = config.path.parent().and_then(Path::parent).ok_or_else(|| {
         io::Error::other(locale.text(
-            "Cannot locate the DFlow executable directory.",
-            "无法定位 DFlow 程序目录",
+            "Cannot locate the DFlow Notes executable directory.",
+            "无法定位 DFlow 记事本程序目录",
         ))
     })?;
     let cache_path = directory.join("cache").join("note.json");
@@ -123,7 +123,7 @@ fn run(config: Config, agent_access: bool) -> io::Result<()> {
         Err(_) => {
             app.cache_error = Some(locale.text(
                 "Could not restore note · check cache/note.json",
-                "无法恢复便笺 · 请检查 cache/note.json",
+                "无法恢复笔记 · 请检查 cache/note.json",
             ))
         }
     }
@@ -132,7 +132,7 @@ fn run(config: Config, agent_access: bool) -> io::Result<()> {
         Err(_) => {
             app.cache_error = Some(locale.text(
                 "Could not start saving the note cache",
-                "无法启动便笺缓存保存任务",
+                "无法启动笔记缓存保存任务",
             ));
             None
         }
@@ -143,10 +143,10 @@ fn run(config: Config, agent_access: bool) -> io::Result<()> {
         && cache.finish(app.revision(), &app.editor).is_err()
     {
         eprintln!(
-            "DFlow: {}",
+            "DFlow Notes: {}",
             locale.text(
                 "Could not save the note cache. Check cache/note.json.",
-                "无法保存便笺缓存，请检查 cache/note.json"
+                "无法保存笔记缓存，请检查 cache/note.json"
             )
         );
     }
@@ -162,8 +162,8 @@ fn run_terminal(
     #[cfg(windows)]
     if !screen.bracketed_paste {
         app.set_notice(app.locale.text(
-            "For full display, open DFlow in Windows Terminal",
-            "建议在 Windows Terminal 中打开 DFlow 便笺，以完整显示内容",
+            "For full display, open DFlow Notes in Windows Terminal",
+            "建议在 Windows Terminal 中打开 DFlow 记事本，以完整显示内容",
         ));
     }
     #[cfg(windows)]
@@ -202,7 +202,7 @@ fn run_terminal(
         {
             let error = (!saved).then_some(app.locale.text(
                 "Could not save note · check cache/note.json",
-                "无法保存便笺 · 请检查 cache/note.json",
+                "无法保存笔记 · 请检查 cache/note.json",
             ));
             redraw |= app.cache_error != error;
             app.cache_error = error;
@@ -248,20 +248,20 @@ fn main() -> std::process::ExitCode {
         match first.to_str() {
             Some("--help" | "-h") if arguments.next().is_none() => {
                 println!("{}", cli_locale().text(
-                    "DFlow Scratchpad\n\nUsage: dflow [--no-agent-access]\n       dflow --mcp\n\nOpen DFlow Scratchpad in Windows Terminal.\nClick to place the caret or drag to select text.\nCtrl+Space dictates and Esc opens commands.\nCtrl+Z undoes, Ctrl+Y redoes, Ctrl+C copies, and Ctrl+X cuts.\nUse :q or /quit from the command menu to exit.",
-                    "DFlow 便笺\n\n用法：dflow [--no-agent-access]\n      dflow --mcp\n\n请在 Windows Terminal 中运行 DFlow 便笺\n单击定位光标，拖动选择文字\nCtrl+Space 听写，Esc 打开命令列表\nCtrl+Z 撤销，Ctrl+Y 重做，Ctrl+C 复制，Ctrl+X 剪切\n在命令列表中使用 :q 或 /quit 退出",
+                    "DFlow Notes\n\nUsage: dflow-notes [--no-agent-access]\n       dflow-notes --mcp\n\nOpen DFlow Notes in Windows Terminal.\nClick to place the caret or drag to select text.\nCtrl+Space dictates and Esc opens commands.\nCtrl+Z undoes, Ctrl+Y redoes, Ctrl+C copies, and Ctrl+X cuts.\nUse :q or /quit from the command menu to exit.",
+                    "DFlow 记事本\n\n用法：dflow-notes [--no-agent-access]\n      dflow-notes --mcp\n\n请在 Windows Terminal 中运行 DFlow 记事本\n单击定位光标，拖动选择文字\nCtrl+Space 听写，Esc 打开命令列表\nCtrl+Z 撤销，Ctrl+Y 重做，Ctrl+C 复制，Ctrl+X 剪切\n在命令列表中使用 :q 或 /quit 退出",
                 ));
                 return ExitCode::SUCCESS;
             }
             Some("--version" | "-V") if arguments.next().is_none() => {
-                println!("DFlow {}", env!("CARGO_PKG_VERSION"));
+                println!("DFlow Notes {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             Some("--mcp") if arguments.next().is_none() => {
                 return match agent::serve() {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
-                        eprintln!("DFlow MCP: {error}");
+                        eprintln!("DFlow Notes MCP: {error}");
                         ExitCode::FAILURE
                     }
                 };
@@ -271,10 +271,10 @@ fn main() -> std::process::ExitCode {
             }
             _ => {
                 eprintln!(
-                    "DFlow: {}",
+                    "DFlow Notes: {}",
                     cli_locale().text(
-                        "unrecognized arguments. Run dflow --help.",
-                        "无法识别参数，请运行 dflow --help"
+                        "unrecognized arguments. Run dflow-notes --help.",
+                        "无法识别参数，请运行 dflow-notes --help"
                     )
                 );
                 return ExitCode::FAILURE;
@@ -285,7 +285,7 @@ fn main() -> std::process::ExitCode {
         Ok(path) => Config::load(path),
         Err(error) => {
             let message = Locale::system().text("Could not locate settings", "无法定位设置文件");
-            eprintln!("DFlow: {message} · {error}");
+            eprintln!("DFlow Notes: {message} · {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -294,15 +294,15 @@ fn main() -> std::process::ExitCode {
         eprintln!(
             "{}",
             locale.text(
-                "DFlow needs an interactive terminal. Open DFlow Scratchpad in Windows Terminal.",
-                "DFlow 需要交互式终端。请在 Windows Terminal 中运行 DFlow 便笺。"
+                "DFlow Notes needs an interactive terminal. Open DFlow Notes in Windows Terminal.",
+                "DFlow 记事本需要交互式终端。请在 Windows Terminal 中运行 DFlow 记事本。"
             )
         );
         return ExitCode::FAILURE;
     }
     if let Err(error) = run(config, agent_access) {
-        let message = locale.text("Could not run the scratchpad", "便笺运行失败");
-        eprintln!("DFlow: {message} · {error}");
+        let message = locale.text("Could not run DFlow Notes", "记事本运行失败");
+        eprintln!("DFlow Notes: {message} · {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

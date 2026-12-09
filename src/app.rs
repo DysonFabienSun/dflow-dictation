@@ -972,7 +972,7 @@ impl App {
             if result.is_err()
                 && let Some(notice) = &self.notice
             {
-                eprintln!("DFlow: {notice}");
+                eprintln!("DFlow Notes: {notice}");
             }
         }
     }
@@ -990,7 +990,7 @@ impl App {
                         locale
                             .text(
                                 "Note changed · run /clear again",
-                                "便笺已修改 · 请重新运行 /clear",
+                                "笔记已修改 · 请重新运行 /clear",
                             )
                             .into(),
                     );
@@ -1004,7 +1004,7 @@ impl App {
                     "Could not open the history folder",
                     "无法打开历史记录文件夹",
                 ),
-                _ => locale.text("Could not save note to history", "无法保存便笺到历史记录"),
+                _ => locale.text("Could not save note to history", "无法保存笔记到历史记录"),
             };
             self.notice = Some(message.into());
         }
@@ -1969,7 +1969,7 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
                 "/copy",
                 locale.text(
                     "Copy note · Ctrl+C with no selection",
-                    "复制便笺 · 未选中文字也可用 Ctrl+C",
+                    "复制笔记 · 未选中文字也可用 Ctrl+C",
                 ),
                 Action::Copy,
             ),
@@ -2029,12 +2029,12 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
             ),
             Row::new(
                 "/quit",
-                locale.text("Quit DFlow · :q", "退出 DFlow 便笺 · :q"),
+                locale.text("Quit DFlow Notes · :q", "退出 DFlow 记事本 · :q"),
                 Action::Quit,
             ),
             Row::new(
                 ":q",
-                locale.text("Quit DFlow", "退出 DFlow 便笺"),
+                locale.text("Quit DFlow Notes", "退出 DFlow 记事本"),
                 Action::Quit,
             ),
             Row::new(

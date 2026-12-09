@@ -129,12 +129,12 @@ async fn accept(
             let command = read_frame(server, REQUEST_LIMIT).await?;
             let (reply, receive) = oneshot::channel();
             let result: Result<Value> = if commands.try_send((command, reply)).is_err() {
-                Err(Error::new("busy", "DFlow is busy."))
+                Err(Error::new("busy", "DFlow Notes is busy."))
             } else {
                 match receive.await {
                     Ok(Ok(reply)) => reply.finish().await,
                     Ok(Err(error)) => Err(error),
-                    Err(_) => Err(Error::new("no_window", "The DFlow window closed.")),
+                    Err(_) => Err(Error::new("no_window", "The DFlow Notes window closed.")),
                 }
             };
             write_frame(server, &result, RESPONSE_LIMIT).await?;
@@ -155,7 +155,7 @@ async fn read_frame<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let bytes = reader.read_u32_le().await? as usize;
     if bytes > limit {
-        return Err(io::Error::other("DFlow message is too large."));
+        return Err(io::Error::other("DFlow Notes message is too large."));
     }
     let mut data = vec![0; bytes];
     reader.read_exact(&mut data).await?;
@@ -169,7 +169,7 @@ async fn write_frame<T: Serialize>(
 ) -> io::Result<()> {
     let data = serde_json::to_vec(message)?;
     if data.len() > limit {
-        return Err(io::Error::other("DFlow message is too large."));
+        return Err(io::Error::other("DFlow Notes message is too large."));
     }
     writer.write_u32_le(data.len() as u32).await?;
     writer.write_all(&data).await
@@ -221,7 +221,7 @@ async fn connect(record: &WindowInfo) -> io::Result<NamedPipeClient> {
                 }
                 if pid != record.pid {
                     return Err(io::Error::other(
-                        "DFlow window no longer matches its discovery record.",
+                        "DFlow Notes window no longer matches its discovery record.",
                     ));
                 }
                 return Ok(client);
@@ -253,7 +253,7 @@ pub async fn call(window_id: Option<&str>, command: Command) -> Result<Value> {
     let no_window = || {
         Error::new(
             "no_window",
-            "No matching DFlow window is available. Open DFlow or run list_windows.",
+            "No matching DFlow Notes window is available. Open DFlow Notes or run list_windows.",
         )
     };
     let record = if let Some(id) = window_id {
@@ -269,7 +269,7 @@ pub async fn call(window_id: Option<&str>, command: Command) -> Result<Value> {
             _ => {
                 let mut error = Error::new(
                     "multiple_windows",
-                    "Multiple DFlow windows are open. Pass the window_id of the intended window.",
+                    "Multiple DFlow Notes windows are open. Pass the window_id of the intended window.",
                 );
                 error.windows = windows;
                 return Err(error);
@@ -287,7 +287,7 @@ pub async fn call(window_id: Option<&str>, command: Command) -> Result<Value> {
         Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
             return Err(Error::new(
                 "busy",
-                "The DFlow window is busy. Try again shortly.",
+                "The DFlow Notes window is busy. Try again shortly.",
             ));
         }
         Err(error) => return Err(access_error(error)),
@@ -300,7 +300,7 @@ pub async fn call(window_id: Option<&str>, command: Command) -> Result<Value> {
     .map_err(|_| {
         Error::new(
             "timeout",
-            "DFlow did not respond. Read the note before retrying an edit.",
+            "DFlow Notes did not respond. Read the note before retrying an edit.",
         )
     })?
     .map_err(access_error)??;
@@ -313,7 +313,7 @@ pub async fn call(window_id: Option<&str>, command: Command) -> Result<Value> {
 fn access_error(error: io::Error) -> Error {
     Error::new(
         "connection_error",
-        format!("Could not communicate with DFlow: {error}"),
+        format!("Could not communicate with DFlow Notes: {error}"),
     )
 }
 

@@ -369,7 +369,7 @@ mod tests {
             Some(Locale::SimplifiedChinese),
         );
         let mut app = App::new(config, directory.path().join("history"));
-        app.editor.insert("便笺内容");
+        app.editor.insert("笔记内容");
         app.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         for key in "/help".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
             app.event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)));
@@ -387,7 +387,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(rows[0], "便笺内容");
+        assert_eq!(rows[0], "笔记内容");
         assert!(rows.iter().any(|row| row == "键盘快捷键"));
         assert_eq!(app.status(), ("Esc 关闭", false));
         assert!(!app.note_area.is_empty());

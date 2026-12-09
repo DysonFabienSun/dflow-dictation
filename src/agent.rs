@@ -124,7 +124,7 @@ struct Tools;
 #[tool_router(server_handler)]
 impl Tools {
     #[tool(
-        description = "List open DFlow scratchpad windows and their IDs and process IDs.",
+        description = "List open DFlow Notes windows and their IDs and process IDs.",
         annotations(read_only_hint = true)
     )]
     async fn list_windows(&self) -> CallToolResult {
@@ -136,7 +136,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Read the current DFlow note and its revision.",
+        description = "Read the current note and its revision.",
         annotations(read_only_hint = true)
     )]
     async fn read_note(&self, Parameters(target): Parameters<Target>) -> CallToolResult {
@@ -144,7 +144,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Append text to the end of a DFlow note without changing its existing text.",
+        description = "Append text to the end of a note without changing its existing text.",
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     async fn append_text(&self, Parameters(args): Parameters<TextEdit>) -> CallToolResult {
@@ -152,7 +152,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Insert text at the current caret in a DFlow note.",
+        description = "Insert text at the current caret in a note.",
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     async fn insert_text(&self, Parameters(args): Parameters<TextEdit>) -> CallToolResult {
@@ -160,7 +160,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Insert text on new lines below an exact, unique line in a DFlow note. Read the note first and pass its revision.",
+        description = "Insert text on new lines below an exact, unique line in a note. Read the note first and pass its revision.",
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     async fn insert_after_line(
@@ -179,7 +179,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Replace the entire DFlow note. Read it first and pass its revision.",
+        description = "Replace the entire note. Read it first and pass its revision.",
         annotations(destructive_hint = true)
     )]
     async fn replace_note(&self, Parameters(args): Parameters<Replacement>) -> CallToolResult {
@@ -195,7 +195,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Copy the whole DFlow note to the Windows clipboard on request. This overwrites the clipboard.",
+        description = "Copy the whole note to the Windows clipboard on request. This overwrites the clipboard.",
         annotations(destructive_hint = true)
     )]
     async fn copy_note(&self, Parameters(args): Parameters<CopyNote>) -> CallToolResult {
