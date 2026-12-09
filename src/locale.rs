@@ -1,3 +1,5 @@
+pub const APP_NAME: &str = "DFlow";
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Language {
     #[default]
@@ -104,10 +106,6 @@ impl Locale {
             "Interface language changes take effect after restart",
             "界面语言将在重启后生效",
         )
-    }
-
-    pub fn dictation_name(self) -> &'static str {
-        "DFlow"
     }
 }
 

@@ -36,14 +36,13 @@ fn main() {
         Err(error) => {
             let locale = Locale::system();
             let message = locale.text("Could not locate settings", "无法定位设置文件");
-            tray::message(null_mut(), &format!("{message} · {error}"), locale);
+            tray::message(null_mut(), &format!("{message} · {error}"));
             return;
         }
     };
 
-    let locale = config.locale;
     if let Err(error) = tray::run(config) {
-        tray::message(null_mut(), &error, locale);
+        tray::message(null_mut(), &error);
     }
 }
 

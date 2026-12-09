@@ -5,7 +5,7 @@ use dflow::{
     config::Config,
     history::{History, Operation},
     hotkey::Hotkey,
-    locale::Locale,
+    locale::{APP_NAME, Locale},
 };
 use std::{
     cell::Cell,
@@ -375,12 +375,12 @@ pub fn instance() -> HINSTANCE {
     unsafe { GetModuleHandleW(null()) }
 }
 
-pub fn message(owner: HWND, text: &str, locale: Locale) {
+pub fn message(owner: HWND, text: &str) {
     unsafe {
         MessageBoxW(
             owner,
             wide(text).as_ptr(),
-            wide(locale.dictation_name()).as_ptr(),
+            wide(APP_NAME).as_ptr(),
             MB_OK | MB_ICONWARNING,
         );
     }
@@ -472,7 +472,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.as_ptr(),
-            wide(locale.dictation_name()).as_ptr(),
+            wide(APP_NAME).as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -557,11 +557,11 @@ pub fn run(mut config: Config) -> Result<(), String> {
                         settings::open(hwnd, &config.path, &mut app.binding, locale, true)
                     }
                     Ok(()) => {}
-                    Err(error) => message(hwnd, &error.restart_message(&config), locale),
+                    Err(error) => message(hwnd, &error.restart_message(&config)),
                 }
             }
             Ok(None) => {}
-            Err(error) => message(hwnd, &error, locale),
+            Err(error) => message(hwnd, &error),
         }
         config = Config::load_for(config.path.clone(), Some(locale));
     }
@@ -1375,9 +1375,8 @@ impl App {
     fn show_launch_preview(&mut self, hotkey: Hotkey) {
         self.indicator(
             &format!(
-                "{}{}{}\n{}",
+                "{}{APP_NAME}{}\n{}",
                 welcome_prefix(self.locale),
-                self.locale.dictation_name(),
                 self.locale.text("!", ""),
                 match self.locale {
                     Locale::English =>

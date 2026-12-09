@@ -4,7 +4,7 @@ use dflow::{
     config::{Config, ProxySettings, SaveError, Settings, parse_proxy_url},
     dictionary::Change,
     hotkey::Hotkey,
-    locale::{Language, Locale},
+    locale::{APP_NAME, Language, Locale},
     setup::{self, NetworkCheck, NetworkTarget, Setup},
 };
 use std::{
@@ -101,7 +101,7 @@ pub fn open(owner: HWND, path: &Path, binding: &mut Option<Binding>, locale: Loc
     })();
     if let Err(error) = result {
         let hint = locale.text("Could not open settings.", "无法打开设置");
-        message(owner, &format!("{hint} {error}"), locale);
+        message(owner, &format!("{hint} {error}"));
     }
 }
 
@@ -205,13 +205,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 1
             }
             IDOK => {
-                let locale = unsafe { (*state).config.locale };
                 let result = unsafe { &mut *state }.save(hwnd);
                 match result {
                     Ok(()) => unsafe {
                         EndDialog(hwnd, 1);
                     },
-                    Err(error) => message(hwnd, &error, locale),
+                    Err(error) => message(hwnd, &error),
                 }
                 1
             }
@@ -233,11 +232,7 @@ impl Dialog {
         let title = if self.wizard {
             locale.text("Dictation setup", "听写设置").to_owned()
         } else {
-            format!(
-                "{}{}",
-                locale.dictation_name(),
-                locale.text(" Settings", "设置")
-            )
+            format!("{APP_NAME}{}", locale.text(" Settings", "设置"))
         };
         unsafe { SetWindowTextW(hwnd, wide(&title).as_ptr()) };
         for (id, name) in [
