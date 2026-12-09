@@ -2,9 +2,26 @@
 
 [English](README.md) · **简体中文** · [更新日志](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
-<img src="assets/dflow.svg" alt="DFlow 图标" width="72">
+<table><tr>
+<td align="center" valign="top" width="392"><img src="assets/dflow-dictation.svg" alt="DFlow 听写图标" width="64"><br><b>DFlow 听写</b><br><sub>托盘应用 · 听写到任意应用</sub></td>
+<td align="center" valign="top" width="392"><img src="assets/dflow.svg" alt="DFlow 便笺图标" width="64"><br><b>DFlow 便笺</b><br><sub>终端便笺 · 听写并编辑草稿</sub></td>
+</tr></table>
 
 **使用现有 ChatGPT 订阅的 Windows 听写工具。** DFlow 听写（DFlow Dictation）的听写结果可粘贴到其他应用。DFlow 便笺（DFlow Scratchpad）适合用键盘编辑长篇草稿。
+
+## 演示
+
+### DFlow 听写
+
+<img src="docs/media/dflow-dictation-demo-zh-CN.gif" alt="DFlow 听写：按 Ctrl+Shift+/ 说话，听写结果自动复制" width="680">
+
+按 `Ctrl+Shift+/` 开始听写，说完再按一次，听写结果即复制到剪贴板，可直接粘贴。
+
+### DFlow 便笺
+
+<img src="docs/media/dflow-note-demo-zh-CN.gif" alt="DFlow 便笺：按 Ctrl+Space 听写，继续输入，按 Ctrl+C 复制" width="680">
+
+按 `Ctrl+Space` 在便笺中听写，可接着用键盘输入，按 `Ctrl+C` 复制全文。
 
 ## 使用须知
 

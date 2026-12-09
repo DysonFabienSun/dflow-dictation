@@ -2,9 +2,26 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Changelog](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
-<img src="assets/dflow.svg" alt="DFlow icon" width="72">
+<table><tr>
+<td align="center" valign="top" width="392"><img src="assets/dflow-dictation.svg" alt="DFlow Dictation icon" width="64"><br><b>DFlow Dictation</b><br><sub>Tray app · dictate into any app</sub></td>
+<td align="center" valign="top" width="392"><img src="assets/dflow.svg" alt="DFlow Scratchpad icon" width="64"><br><b>DFlow Scratchpad</b><br><sub>Terminal note · dictate and edit drafts</sub></td>
+</tr></table>
 
 **ChatGPT-powered dictation for Windows using the subscription you already have.** DFlow gives you a tray app for dictating into other apps and a keyboard-first scratchpad for longer drafts.
+
+## See it in action
+
+### DFlow Dictation
+
+<img src="docs/media/dflow-dictation-demo-en.gif" alt="DFlow Dictation: press Ctrl+Shift+/, speak, and the transcript is copied" width="680">
+
+Press `Ctrl+Shift+/`, speak, and press it again. The transcript goes to the clipboard, ready to paste.
+
+### DFlow Scratchpad
+
+<img src="docs/media/dflow-note-demo-en.gif" alt="DFlow Scratchpad: dictate with Ctrl+Space, keep typing, copy with Ctrl+C" width="680">
+
+Press `Ctrl+Space` to dictate into the note, keep typing, and press `Ctrl+C` to copy it all.
 
 ## Before you start
 
