@@ -1375,9 +1375,8 @@ impl App {
     fn show_launch_preview(&mut self, hotkey: Hotkey) {
         self.indicator(
             &format!(
-                "{}{APP_NAME}{}\n{}",
+                "{}{APP_NAME} :O\n{}",
                 welcome_prefix(self.locale),
-                self.locale.text("!", ""),
                 match self.locale {
                     Locale::English =>
                         format!("Press {hotkey} to dictate. Press again to copy your transcript."),
@@ -2616,7 +2615,7 @@ mod tests {
             let length = GetWindowTextW(pill, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "Welcome to DFlow!\r\nPress Ctrl+Shift+F2 to dictate. Press again to copy your transcript."
+                "Welcome to DFlow :O\r\nPress Ctrl+Shift+F2 to dictate. Press again to copy your transcript."
             );
             assert_eq!(
                 GetWindowLongPtrW(shortcut, 0),
@@ -2836,7 +2835,7 @@ mod tests {
             let length = GetWindowTextW(pill, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "欢迎使用 DFlow\r\n按 Ctrl+Shift+F2 开始听写，再按一次停止并复制"
+                "欢迎使用 DFlow :O\r\n按 Ctrl+Shift+F2 开始听写，再按一次停止并复制"
             );
             assert_eq!(
                 GetWindowLongPtrW(pill, PILL_WELCOME_SLOT),
