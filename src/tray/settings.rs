@@ -48,7 +48,8 @@ const CONSENT_STATUS: i32 = 207;
 const LOGIN_STATUS: i32 = 208;
 const CLEANUP_DISCLOSURE: i32 = 209;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "DFlow Tray";
+const RUN_NAME: &str = "DFlow";
+const LEGACY_RUN_NAME: &str = "DFlow Tray";
 
 struct Dialog {
     owner: HWND,
@@ -65,8 +66,7 @@ struct Dialog {
 
 pub fn open(owner: HWND, path: &Path, binding: &mut Option<Binding>, locale: Locale, wizard: bool) {
     let result = (|| {
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        let command = format!("\"{}\"", exe.display());
+        let command = startup_command().map_err(|error| error.to_string())?;
         let startup = read_startup().map_err(|error| error.to_string())?;
         let (send, scan) = mpsc::channel();
         std::thread::spawn(move || {
@@ -942,6 +942,58 @@ fn checked(hwnd: HWND, id: i32) -> bool {
     unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) != 0 }
 }
 
+fn startup_command() -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    Ok(format!("\"{}\"", exe.display()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupMigration {
+    Keep,
+    Write,
+    DeleteLegacy,
+}
+
+fn startup_migration(legacy_present: bool, write_succeeded: Option<bool>) -> StartupMigration {
+    match (legacy_present, write_succeeded) {
+        (true, None) => StartupMigration::Write,
+        (true, Some(true)) => StartupMigration::DeleteLegacy,
+        _ => StartupMigration::Keep,
+    }
+}
+
+pub(super) fn migrate_startup() {
+    let mut size = 0;
+    let legacy_present = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(LEGACY_RUN_NAME).as_ptr(),
+            RRF_RT_ANY | RRF_NOEXPAND,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        ) == 0
+    };
+    if startup_migration(legacy_present, None) != StartupMigration::Write {
+        return;
+    }
+    let written = startup_command().and_then(|command| write_startup(Some(&command)));
+    if startup_migration(legacy_present, Some(written.is_ok())) == StartupMigration::DeleteLegacy {
+        delete_startup(LEGACY_RUN_NAME);
+    }
+}
+
+fn delete_startup(name: &str) -> u32 {
+    unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(name).as_ptr(),
+        )
+    }
+}
+
 fn read_startup() -> io::Result<Option<String>> {
     let mut data = [0u16; 1024];
     let mut size = size_of_val(&data) as u32;
@@ -987,7 +1039,7 @@ fn write_startup(command: Option<&str>) -> io::Result<()> {
             )
         }
     } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+        delete_startup(RUN_NAME)
     };
     match status {
         0 => Ok(()),
@@ -999,6 +1051,25 @@ fn write_startup(command: Option<&str>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_migration_leaves_an_absent_legacy_value_alone() {
+        assert_eq!(startup_migration(false, None), StartupMigration::Keep);
+    }
+
+    #[test]
+    fn startup_migration_deletes_the_legacy_value_after_a_successful_write() {
+        assert_eq!(startup_migration(true, None), StartupMigration::Write);
+        assert_eq!(
+            startup_migration(true, Some(true)),
+            StartupMigration::DeleteLegacy
+        );
+    }
+
+    #[test]
+    fn startup_migration_keeps_the_legacy_value_after_a_failed_write() {
+        assert_eq!(startup_migration(true, Some(false)), StartupMigration::Keep);
+    }
 
     #[test]
     fn microphone_scan_preserves_system_default_selected_during_scan() {

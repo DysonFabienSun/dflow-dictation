@@ -449,6 +449,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
     let Some(mut single_instance) = acquire_single_instance()? else {
         return Ok(());
     };
+    settings::migrate_startup();
     let class = wide("DFlowTrayWindow");
     let icon_resource = std::ptr::without_provenance(1);
     let tray_resource = std::ptr::without_provenance(2);
