@@ -12,8 +12,8 @@ body:
     attributes:
       label: App / 应用
       options:
-        - DFlow Dictation / DFlow 听写
-        - DFlow Scratchpad / DFlow 便笺
+        - DFlow / DFlow
+        - DFlow Notes / DFlow 记事本
     validations:
       required: true
   - type: input

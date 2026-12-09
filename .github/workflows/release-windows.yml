@@ -75,7 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $executables = './target/release/dflow.exe', './target/release/dflow-dictation.exe'
+          $executables = './target/release/dflow.exe', './target/release/dflow-notes.exe'
           foreach ($exe in $executables) {
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
               throw "Missing Windows release executable $exe."
