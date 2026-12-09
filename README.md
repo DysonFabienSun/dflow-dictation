@@ -138,3 +138,7 @@ Include the DFlow version, Windows version, how you launched the app, and steps 
 ## Acknowledgements
 
 DFlow was inspired by [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice), which showed that ChatGPT dictation can be used through a Codex sign-in.
+
+## Friends
+
+- [LINUX DO](https://linux.do): a Chinese-language tech community
