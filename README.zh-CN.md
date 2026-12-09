@@ -2,26 +2,26 @@
 
 [English](README.md) · **简体中文** · [更新日志](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
-<table><tr>
-<td align="center" valign="top" width="392"><img src="assets/dflow-dictation.svg" alt="DFlow 听写图标" width="64"><br><b>DFlow 听写</b><br><sub>托盘应用 · 听写到任意应用</sub></td>
-<td align="center" valign="top" width="392"><img src="assets/dflow.svg" alt="DFlow 便笺图标" width="64"><br><b>DFlow 便笺</b><br><sub>终端便笺 · 听写并编辑草稿</sub></td>
-</tr></table>
+**DFlow 是一款 Windows 托盘应用，使用现有 ChatGPT 订阅进行听写，听写结果可粘贴到其他应用。** 搭配 DFlow 记事本（DFlow Notes），可在终端中听写和编辑长篇草稿。
 
-**使用现有 ChatGPT 订阅的 Windows 听写工具。** DFlow 听写（DFlow Dictation）的听写结果可粘贴到其他应用。DFlow 便笺（DFlow Scratchpad）适合用键盘编辑长篇草稿。
+<table><tr>
+<td align="center" valign="top" width="392"><img src="assets/dflow.svg" alt="DFlow 图标" width="64"><br><b>DFlow</b><br><sub>托盘应用 · 听写到任意应用</sub></td>
+<td align="center" valign="top" width="392"><img src="assets/dflow-notes.svg" alt="DFlow 记事本图标" width="64"><br><b>DFlow 记事本</b><br><sub>终端应用 · 听写并编辑草稿</sub></td>
+</tr></table>
 
 ## 演示
 
-### DFlow 听写
+### DFlow（`dflow.exe`）
 
-<img src="docs/media/dflow-dictation-demo-zh-CN.gif" alt="DFlow 听写：按 Ctrl+Shift+/ 说话，听写结果自动复制" width="680">
+<img src="docs/media/dflow-demo-zh-CN.gif" alt="DFlow：按 Ctrl+Shift+/ 说话，听写结果自动复制" width="680">
 
 按 `Ctrl+Shift+/` 开始听写，说完再按一次，听写结果即复制到剪贴板，可直接粘贴。
 
-### DFlow 便笺
+### DFlow 记事本（`dflow-notes.exe`）
 
-<img src="docs/media/dflow-note-demo-zh-CN.gif" alt="DFlow 便笺：按 Ctrl+Space 听写，继续输入，按 Ctrl+C 复制" width="680">
+<img src="docs/media/dflow-notes-demo-zh-CN.gif" alt="DFlow 记事本：按 Ctrl+Space 听写，继续输入，按 Ctrl+C 复制" width="680">
 
-按 `Ctrl+Space` 在便笺中听写，可接着用键盘输入，按 `Ctrl+C` 复制全文。
+按 `Ctrl+Space` 在记事本中听写，可接着用键盘输入，按 `Ctrl+C` 复制全文。
 
 ## 使用须知
 
@@ -30,65 +30,63 @@ DFlow 是非官方项目，与 OpenAI 无隶属关系，也未获得其认可。
 ## 亮点
 
 - 沿用现有的 ChatGPT Plus 或 Pro 订阅，无需配置 API 密钥，也无需为听写额外付费。
-- 用托盘应用的全局快捷键听写，再通过剪贴板粘贴到任意应用，也可在便笺中用键盘编辑长篇草稿。
+- 用托盘应用的全局快捷键听写，再通过剪贴板粘贴到任意应用，也可在记事本中用键盘编辑长篇草稿。
 - 边说边看转写。网络中断时，DFlow 会继续录音并将音频保留在内存中，以便补转。
 - 界面支持简体中文和英文，听写可使用内置的 HTTP 或 SOCKS5 代理。
-- 可开启听写后自动 AI 润色、管理 ChatGPT 语音词典，也可让 Codex CLI 等本地智能体通过 MCP 写入便笺。
+- 可开启听写后自动 AI 润色、管理 ChatGPT 语音词典，也可让 Codex CLI 等本地智能体通过 MCP 写入笔记。
 
-## 安装与升级（Windows）
+## 安装或升级
 
 ### 系统要求
 
-支持 Windows 11。安装了 Windows Terminal 的 Windows 10 预计也能运行，目前尚未测试。在 Windows Terminal 中使用任意 shell 打开 DFlow 便笺，例如 PowerShell（`pwsh`）、Windows PowerShell 或命令提示符。如果默认终端应用是 Windows Terminal，也可以直接双击 `dflow.exe`。DFlow 听写在通知区域运行，无需终端。
+支持 Windows 11。安装了 Windows Terminal 的 Windows 10 预计也能运行，目前尚未测试。在 Windows Terminal 中使用任意 shell 打开 DFlow 记事本，例如 PowerShell（`pwsh`）、Windows PowerShell 或命令提示符。如果默认终端应用是 Windows Terminal，也可以直接双击 `dflow-notes.exe`。DFlow 在通知区域运行，无需终端。
 
 ### 下载与配置
 
 从 [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)的 **Assets** 下载所需的程序，放入有写入权限的文件夹。
 
-- **DFlow 听写**（`dflow-dictation.exe`）将听写结果复制到剪贴板，供其他应用粘贴。
-- **DFlow 便笺**（`dflow.exe`）在便笺中听写和编辑，适合整理长段文字。
+- **DFlow**（`dflow.exe`）将听写结果复制到剪贴板，供其他应用粘贴。
+- **DFlow 记事本**（`dflow-notes.exe`）在记事本中听写和编辑，适合整理长段文字。
 
 程序没有代码签名，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。请先核对文件的 SHA-256 哈希值是否与发布页一致，再选择**更多信息 → 仍要运行**。
 
 使用云端听写前，安装 Codex CLI，运行 `codex login` 登录 ChatGPT，并在 Windows 中允许访问麦克风。DFlow 使用 Codex 已保存到文件中的登录信息。使用自动 AI 润色时，请在 PATH 中安装新版 Codex CLI。[Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
-升级前先退出两款应用，再替换 `.exe` 文件。设置和便笺内容分别存放在 `config` 和 `cache` 文件夹中，升级时保留这两个文件夹。
-
-从旧版 `dflow-tray.exe` 升级后，改用 `dflow-dictation.exe` 启动。如果旧版已启用**开机自启动**，在新版设置中重新启用。
+从 1.x 升级时，先退出两款应用，删除旧版 `dflow.exe` 和 `dflow-dictation.exe`，再将新版 `dflow.exe`（DFlow）和 `dflow-notes.exe`（DFlow 记事本）放入同一文件夹。保留 `config`、`cache` 和 `history`。在 MCP 客户端中用 `dflow-notes.exe` 重新注册。原有的开机自启动设置会保留。
 
 ## 快速上手
 
-首次交互启动时，包括从没有听写授权设置的版本升级，选择**启用云端听写**或**继续使用，暂不启用听写**。听写时，DFlow 使用现有 Codex 登录，将麦克风音频实时发送到 OpenAI 的 `chatgpt.com`。服务端可能保留会话录音。关闭云端听写时，仍可在便笺中编辑文字。
+首次交互启动时，包括从没有听写授权设置的版本升级，选择**启用云端听写**或**继续使用，暂不启用听写**。听写时，DFlow 使用现有 Codex 登录，将麦克风音频实时发送到 OpenAI 的 `chatgpt.com`。服务端可能保留会话录音。关闭云端听写时，仍可在记事本中编辑文字。
 
-在托盘应用的**设置**或便笺的**听写设置**中检查登录状态、选择麦克风，并按需配置代理。代理默认关闭。选择**测试听写**后开始说话，转写会实时显示在设置窗口中。测试可以跳过，结果不会写入便笺或剪贴板。
+在托盘应用的**设置**或记事本的**听写设置**中检查登录状态、选择麦克风，并按需配置代理。代理默认关闭。选择**测试听写**后开始说话，转写会实时显示在设置窗口中。测试可以跳过，结果不会写入笔记或剪贴板。
 
 启用听写前，可以选择**检查 ChatGPT 可用性**，查看能否连接 `chatgpt.com` 以及 DFlow 能否找到 Codex CLI。即使代理处于关闭状态，也可以用**检查代理**测试所填地址。启用后，运行**测试听写**以确认账号权限。
 
 听写时如果断网，DFlow 会继续录音。重新连接后，文字会继续更新。停止录音时，DFlow 会补转仍未转写的音频。
 
-### DFlow 听写（`dflow-dictation.exe`）
+### DFlow（`dflow.exe`）
 
-1. 启动 `dflow-dictation.exe`。
+1. 启动 `dflow.exe`。
 2. 按 **Ctrl+Shift+/** 开始听写（默认使用美式键盘上的斜杠键）。转写结果会实时显示在预览条中，最多显示三行。
 3. 出现文字后再按一下会停止并复制。录音满 1.25 秒后再按一下也一样。预览条按钮会显示**正在转写…**，完成后 DFlow 将听写结果复制到剪贴板。在目标应用中按 **Ctrl+V** 粘贴。点击**已复制 ×**可立即关闭预览条。
 
 录音未满 1.25 秒且尚未出现文字时，再按一下快捷键会取消录音。预览条按钮起初显示**取消**，出现文字或录音满 1.25 秒后切换为**停止并复制**。录音期间，按住快捷键或预览条右上方的按钮 750 毫秒也会取消录音，橙色进度条会显示按住的进度。
 
-启用听写后，启动时会显示 7 秒的快捷键提示。选择**知道了**可提前关闭，也可以在**设置**中关闭**启动时显示提示**。显示**已复制**时，按听写快捷键会开始下一次录音。选择预览条上方或托盘菜单中的**复制上次听写结果**，可在下一次录音期间复制上一次完成的听写结果。全局快捷键和**开机自启动**都可以在设置中修改。
+启用听写后，启动时会显示 7 秒的快捷键提示。选择**知道了**可提前关闭，也可以在**设置**中关闭**启动时显示提示**。显示**已复制 ×**时，按听写快捷键会开始下一次录音。选择预览条上方或托盘菜单中的**复制上次听写结果**，可在下一次录音期间复制上一次完成的听写结果。全局快捷键和**开机自启动**都可以在设置中修改。
 
 在 Windows 通知区域找到深红色的麦克风图标。如果预览条没有出现，右键单击该图标，选择**重启 DFlow**。重启会丢弃正在进行的录音。
 
-DFlow 听写将听写结果保存为 `config/` 同级的 `history/` 文件夹中的 Markdown 文件。听写失败时会复制并保存部分听写结果。取消录音时，已在预览条显示的文字也会保存到历史记录。
+DFlow将听写结果保存为 `config/` 同级的 `history/` 文件夹中的 Markdown 文件。听写失败时会复制并保存部分听写结果。取消录音时，已在预览条显示的文字也会保存到历史记录。
 
-### DFlow 便笺（`dflow.exe`）
+### DFlow 记事本（`dflow-notes.exe`）
 
-在 Windows Terminal 中使用任意 shell 运行 `.\dflow.exe`。如果默认终端应用是 Windows Terminal，也可以直接双击启动。便笺会随编辑自动保存。按一下 **Ctrl+Space** 开始听写，再按一下结束。停止录音后，底部状态栏会显示**正在转写…**，直到转写完成。
+在 Windows Terminal 中使用任意 shell 运行 `.\dflow-notes.exe`。如果默认终端应用是 Windows Terminal，也可以直接双击启动。笔记会随编辑自动保存。按一下 **Ctrl+Space** 开始听写，再按一下结束。停止录音后，底部状态栏会显示**正在转写…**，直到转写完成。
 
-拖动鼠标选择文字。选取时可滚动滚轮，或拖到顶部或底部边缘扩大选区。`/copy` 复制整篇便笺。**Ctrl+C** 复制选中文字，未选中文字时复制整篇便笺。
+拖动鼠标选择文字。选取时可滚动滚轮，或拖到顶部或底部边缘扩大选区。`/copy` 复制整篇笔记。**Ctrl+C** 复制选中文字，未选中文字时复制整篇笔记。
 
-按 **Esc** 或 **Ctrl+/** 呼出命令列表。**Ctrl+A** 保存 Markdown 快照并全选。`/clear` 保存快照后清空便笺。`/history` 在文件资源管理器中打开存放带时间戳快照的文件夹。
+按 **Esc** 或 **Ctrl+/** 呼出命令列表。**Ctrl+A** 保存 Markdown 快照并全选。`/clear` 保存快照后清空笔记。`/history` 在文件资源管理器中打开存放带时间戳快照的文件夹。
 
-DFlow 会给最近一次听写、粘贴或由本地智能体写入的文字加上下划线。出现新的下划线后，首次按 **/** 会呼出命令列表。选中文字或修改便笺内容会清除原有的下划线。
+记事本会给最近一次听写、粘贴或由本地智能体写入的文字加上下划线。出现新的下划线后，首次按 **/** 会呼出命令列表。选中文字或修改笔记内容会清除原有的下划线。
 
 `/lower`（`/lowercase` 的简写）将选中的文字或带下划线的文字转为小写。NASA、OpenAI 等含连续大写字母的词保留原有的大小写。
 
@@ -96,7 +94,7 @@ DFlow 会给最近一次听写、粘贴或由本地智能体写入的文字加�
 
 两款程序放在同一文件夹时，共用听写授权、麦克风、Codex 登录、代理和 AI 润色设置。需要分别配置时，将两个 `.exe` 放在不同文件夹。保存设置时，DFlow 会在程序目录下创建 `config/dflow.toml`。
 
-从托盘菜单打开**设置**，或从便笺的 `/settings` 菜单打开**听写设置**，可以更改听写授权或重新测试。两款程序在每次录音前读取共享配置。从另一款应用修改设置后，重新打开设置窗口。
+从托盘菜单打开**设置**，或从记事本的 `/settings` 菜单打开**听写设置**，可以更改听写授权或重新测试。两款程序在每次录音前读取共享配置。从另一款应用修改设置后，重新打开设置窗口。
 
 在任一应用的设置中打开**界面语言**，选择跟随系统、英文或简体中文。手动编辑配置文件时，在 `[ui]` 下将 `language` 设为 `auto`、`en` 或 `zh-CN`。应用重启后加载新的语言设置。
 
@@ -104,29 +102,29 @@ DFlow 会给最近一次听写、粘贴或由本地智能体写入的文字加�
 - **`/provider`** 检查 Codex 登录凭据，也可手动指定认证文件路径。设置了环境变量 `CODEX_HOME` 时，DFlow 读取 `$CODEX_HOME/auth.json`，否则读取 `%USERPROFILE%\.codex\auth.json`。
 - **`/proxy`** 配置听写代理。代理默认关闭，预设地址为 `http://127.0.0.1:10808`。输入 `/proxyon` 启用代理，或输入 `/proxyoff` 关闭代理，从下一次听写起生效。代理地址支持 `http://`、`https://` 和 `socks5://`，须包含主机地址，端口可省略。
 
-便笺默认在按住快捷键 1 秒后进入按住说话模式，松开按键结束录音。若要将触发时间缩短到 250 毫秒，在配置文件的 `[audio]` 下设置 `hold_delay_ms = 250`，保存后重启便笺。
+记事本默认在按住快捷键 1 秒后进入按住说话模式，松开按键结束录音。若要将触发时间缩短到 250 毫秒，在配置文件的 `[audio]` 下设置 `hold_delay_ms = 250`，保存后重启记事本。
 
 ## ChatGPT 语音词典和自动 AI 润色
 
-在托盘应用的**设置**或便笺的**听写设置**中打开 **ChatGPT 语音词典**，可查看、添加或移除词条的标准写法。修改也会影响 ChatGPT 中的听写。词条数量和长度上限由服务端提供。
+在托盘应用的**设置**或记事本的**听写设置**中打开 **ChatGPT 语音词典**，可查看、添加或移除词条的标准写法。修改也会影响 ChatGPT 中的听写。词条数量和长度上限由服务端提供。
 
-**听写后自动 AI 润色**默认关闭。对标点和格式要求较高，或经常听写少见的缩写、专名和术语时，可以开启。DFlow 通过 Codex App Server 将完整的听写结果和账号词典发送给 GPT-6 Luna。便笺中的其他文字保留在本机，听写和润色可一起撤销。
+**听写后自动 AI 润色**默认关闭。对标点和格式要求较高，或经常听写少见的缩写、专名和术语时，可以开启。DFlow 通过 Codex App Server 将完整的听写结果和账号词典发送给 GPT-6 Luna。笔记中的其他文字保留在本机，听写和润色可一起撤销。
 
 每次 AI 润色会发起一次 GPT-6 Luna 请求，额外消耗 ChatGPT 套餐中 Codex 的 token 额度。用量取决于听写结果和词典，可能消耗积分或产生费用。[Codex 用量和计费说明](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 
-便笺显示**正在润色…**时，按 **Esc** 可保留原始转写。在 DFlow 听写中，可以再次按下听写快捷键，也可以在预览条上方或托盘菜单中选择**跳过润色环节**。润色失败或超过 12 秒时也会保留原始转写。托盘程序在润色开始时复制原始转写，润色成功后再将结果写入剪贴板。
+记事本显示**正在润色…**时，按 **Esc** 可保留原始转写。在 DFlow 中，可以再次按下听写快捷键，也可以在预览条上方或托盘菜单中选择**跳过润色环节**。润色失败或超过 12 秒时也会保留原始转写。托盘程序在润色开始时复制原始转写，润色成功后再将结果写入剪贴板。
 
 ## 接入本地智能体（MCP）
 
-先启动 DFlow 便笺，再将本地 Windows MCP 客户端配置为通过 stdio 启动同一个 `.exe`，并传入 `--mcp`。下面是在 PowerShell 中为 Codex CLI 添加 DFlow 的示例。将示例路径替换为本机 `dflow.exe` 的绝对路径。
+先启动 DFlow 记事本，再将本地 Windows MCP 客户端配置为通过 stdio 启动同一个 `.exe`，并传入 `--mcp`。下面是在 PowerShell 中为 Codex CLI 添加 DFlow 记事本的示例。将示例路径替换为本机 `dflow-notes.exe` 的绝对路径。
 
 ```powershell
-codex mcp add dflow -- 'C:\Tools\DFlow\dflow.exe' --mcp
+codex mcp add dflow-notes -- 'C:\Tools\DFlow\dflow-notes.exe' --mcp
 ```
 
-开启新的智能体会话后，可以让智能体在便笺末尾追加内容，或在指定行（如 `## Next steps`）下方插入内容。`insert_after_line` 需要提供目标行的完整原文、要插入的文本，以及 `read_note` 返回的修订号（revision）。目标行在便笺中必须只出现一次。
+开启新的智能体会话后，可以让智能体在笔记末尾追加内容，或在指定行（如 `## Next steps`）下方插入内容。`insert_after_line` 需要提供目标行的完整原文、要插入的文本，以及 `read_note` 返回的修订号（revision）。目标行在笔记中必须只出现一次。
 
-MCP 工具还支持列出窗口、在光标处插入文字、替换整篇便笺或主动将便笺复制到剪贴板。有多个窗口时，需要指定目标窗口 ID。替换便笺时也需要提供修订号。每次修改都可以撤销。面板打开、正在听写或等待转写完成时，编辑工具会返回忙碌状态（`busy`）。
+MCP 工具还支持列出窗口、在光标处插入文字、替换整篇笔记或主动将笔记复制到剪贴板。有多个窗口时，需要指定目标窗口 ID。替换笔记时也需要提供修订号。每次修改都可以撤销。面板打开、正在听写或等待转写完成时，编辑工具会返回忙碌状态（`busy`）。
 
 智能体接口仅限当前 Windows 登录会话访问。启动时传入 `--no-agent-access` 可关闭该窗口的智能体访问。
 
@@ -138,7 +136,7 @@ MCP 工具还支持列出窗口、在光标处插入文字、替换整篇便笺�
 cargo build --release --locked --bins
 ```
 
-编译完成后，运行 `target\release\dflow-dictation.exe` 以使用剪贴板听写。在 Windows Terminal 中运行 `.\target\release\dflow.exe` 以打开便笺。
+编译完成后，运行 `target\release\dflow.exe` 以使用剪贴板听写。在 Windows Terminal 中运行 `.\target\release\dflow-notes.exe` 以打开记事本。
 
 项目维护者可参考[发布指南](.github/RELEASING.md)。
 

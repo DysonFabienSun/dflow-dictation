@@ -541,10 +541,9 @@ mod tests {
     #[test]
     fn applications_share_config_only_in_the_same_directory() {
         let root = tempfile::tempdir().unwrap();
-        let scratchpad = settings_path_for(&root.path().join("dflow.exe")).unwrap();
-        let tray = settings_path_for(&root.path().join("dflow-tray.exe")).unwrap();
-        let separate =
-            settings_path_for(&root.path().join("separate").join("dflow-tray.exe")).unwrap();
+        let scratchpad = settings_path_for(&root.path().join("dflow-notes.exe")).unwrap();
+        let tray = settings_path_for(&root.path().join("dflow.exe")).unwrap();
+        let separate = settings_path_for(&root.path().join("separate").join("dflow.exe")).unwrap();
         assert_eq!(scratchpad, tray);
         assert_ne!(scratchpad, separate);
         let alternate = "Ctrl+Shift+F2".parse().unwrap();
