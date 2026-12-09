@@ -2,6 +2,23 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v2.0.0"></a>
+
+## v2.0.0
+
+### 重大变更
+
+- 托盘听写应用现在叫 **DFlow**（`dflow.exe`），终端应用现在叫 **DFlow 记事本**（`dflow-notes.exe`）。
+- 从 1.x 升级时，先退出两款应用，删除旧版 `dflow.exe` 和 `dflow-dictation.exe`，再将两个新版程序放入同一文件夹。保留 `config`、`cache` 和 `history`。在 MCP 客户端中用 `dflow-notes.exe` 重新注册。原有的开机自启动设置会保留。
+
+### 改进
+
+- DFlow 的误触取消时限缩短至 1.25 秒。出现转写文字或超过时限后，再按一次快捷键会停止并复制听写结果。
+- 点击 **已复制 ×** 或 **复制失败 ×** 可立即关闭预览条。
+- 中英文使用指南展示两款应用的图标和更新后的演示 GIF。发布下载说明和问题反馈表已更新为新名称。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v1.4.0...v2.0.0)
+
 <a name="release-v1.4.0"></a>
 
 ## v1.4.0
