@@ -67,7 +67,7 @@ If the connection drops during dictation, DFlow keeps recording. Text updates re
 2. Press **Ctrl+Shift+/** to start dictation. The default shortcut uses the slash/question-mark key on a US keyboard. The live preview appears as soon as words are ready and grows to fit up to three lines.
 3. Tap the shortcut again within 1.25 seconds, before any words appear, to discard the recording. Once words appear or 1.25 seconds have elapsed, the preview button switches from **CANCEL** to **STOP & COPY**, and tapping the shortcut stops and copies the full transcript when it’s ready. After you stop, the button shows **TRANSCRIBING…** while the transcript finishes. Click **COPIED ×** to close the preview immediately. To discard an active recording, hold the shortcut or the top-right preview button for 750 ms. The orange bar shows how long you’ve held it.
 
-Paste the transcript into any app with **Ctrl+V**. To start another recording while **COPIED ×** is visible, press the dictation shortcut. Click **COPY LAST TRANSCRIPT** above the preview or choose **Copy last transcript** in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, you can change the shortcut or enable **Start with Windows**.
+Paste the transcript into any app with **Ctrl+V**. To start another recording while **COPIED ×** is visible, press the dictation shortcut. Click **COPY LAST TRANSCRIPT** above the preview or choose **Copy last transcript** in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, click the shortcut button and press a new combination to change it, or press **Esc** to keep the current one. You can also enable **Start with Windows** there.
 
 DFlow saves completed transcripts as Markdown files in `history/` beside `config/`. If dictation fails after producing some text, DFlow copies and saves that partial transcript. Cancelling a recording saves any text already shown in the preview to history.
 
@@ -89,7 +89,7 @@ Keep both executables in one folder to share consent, microphone, Codex auth, pr
 
 Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to change consent or run another test. Both apps read the shared dictation settings before recording. Reopen settings after a change in another app.
 
-Use **Interface language** in either app’s settings to follow the system language or select English or Simplified Chinese. The preference takes effect when you restart an app. The config file accepts `auto`, `en`, and `zh-CN` for `language` under `[ui]`.
+Use **Interface language** in either app’s settings to follow the system language or select English or Simplified Chinese. The preference takes effect when you restart an app. In DFlow, select **Restart now** next to the notice to save and restart immediately. The config file accepts `auto`, `en`, and `zh-CN` for `language` under `[ui]`.
 
 - **`/device`** chooses a microphone. DFlow uses the current Windows default unless you select a specific device.
 - **`/provider`** shows whether DFlow can find your Codex login. Set an auth-file path there if needed. Automatic discovery uses `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, or `%USERPROFILE%\.codex\auth.json` otherwise.

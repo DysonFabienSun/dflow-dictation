@@ -19,6 +19,23 @@ impl Default for Hotkey {
 }
 
 impl Hotkey {
+    /// Builds a hotkey from a captured key press, or `None` when it lacks a
+    /// modifier or the key is one that settings cannot store.
+    pub fn from_key(modifiers: u32, key: u32) -> Option<Self> {
+        let hotkey = Self { modifiers, key };
+        let text = char::from_u32(key).is_some().then(|| hotkey.to_string())?;
+        text.parse().ok().filter(|parsed| *parsed == hotkey)
+    }
+
+    /// Names the held modifiers as typed in a shortcut, for example `Ctrl+Shift+`.
+    pub fn modifier_prefix(modifiers: u32) -> String {
+        MODIFIERS
+            .iter()
+            .filter(|(_, bit)| modifiers & bit != 0)
+            .map(|(name, _)| format!("{name}+"))
+            .collect()
+    }
+
     pub fn parse_localized(value: &str, locale: Locale) -> Result<Self, String> {
         value.parse().map_err(|error| {
             locale
@@ -75,11 +92,7 @@ impl FromStr for Hotkey {
 
 impl fmt::Display for Hotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (name, bit) in MODIFIERS {
-            if self.modifiers & bit != 0 {
-                write!(f, "{name}+")?;
-            }
-        }
+        f.write_str(&Self::modifier_prefix(self.modifiers))?;
         match self.key {
             0xbf => f.write_str("/"),
             0xc0 => f.write_str("`"),
@@ -105,6 +118,19 @@ mod tests {
         }
         for invalid in ["A", "Ctrl+Ctrl+A", "Ctrl+F12", "Ctrl+Unknown"] {
             assert!(invalid.parse::<Hotkey>().is_err());
+        }
+    }
+
+    #[test]
+    fn captured_keys_need_a_modifier_and_a_storable_key() {
+        assert_eq!(Hotkey::from_key(2 | 4, 0xbf), Some(Hotkey::default()));
+        assert_eq!(
+            Hotkey::from_key(1, 0x73).map(|hotkey| hotkey.to_string()),
+            Some("Alt+F4".into())
+        );
+        // No modifier, F12, an arrow key, Enter and numpad 0 cannot be stored.
+        for (modifiers, key) in [(0, 0x41), (2, 0x7b), (2, 0x25), (2, 0x0d), (2, 0x60)] {
+            assert_eq!(Hotkey::from_key(modifiers, key), None);
         }
     }
 }

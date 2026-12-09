@@ -14,10 +14,15 @@ use std::{
     sync::mpsc,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, WPARAM},
+    Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM},
     System::Registry::*,
     UI::{
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, UnregisterHotKey},
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetKeyState, SetFocus, UnregisterHotKey, VK_CONTROL, VK_ESCAPE,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+            VK_RWIN, VK_SHIFT,
+        },
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -38,6 +43,7 @@ const TEST_RESULT: i32 = 113;
 const CHECK_PROXY: i32 = 114;
 const CHECK_CHATGPT: i32 = 115;
 const NETWORK_STATUS: i32 = 116;
+const RESTART_NOW: i32 = 117;
 const HOTKEY_LABEL: i32 = 201;
 const DEVICE_LABEL: i32 = 202;
 const AUTH_LABEL: i32 = 203;
@@ -55,6 +61,10 @@ struct Dialog {
     owner: HWND,
     config: Config,
     binding: Option<Binding>,
+    hotkey: Hotkey,
+    /// The registered shortcut, released while a new one is captured so that
+    /// pressing it reaches the dialog instead of starting dictation.
+    suspended: Option<Binding>,
     command: String,
     startup: Option<String>,
     devices: Vec<Option<String>>,
@@ -64,7 +74,15 @@ struct Dialog {
     wizard: bool,
 }
 
-pub fn open(owner: HWND, path: &Path, binding: &mut Option<Binding>, locale: Locale, wizard: bool) {
+/// Shows the settings dialog. Returns true when the user saved and asked to
+/// restart DFlow now.
+pub fn open(
+    owner: HWND,
+    path: &Path,
+    binding: &mut Option<Binding>,
+    locale: Locale,
+    wizard: bool,
+) -> bool {
     let result = (|| {
         let command = startup_command().map_err(|error| error.to_string())?;
         let startup = read_startup().map_err(|error| error.to_string())?;
@@ -76,6 +94,8 @@ pub fn open(owner: HWND, path: &Path, binding: &mut Option<Binding>, locale: Loc
             owner,
             config: Config::load_for(path.to_path_buf(), Some(locale)),
             binding: *binding,
+            hotkey: Hotkey::default(),
+            suspended: None,
             command,
             startup,
             devices: Vec::new(),
@@ -97,12 +117,13 @@ pub fn open(owner: HWND, path: &Path, binding: &mut Option<Binding>, locale: Loc
             return Err(io::Error::last_os_error().to_string());
         }
         *binding = dialog.binding;
-        Ok(())
+        Ok(result == RESTART_NOW as isize)
     })();
-    if let Err(error) = result {
+    result.unwrap_or_else(|error| {
         let hint = locale.text("Could not open settings.", "无法打开设置");
         message(owner, &format!("{hint} {error}"));
-    }
+        false
+    })
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -115,6 +136,14 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     match msg {
         WM_INITDIALOG => {
+            unsafe {
+                SetWindowSubclass(
+                    GetDlgItem(hwnd, HOTKEY),
+                    Some(hotkey_proc),
+                    1,
+                    state as usize,
+                );
+            }
             let state = unsafe { &mut *state };
             state.populate(hwnd);
             1
@@ -149,6 +178,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_COMMAND => match (wp & 0xffff) as i32 {
             LANGUAGE if (wp >> 16) as u32 == CBN_SELCHANGE => {
                 unsafe { &*state }.refresh_restart_hint(hwnd);
+                1
+            }
+            HOTKEY if (wp >> 16) as u32 == BN_CLICKED => {
+                unsafe { &mut *state }.start_capture(hwnd);
                 1
             }
             CHECK_PROXY | CHECK_CHATGPT => {
@@ -204,11 +237,11 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 1
             }
-            IDOK => {
+            id @ (IDOK | RESTART_NOW) => {
                 let result = unsafe { &mut *state }.save(hwnd);
                 match result {
                     Ok(()) => unsafe {
-                        EndDialog(hwnd, 1);
+                        EndDialog(hwnd, if id == IDOK { 1 } else { RESTART_NOW as isize });
                     },
                     Err(error) => message(hwnd, &error),
                 }
@@ -253,6 +286,7 @@ impl Dialog {
                 locale.text("Interface language", "界面语言"),
             ),
             (RESTART_HINT, ""),
+            (RESTART_NOW, locale.text("Restart now", "立即重启")),
             (SETUP_TITLE, locale.text("Dictation setup", "听写设置")),
             (
                 CLEANUP,
@@ -261,7 +295,7 @@ impl Dialog {
             (CLEANUP_DISCLOSURE, setup::cleanup_disclosure(locale)),
             (
                 DICTIONARY,
-                locale.text("ChatGPT Voice Dictionary…", "ChatGPT 语音词典…"),
+                locale.text("ChatGPT Voice Dictionary…", "ChatGPT 听写词典…"),
             ),
             (IDOK, locale.text("Save", "保存")),
             (IDCANCEL, locale.text("Cancel", "取消")),
@@ -275,11 +309,11 @@ impl Dialog {
             }
         }
 
-        let binding = self
+        self.hotkey = self
             .config
             .tray_hotkey()
             .unwrap_or_else(|_| self.binding.map(|b| b.hotkey).unwrap_or_default());
-        set(hwnd, HOTKEY, &binding.to_string());
+        set(hwnd, HOTKEY, &self.hotkey.to_string());
         let settings = &self.config.settings;
         if let Some(path) = &settings.auth_path {
             set(hwnd, AUTH, &path.to_string_lossy());
@@ -343,9 +377,9 @@ impl Dialog {
             hwnd,
             CONSENT_STATUS,
             if enabled {
-                locale.text("On · chatgpt.com", "已启用 · chatgpt.com")
+                locale.text("On · chatgpt.com", "云端听写已启用")
             } else {
-                locale.text("Off · chatgpt.com", "已关闭 · chatgpt.com")
+                locale.text("Off · chatgpt.com", "云端听写未启用")
             },
         );
         set(
@@ -365,7 +399,7 @@ impl Dialog {
             if self.setup.testing() {
                 locale.text("Stop test recording", "停止测试录音")
             } else {
-                locale.text("Test dictation", "测试听写")
+                locale.text("Test dictation", "测试听写功能")
             },
         );
         set(hwnd, TEST_RESULT, &self.setup.test_result);
@@ -491,11 +525,94 @@ impl Dialog {
                 ""
             },
         );
+        unsafe {
+            ShowWindow(
+                GetDlgItem(hwnd, RESTART_NOW),
+                if changed { SW_SHOW } else { SW_HIDE },
+            );
+        }
+    }
+
+    fn capturing(&self) -> bool {
+        self.suspended.is_some()
+    }
+
+    fn start_capture(&mut self, hwnd: HWND) {
+        if self.capturing() {
+            return;
+        }
+        // Keep a placeholder so capture state survives an unregistered shortcut.
+        let binding = self.binding.take().unwrap_or(Binding {
+            id: 0,
+            hotkey: self.hotkey,
+        });
+        if binding.id != 0 {
+            unsafe { UnregisterHotKey(self.owner, binding.id) };
+        }
+        self.suspended = Some(binding);
+        set(
+            hwnd,
+            HOTKEY,
+            self.config.locale.text(
+                "Press a shortcut… (Esc to cancel)",
+                "请按下快捷键…（Esc 取消）",
+            ),
+        );
+    }
+
+    /// Handles a key press while capturing. Returns true when capture ended.
+    fn capture_key(&mut self, hwnd: HWND, key: u32) -> bool {
+        let modifiers = held_modifiers();
+        if key == u32::from(VK_ESCAPE) {
+            self.end_capture(hwnd, None);
+            return true;
+        }
+        let locale = self.config.locale;
+        if is_modifier(key) {
+            if modifiers != 0 {
+                set(
+                    hwnd,
+                    HOTKEY,
+                    &format!("{}…", Hotkey::modifier_prefix(modifiers)),
+                );
+            }
+            return false;
+        }
+        if let Some(hotkey) = Hotkey::from_key(modifiers, key) {
+            self.end_capture(hwnd, Some(hotkey));
+            return true;
+        }
+        let hint = if modifiers == 0 {
+            locale.text(
+                "Hold Ctrl, Shift, Alt or Win as well",
+                "请同时按住 Ctrl、Shift、Alt 或 Win",
+            )
+        } else {
+            locale.text("That key cannot be used", "不支持此按键")
+        };
+        set(hwnd, HOTKEY, hint);
+        false
+    }
+
+    fn end_capture(&mut self, hwnd: HWND, hotkey: Option<Hotkey>) {
+        let Some(previous) = self.suspended.take() else {
+            return;
+        };
+        if previous.id != 0 {
+            self.binding =
+                Binding::register(self.owner, previous.hotkey, previous.id, self.config.locale)
+                    .ok();
+        }
+        if let Some(hotkey) = hotkey {
+            self.hotkey = hotkey;
+        }
+        set(hwnd, HOTKEY, &self.hotkey.to_string());
     }
 
     fn save(&mut self, hwnd: HWND) -> Result<(), String> {
         let locale = self.config.locale;
-        let hotkey = Hotkey::parse_localized(&get(hwnd, HOTKEY), locale)?;
+        self.end_capture(hwnd, None);
+        let hotkey = self.hotkey;
         let mut settings = self.dictation_settings(hwnd, self.config.settings.clone())?;
         if let Some(language) = self.selected_language(hwnd) {
             settings.language = language;
@@ -815,7 +932,7 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             unsafe {
                 SetWindowTextW(
                     hwnd,
-                    wide(locale.text("ChatGPT Voice Dictionary", "ChatGPT 语音词典")).as_ptr(),
+                    wide(locale.text("ChatGPT Voice Dictionary", "ChatGPT 听写词典")).as_ptr(),
                 );
                 SetTimer(hwnd, 1, 50, None);
             }
@@ -908,6 +1025,75 @@ impl DictionaryDialog {
         enable(hwnd, REMOVE, ready);
         enable(hwnd, RELOAD, !self.setup.busy());
     }
+}
+
+fn held_modifiers() -> u32 {
+    let down = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
+    [
+        (VK_CONTROL, 2),
+        (VK_SHIFT, 4),
+        (VK_MENU, 1),
+        (VK_LWIN, 8),
+        (VK_RWIN, 8),
+    ]
+    .into_iter()
+    .filter(|(key, _)| down(*key))
+    .fold(0, |bits, (_, bit)| bits | bit)
+}
+
+fn is_modifier(key: u32) -> bool {
+    [
+        VK_SHIFT,
+        VK_CONTROL,
+        VK_MENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .into_iter()
+    .any(|modifier| u32::from(modifier) == key)
+}
+
+/// Subclass of the shortcut button: while capturing, it takes every key
+/// (Tab, Esc, Alt combinations) so the dialog does not act on them.
+unsafe extern "system" fn hotkey_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    let dialog = data as *mut Dialog;
+    let parent = unsafe { GetParent(hwnd) };
+    if unsafe { &*dialog }.capturing() {
+        match msg {
+            WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                unsafe { &mut *dialog }.capture_key(parent, wp as u32);
+                return 0;
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if is_modifier(wp as u32) {
+                    // Refresh the modifier preview as keys are released.
+                    unsafe { &mut *dialog }.capture_key(parent, wp as u32);
+                }
+                return 0;
+            }
+            WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => return 0,
+            WM_KILLFOCUS => unsafe { &mut *dialog }.end_capture(parent, None),
+            _ => {}
+        }
+    }
+    if msg == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(hotkey_proc), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
 fn enable(hwnd: HWND, id: i32, enabled: bool) {
@@ -1074,6 +1260,8 @@ mod tests {
             owner: null_mut(),
             config: Config::load(root.path().join("dflow.toml")),
             binding: None,
+            hotkey: Hotkey::default(),
+            suspended: None,
             command: String::new(),
             startup: None,
             devices: Vec::new(),
@@ -1114,6 +1302,8 @@ mod tests {
                 id: 1,
                 hotkey: Hotkey::default(),
             }),
+            hotkey: Hotkey::default(),
+            suspended: None,
             command: String::new(),
             startup: None,
             devices: Vec::new(),
@@ -1148,10 +1338,17 @@ mod tests {
                 0,
             );
         };
+        let restart_shown = || unsafe {
+            GetWindowLongW(GetDlgItem(hwnd, RESTART_NOW), GWL_STYLE) as u32 & WS_VISIBLE != 0
+        };
+        assert!(!restart_shown());
         select_language(1);
         assert_eq!(get(hwnd, RESTART_HINT), "界面语言将在重启后生效");
+        assert_eq!(get(hwnd, RESTART_NOW), "立即重启");
+        assert!(restart_shown());
         select_language(2);
         assert_eq!(get(hwnd, RESTART_HINT), "");
+        assert!(!restart_shown());
         select_language(1);
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);

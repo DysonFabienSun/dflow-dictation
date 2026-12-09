@@ -40,6 +40,7 @@ const OPEN_MENU: u32 = WM_APP + 2;
 const RESTORE_ICON: u32 = WM_APP + 3;
 const PREVIEW_ACTION: u32 = WM_APP + 4;
 const PREVIEW_HOLD: u32 = WM_APP + 5;
+const RESTART_APP: u32 = WM_APP + 6;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
 const ABORT_HOLD: Duration = Duration::from_millis(750);
@@ -554,7 +555,9 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 choice.proxy = proxy;
                 match config.save(choice) {
                     Ok(()) if enabled => {
-                        settings::open(hwnd, &config.path, &mut app.binding, locale, true)
+                        if settings::open(hwnd, &config.path, &mut app.binding, locale, true) {
+                            unsafe { PostMessageW(hwnd, RESTART_APP, 0, 0) };
+                        }
                     }
                     Ok(()) => {}
                     Err(error) => message(hwnd, &error.restart_message(&config)),
@@ -604,8 +607,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
                     app.activate_preview_shortcut(msg.wParam as isize);
                 }
                 WM_TIMER if msg.wParam == TIMER => app.tick(),
-                OPEN_MENU => {
-                    if app.menu() {
+                id @ (OPEN_MENU | RESTART_APP) => {
+                    if id == RESTART_APP || app.menu() {
                         let error = match std::env::current_exe() {
                             Ok(exe) => {
                                 let binding = app.binding.take();
@@ -1788,10 +1791,14 @@ impl App {
                 {
                     self.hide();
                 }
-                settings::open(self.hwnd, &self.path, &mut self.binding, self.locale, false);
+                let restart =
+                    settings::open(self.hwnd, &self.path, &mut self.binding, self.locale, false);
                 self.set_tooltip();
                 unsafe {
                     Shell_NotifyIconW(NIM_MODIFY, &self.icon);
+                }
+                if restart {
+                    return true;
                 }
             }
             CANCEL
