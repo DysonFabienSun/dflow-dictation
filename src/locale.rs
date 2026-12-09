@@ -107,7 +107,7 @@ impl Locale {
     }
 
     pub fn dictation_name(self) -> &'static str {
-        self.text("DFlow Dictation", "DFlow 听写")
+        "DFlow"
     }
 }
 

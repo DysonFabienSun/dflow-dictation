@@ -20,12 +20,12 @@ fn main() {
     {
         Some("--help" | "-h") => {
             console_output(
-                "DFlow Dictation\n\nUsage: dflow-dictation [--help | --version]\nRuns in the Windows notification area.",
+                "DFlow\n\nUsage: dflow [--help | --version]\nRuns in the Windows notification area.",
             );
             return;
         }
         Some("--version" | "-V") => {
-            console_output(concat!("DFlow Dictation ", env!("CARGO_PKG_VERSION")));
+            console_output(concat!("DFlow ", env!("CARGO_PKG_VERSION")));
             return;
         }
         _ => {}
@@ -64,5 +64,5 @@ fn console_output(text: &str) {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("DFlow Dictation requires Windows.");
+    eprintln!("DFlow requires Windows.");
 }

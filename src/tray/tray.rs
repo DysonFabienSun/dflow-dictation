@@ -1245,17 +1245,17 @@ impl App {
         let label = if let Some(binding) = self.binding {
             match self.locale {
                 Locale::English => {
-                    format!("DFlow Dictation · {} to start or finish", binding.hotkey)
+                    format!("DFlow · {} to start or finish", binding.hotkey)
                 }
                 Locale::SimplifiedChinese => {
-                    format!("DFlow 听写 · {} 开始或结束听写", binding.hotkey)
+                    format!("DFlow · {} 开始或结束听写", binding.hotkey)
                 }
             }
         } else {
             self.locale
                 .text(
-                    "DFlow Dictation · Shortcut unavailable · Open Settings",
-                    "DFlow 听写 · 快捷键不可用 · 请打开设置",
+                    "DFlow · Shortcut unavailable · Open Settings",
+                    "DFlow · 快捷键不可用 · 请打开设置",
                 )
                 .into()
         };
@@ -2616,7 +2616,7 @@ mod tests {
             let length = GetWindowTextW(pill, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "Welcome to DFlow Dictation!\r\nPress Ctrl+Shift+F2 to dictate. Press again to copy your transcript."
+                "Welcome to DFlow!\r\nPress Ctrl+Shift+F2 to dictate. Press again to copy your transcript."
             );
             assert_eq!(
                 GetWindowLongPtrW(shortcut, 0),
@@ -2836,7 +2836,7 @@ mod tests {
             let length = GetWindowTextW(pill, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "欢迎使用 DFlow 听写\r\n按 Ctrl+Shift+F2 开始听写，再按一次停止并复制"
+                "欢迎使用 DFlow\r\n按 Ctrl+Shift+F2 开始听写，再按一次停止并复制"
             );
             assert_eq!(
                 GetWindowLongPtrW(pill, PILL_WELCOME_SLOT),
