@@ -7,7 +7,7 @@ Download either or both executables under **Assets** and save them to a writable
 The executables are unsigned, so Windows SmartScreen may show “Windows protected your PC.” Compare the file’s SHA-256 hash with the digest on the release page before choosing **More info → Run anyway**.
 
 - **DFlow Scratchpad (`dflow.exe`)** opens a saved note from any shell in Windows Terminal. You can also double-click it if Windows Terminal is your default terminal app. Click to place the caret, drag to select text, press **Ctrl+Space** to dictate, and press **Ctrl+C** to copy.
-- **DFlow Dictation (`dflow-dictation.exe`)** runs in the Windows notification area without a terminal and dictates to the clipboard. Press **Ctrl+Shift+/** to start recording and see a live preview as words arrive. Press the shortcut again within two seconds to discard, or after two seconds to stop and copy the final transcript.
+- **DFlow Dictation (`dflow-dictation.exe`)** runs in the Windows notification area without a terminal and dictates to the clipboard. Press **Ctrl+Shift+/** to start recording and see a live preview as words arrive. Press the shortcut again within 1.25 seconds, before any words appear, to discard. Once words appear or 1.25 seconds elapse, the button switches to **STOP & COPY** and the shortcut stops and copies the transcript. Click **COPIED ×** to close the preview.
 
 If you used `dflow-tray.exe`, launch `dflow-dictation.exe` instead and re-enable **Start with Windows** in its Settings if you used that option.
 
