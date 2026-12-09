@@ -1,17 +1,17 @@
 [package]
-name = "dflow-scratchpad"
+name = "dflow"
 version = "1.4.0"
 edition = "2024"
 default-run = "dflow"
 license = "MIT"
-description = "A keyboard-first dictation scratchpad for Windows"
+description = "ChatGPT-powered dictation for Windows: a tray app and a terminal note"
 
 [[bin]]
-name = "dflow"
+name = "dflow-notes"
 path = "src/main.rs"
 
 [[bin]]
-name = "dflow-dictation"
+name = "dflow"
 path = "src/tray/main.rs"
 
 [dependencies]

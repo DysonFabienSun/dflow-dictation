@@ -7,7 +7,7 @@ mod tray;
 
 #[cfg(windows)]
 fn main() {
-    use dflow_scratchpad::{
+    use dflow::{
         config::{self, Config},
         locale::Locale,
     };

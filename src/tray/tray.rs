@@ -1,5 +1,5 @@
 use crate::settings;
-use dflow_scratchpad::{
+use dflow::{
     audio::{Session, Update},
     clipboard::{Clipboard, ClipboardFeedback},
     config::Config,

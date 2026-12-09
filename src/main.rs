@@ -5,7 +5,7 @@ mod cache;
 mod terminal_input;
 mod ui;
 
-use dflow_scratchpad::{
+use dflow::{
     audio, clipboard,
     config::{self, Config},
     editor,

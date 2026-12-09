@@ -1,5 +1,5 @@
 use super::tray::{Binding, instance, message, wide};
-use dflow_scratchpad::{
+use dflow::{
     audio,
     config::{Config, ProxySettings, SaveError, Settings, parse_proxy_url},
     dictionary::Change,
@@ -565,7 +565,7 @@ impl Dialog {
 
     fn save_changes(
         &mut self,
-        settings: dflow_scratchpad::config::Settings,
+        settings: dflow::config::Settings,
         hotkey: Hotkey,
         startup: bool,
         show_launch_preview: bool,

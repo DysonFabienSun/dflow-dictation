@@ -9,7 +9,7 @@ use crate::{
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use dflow_scratchpad::{
+use dflow::{
     dictionary::Change,
     history::{History, Operation},
     locale::{Language, Locale},

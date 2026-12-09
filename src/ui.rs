@@ -2,7 +2,7 @@ use crate::{
     app::{App, COMMAND_ROWS, Menu, Pane},
     editor::{caret_position, note_rows},
 };
-use dflow_scratchpad::locale::Locale;
+use dflow::locale::Locale;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
