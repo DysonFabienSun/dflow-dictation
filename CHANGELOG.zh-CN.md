@@ -2,6 +2,16 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v2.1.1"></a>
+
+## v2.1.1
+
+### 修复
+
+- 听写或转写过程中按 **Alt+Tab** 切换应用后，预览条会保持在其他窗口上方。此前预览条可能被遮挡，直到点击托盘图标才重新出现。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v2.1.0...v2.1.1)
+
 <a name="release-v2.1.0"></a>
 
 ## v2.1.0
