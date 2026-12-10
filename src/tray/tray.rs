@@ -366,6 +366,8 @@ struct App {
     clipboard: Clipboard,
     copies_pending: VecDeque<CopyOrigin>,
     timer: bool,
+    /// Foreground window at the last tick; a change re-raises the overlay.
+    foreground: HWND,
 }
 
 pub fn wide(text: &str) -> Vec<u16> {
@@ -518,6 +520,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         clipboard: Clipboard::new(),
         copies_pending: VecDeque::new(),
         timer: false,
+        foreground: null_mut(),
         icon: NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -837,22 +840,38 @@ fn set_preview_text(hwnd: HWND, text: &[u16]) -> bool {
 fn place_preview_window(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) {
     unsafe {
         let mut current = RECT::default();
-        if IsWindowVisible(hwnd) == 0
+        let hidden = IsWindowVisible(hwnd) == 0;
+        if hidden
             || GetWindowRect(hwnd, &mut current) == 0
             || (current.left, current.top, current.right, current.bottom)
                 != (left, top, left + width, top + height)
         {
+            // Raise to the top of the topmost band whenever the window appears.
             SetWindowPos(
                 hwnd,
-                null_mut(),
+                HWND_TOPMOST,
                 left,
                 top,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | if hidden { 0 } else { SWP_NOZORDER },
             );
             InvalidateRect(hwnd, null(), 0);
         }
+    }
+}
+
+fn raise_topmost(hwnd: HWND) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
 }
 
@@ -1544,6 +1563,23 @@ impl App {
             }
         }
         self.update_preview_progress(Instant::now());
+        self.keep_overlay_on_top();
+    }
+
+    /// Other topmost windows (the taskbar, the Alt+Tab switcher, an always-on-top
+    /// app) can end up above the overlay when focus moves. Re-raise it once per
+    /// foreground change rather than every tick so it does not fight the shell.
+    fn keep_overlay_on_top(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground == self.foreground {
+            return;
+        }
+        self.foreground = foreground;
+        for hwnd in [self.pill, self.preview_shortcut, self.copy_shortcut] {
+            if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
+                raise_topmost(hwnd);
+            }
+        }
     }
 
     fn update_preview_progress(&self, now: Instant) {
@@ -2608,6 +2644,7 @@ mod tests {
                 clipboard,
                 copies_pending: VecDeque::new(),
                 timer: false,
+                foreground: null_mut(),
             };
             let launch = Instant::now();
             app.show_launch_preview(hotkey);
@@ -2891,6 +2928,7 @@ mod tests {
             clipboard,
             copies_pending: VecDeque::new(),
             timer: false,
+            foreground: null_mut(),
         };
         let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
         for (badge, english, chinese) in [
@@ -3019,6 +3057,7 @@ mod tests {
             clipboard,
             copies_pending: VecDeque::new(),
             timer: false,
+            foreground: null_mut(),
         };
         app.activate_preview_shortcut(PreviewBadge::CopyLast as isize);
         assert_eq!(writes.try_recv().unwrap().text, "Prior transcript.");
@@ -3178,6 +3217,7 @@ mod tests {
                 clipboard,
                 copies_pending: VecDeque::new(),
                 timer: false,
+                foreground: null_mut(),
             };
             let pill_text = || {
                 let mut text = [0; 256];
