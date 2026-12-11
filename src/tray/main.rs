@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod tray;
