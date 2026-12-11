@@ -61,6 +61,7 @@ pub fn devices(locale: Locale) -> Result<Vec<InputDevice>, String> {
 
 #[derive(Debug)]
 pub enum Update {
+    RecordingOptions { end_period: bool, cleanup: bool },
     Live,
     QuietInput(bool),
     Reconnecting(bool),
@@ -106,9 +107,19 @@ impl Session {
         let state = Arc::new(AtomicU8::new(RECORDING));
         let worker_state = Arc::clone(&state);
         thread::spawn(move || {
-            if let Err(error) =
-                settings().and_then(|settings| record(settings, &worker_state, &updates, locale))
-            {
+            if let Err(error) = settings().and_then(|settings| {
+                if settings.end_period {
+                    send_update(
+                        &worker_state,
+                        &updates,
+                        Update::RecordingOptions {
+                            end_period: settings.end_period,
+                            cleanup: settings.cleanup,
+                        },
+                    );
+                }
+                record(settings, &worker_state, &updates, locale)
+            }) {
                 report_failure(&worker_state, &updates, error);
             }
         });

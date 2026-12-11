@@ -6,6 +6,7 @@ use dflow::{
     history::{History, Operation},
     hotkey::Hotkey,
     locale::{APP_NAME, Locale},
+    transcript::end_with_period,
 };
 use std::{
     cell::Cell,
@@ -104,6 +105,8 @@ struct Recording {
     reconnecting: bool,
     finishing: bool,
     cleaning: bool,
+    end_period: bool,
+    cleanup: bool,
     cleanup_error: Option<String>,
     transcript: String,
 }
@@ -281,6 +284,9 @@ impl Recording {
 
     fn status(&self, locale: Locale) -> String {
         if self.previewing() {
+            if self.finishing && !self.cleaning && self.end_period && !self.cleanup {
+                return end_with_period(&self.transcript);
+            }
             return self.transcript.clone();
         }
         if self.reconnecting && !self.finishing {
@@ -1412,7 +1418,7 @@ impl App {
             return;
         };
         if recording.cleaning {
-            self.finish_recording();
+            self.finish_recording(None);
             return;
         }
         if let Some(hold) = self.hold {
@@ -1504,6 +1510,8 @@ impl App {
                 reconnecting: false,
                 finishing: false,
                 cleaning: false,
+                end_period: false,
+                cleanup: false,
                 cleanup_error: None,
                 transcript: String::new(),
             });
@@ -1570,7 +1578,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|recording| recording.cleaning)
             {
-                self.finish_recording();
+                self.finish_recording(None);
             }
             return;
         }
@@ -1633,6 +1641,13 @@ impl App {
         let mut redraw = false;
         while let Some(recording) = &mut self.recording {
             match recording.session.updates.try_recv() {
+                Ok(Update::RecordingOptions {
+                    end_period,
+                    cleanup,
+                }) => {
+                    recording.end_period = end_period;
+                    recording.cleanup = cleanup;
+                }
                 Ok(Update::Live) if !recording.finishing => {
                     recording.listening = true;
                     redraw = true;
@@ -1670,14 +1685,13 @@ impl App {
                     break;
                 }
                 Ok(Update::Cleaned(text)) => {
-                    recording.transcript = text;
-                    self.finish_recording();
+                    self.finish_recording(Some(text));
                 }
                 Ok(Update::CleanupFailed(error)) => {
                     recording.cleanup_error = Some(error);
-                    self.finish_recording();
+                    self.finish_recording(None);
                 }
-                Ok(Update::Done) => self.finish_recording(),
+                Ok(Update::Done) => self.finish_recording(None),
                 Ok(Update::Failed(error)) => self.fail(&error),
                 Err(TryRecvError::Disconnected) => self.fail(
                     self.locale
@@ -1766,13 +1780,22 @@ impl App {
         }
     }
 
-    fn finish_recording(&mut self) {
+    fn finish_recording(&mut self, cleaned: Option<String>) {
         let Some(recording) = self.recording.take() else {
             return;
         };
         self.hold = None;
         drop(recording.session);
-        if recording.transcript.trim().is_empty() {
+        let transcript = cleaned.unwrap_or_else(|| {
+            if recording.end_period
+                && (!recording.cleanup || recording.cleaning || recording.cleanup_error.is_some())
+            {
+                end_with_period(&recording.transcript)
+            } else {
+                recording.transcript
+            }
+        });
+        if transcript.trim().is_empty() {
             self.notice_for(
                 self.locale.text("No speech detected.", "未检测到语音"),
                 Duration::from_secs(1),
@@ -1781,8 +1804,8 @@ impl App {
         }
         self.completed_preview = Some(PreviewBadge::Copying);
         let preview = recording.cleanup_error.map_or_else(
-            || recording.transcript.clone(),
-            |error| format!("{}\n{error}", recording.transcript),
+            || transcript.clone(),
+            |error| format!("{transcript}\n{error}"),
         );
         self.indicator(&preview, self.completed_preview);
         for hwnd in [self.pill, self.preview_shortcut, self.copy_shortcut] {
@@ -1791,8 +1814,8 @@ impl App {
             }
         }
         self.status_until = Some(Instant::now() + COMPLETED_PREVIEW_TIME);
-        self.save_history(&recording.transcript);
-        self.last_transcript = Some(recording.transcript);
+        self.save_history(&transcript);
+        self.last_transcript = Some(transcript);
         self.copy_last_transcript(CopyOrigin::Final(self.recording_id));
     }
 
@@ -1864,8 +1887,13 @@ impl App {
             );
             self.partial_error = Some(error.into());
             self.error_notice(&format!("{error}\n{hint}"));
-            self.save_history(&recording.transcript);
-            self.last_transcript = Some(recording.transcript);
+            let transcript = if recording.end_period {
+                end_with_period(&recording.transcript)
+            } else {
+                recording.transcript
+            };
+            self.save_history(&transcript);
+            self.last_transcript = Some(transcript);
             self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
         } else {
             self.error_notice(error);
@@ -1999,7 +2027,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|recording| recording.cleaning) =>
             {
-                self.finish_recording()
+                self.finish_recording(None)
             }
             CANCEL => self.cancel_recording(),
             COPY => self.copy_last_transcript(CopyOrigin::Manual),
@@ -3090,6 +3118,8 @@ mod tests {
                 reconnecting: false,
                 finishing: false,
                 cleaning: false,
+                end_period: false,
+                cleanup: false,
                 cleanup_error: None,
                 transcript: String::new(),
             });
@@ -3529,6 +3559,8 @@ mod tests {
             reconnecting: false,
             finishing: false,
             cleaning: false,
+            end_period: false,
+            cleanup: false,
             cleanup_error: None,
             transcript: String::new(),
         };
@@ -3677,6 +3709,8 @@ mod tests {
             reconnecting: false,
             finishing: false,
             cleaning: false,
+            end_period: false,
+            cleanup: false,
             cleanup_error: None,
             transcript: "This recording will be discarded.".into(),
         });
@@ -3692,33 +3726,86 @@ mod tests {
     fn tray_saves_cleaned_partial_and_cancelled_text_and_reports_partial_copy_failure() {
         enum Ending {
             Finished(Update),
+            SkipCleanup,
             Cancelled,
             RestartFailed,
         }
 
-        for (ending, transcript, expected_history) in [
+        for (ending, end_period, cleanup, transcript, expected_history) in [
             (
-                Ending::Finished(Update::Cleaned("Cleaned text.".into())),
-                "Raw text.",
-                Some("Cleaned text."),
+                Ending::Finished(Update::Done),
+                false,
+                false,
+                "hello world",
+                Some("hello world"),
+            ),
+            (
+                Ending::Finished(Update::Done),
+                true,
+                false,
+                "hello world",
+                Some("hello world."),
+            ),
+            (
+                Ending::Finished(Update::Done),
+                true,
+                false,
+                "你好",
+                Some("你好。"),
+            ),
+            (
+                Ending::Finished(Update::Done),
+                true,
+                false,
+                "How are you?",
+                Some("How are you?"),
+            ),
+            (
+                Ending::Finished(Update::Cleaned("Cleaned text".into())),
+                true,
+                true,
+                "Raw text",
+                Some("Cleaned text"),
+            ),
+            (
+                Ending::Finished(Update::CleanupFailed("Cleanup timed out.".into())),
+                true,
+                true,
+                "Raw text",
+                Some("Raw text."),
+            ),
+            (
+                Ending::SkipCleanup,
+                true,
+                true,
+                "Raw text",
+                Some("Raw text."),
             ),
             (
                 Ending::Finished(Update::Failed("Connection failed.".into())),
-                "Partial text.",
+                true,
+                true,
+                "Partial text",
                 Some("Partial text."),
             ),
             (
                 Ending::Cancelled,
-                "Cancelled text.",
-                Some("Cancelled text."),
+                true,
+                false,
+                "Cancelled text",
+                Some("Cancelled text"),
             ),
             (
                 Ending::RestartFailed,
+                false,
+                false,
                 "Text before restart.",
                 Some("Text before restart."),
             ),
             (
                 Ending::Finished(Update::Failed("Connection failed.".into())),
+                true,
+                false,
                 "  ",
                 None,
             ),
@@ -3756,8 +3843,10 @@ mod tests {
                     reconnecting: false,
                     finishing: false,
                     cleaning: false,
+                    end_period: false,
+                    cleanup: false,
                     cleanup_error: None,
-                    transcript: transcript.into(),
+                    transcript: String::new(),
                 }),
                 hold: None,
                 last_transcript: None,
@@ -3778,6 +3867,49 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
+            send.send(Update::RecordingOptions {
+                end_period,
+                cleanup,
+            })
+            .unwrap();
+            send.send(Update::Transcript(transcript.into())).unwrap();
+            app.tick();
+            if matches!(ending, Ending::Finished(Update::Done)) {
+                assert_eq!(
+                    app.recording.as_ref().unwrap().status(app.locale),
+                    transcript
+                );
+                app.toggle(Instant::now());
+                assert_eq!(
+                    app.recording.as_ref().unwrap().status(app.locale),
+                    expected_history.unwrap()
+                );
+                send.send(Update::Transcript("An intermediate revision".into()))
+                    .unwrap();
+                app.tick();
+                assert_eq!(
+                    app.recording.as_ref().unwrap().status(app.locale),
+                    if end_period {
+                        "An intermediate revision."
+                    } else {
+                        "An intermediate revision"
+                    }
+                );
+                send.send(Update::Transcript(transcript.into())).unwrap();
+            }
+            if matches!(
+                ending,
+                Ending::Finished(Update::Cleaned(_) | Update::CleanupFailed(_))
+                    | Ending::SkipCleanup
+            ) {
+                send.send(Update::Cleaning).unwrap();
+                app.tick();
+                assert_eq!(writes.try_recv().unwrap().text, transcript);
+                assert_eq!(
+                    app.recording.as_ref().unwrap().status(app.locale),
+                    transcript
+                );
+            }
             let before = Instant::now();
             let failed = matches!(ending, Ending::Finished(Update::Failed(_)));
             let cancelled = matches!(ending, Ending::Cancelled | Ending::RestartFailed);
@@ -3785,6 +3917,9 @@ mod tests {
                 Ending::Finished(update) => {
                     send.send(update).unwrap();
                     app.tick();
+                }
+                Ending::SkipCleanup => {
+                    app.activate_preview_shortcut(PreviewBadge::SkipCleanup as isize)
                 }
                 Ending::Cancelled => app.cancel_recording(),
                 Ending::RestartFailed => {

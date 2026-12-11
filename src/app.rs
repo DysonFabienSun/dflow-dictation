@@ -552,7 +552,7 @@ impl App {
                         .into(),
                 ),
             };
-            redraw = true;
+            redraw |= !matches!(update, Update::RecordingOptions { .. });
             match update {
                 Update::Live if dictation.phase == DictationPhase::Pending => {
                     dictation.phase = DictationPhase::Live {
@@ -560,7 +560,7 @@ impl App {
                         reconnecting: false,
                     };
                 }
-                Update::Live => {}
+                Update::Live | Update::RecordingOptions { .. } => {}
                 Update::Reconnecting(active) => {
                     if let DictationPhase::Live { reconnecting, .. } = &mut dictation.phase {
                         *reconnecting = active;
@@ -2657,7 +2657,10 @@ mod tests {
     #[test]
     fn dictation_revises_without_copying_and_escape_discards_pending_text() {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        let path = directory.path().join("dflow.toml");
+        std::fs::write(&path, "[transcription]\nend_period = true\n").unwrap();
+        let mut app = test_app(Config::load(path));
+        assert!(app.config.settings.end_period);
         let (clipboard, notes, _report) = Clipboard::test_sink();
         app.clipboard = clipboard;
         app.editor.insert("Note:");
@@ -2682,7 +2685,12 @@ mod tests {
         assert!(edit.is_err());
         assert!(!changed);
 
-        for text in ["We should meet.", "We should meet on Tuesday."] {
+        send.send(Update::RecordingOptions {
+            end_period: true,
+            cleanup: false,
+        })
+        .unwrap();
+        for text in ["We should meet", "We should meet on Tuesday"] {
             send.send(Update::Transcript(text.into())).unwrap();
             assert!(app.tick());
             assert_eq!(app.editor.text(), format!("Note: {text}"));
@@ -2697,7 +2705,7 @@ mod tests {
             .unwrap();
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.tick());
-        assert_eq!(app.editor.text(), "Note: We should meet on Tuesday.");
+        assert_eq!(app.editor.text(), "Note: We should meet on Tuesday");
         assert!(notes.try_recv().is_err());
 
         app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
