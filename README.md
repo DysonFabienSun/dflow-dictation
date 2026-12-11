@@ -109,6 +109,8 @@ Each cleanup runs one GPT-6 Luna request and uses additional tokens from your Ch
 
 To keep the raw transcript, press **Esc** when **Cleaning up** appears in DFlow Notes. In DFlow, press your dictation shortcut again, click **SKIP CLEANUP** above the preview, or choose **Skip cleanup** in the tray menu. DFlow also keeps the raw transcript if cleanup fails or reaches its 12-second deadline. The tray copies the raw transcript when cleanup starts and replaces it with the edited transcript when cleanup succeeds.
 
+When DFlow keeps the raw transcript, the optional **Add a period at the end** setting adds a missing final period (`。` after Chinese or Japanese text, `.` otherwise).
+
 ## Connect a local agent
 
 Open DFlow Notes and configure your local Windows MCP client to launch the same executable with `--mcp` over stdio. In PowerShell with Codex CLI, use the absolute path to your copy of DFlow Notes.
