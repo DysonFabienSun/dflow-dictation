@@ -270,8 +270,12 @@ impl Config {
         }
         let coordinate = |index| {
             anchor
-                .get(index)?
-                .as_float()
+                .get(index)
+                .and_then(|value| {
+                    value
+                        .as_float()
+                        .or_else(|| value.as_integer().map(|x| x as f64))
+                })
                 .filter(|x| (0.0..=1.0).contains(x))
         };
         Some((coordinate(0)?, coordinate(1)?))
@@ -596,7 +600,7 @@ mod tests {
             "'oops'",
             "[0.5]",
             "[0.5, 0.5, 0.5]",
-            "[1, 0.5]",
+            "[0, 2]",
             "[-0.1, 1.0]",
             "[0.0, 1.1]",
             "[nan, inf]",
@@ -605,6 +609,14 @@ mod tests {
             let config = Config::load(path.clone());
             assert!(config.error.is_none(), "{value}");
             assert_eq!(config.tray_preview_anchor(), None, "{value}");
+        }
+        for (value, expected) in [("[0, 1]", (0.0, 1.0)), ("[1, 0.5]", (1.0, 0.5))] {
+            fs::write(&path, format!("[tray]\npreview_anchor = {value}\n")).unwrap();
+            assert_eq!(
+                Config::load(path.clone()).tray_preview_anchor(),
+                Some(expected),
+                "{value}"
+            );
         }
         let mut config = Config::load(path.clone());
         let invalid = "[tray\npreview_anchor = [0.0, 1.0]\n";
