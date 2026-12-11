@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 #[derive(Clone)]
 pub struct Settings {
@@ -256,6 +256,56 @@ impl Config {
             .unwrap_or(Ok(true))
     }
 
+    pub fn tray_preview_anchor(&self) -> Option<(f64, f64)> {
+        let anchor = self
+            .document
+            .get("tray")?
+            .as_table_like()?
+            .get("preview_anchor")?
+            .as_array()?;
+        if anchor.len() != 2 {
+            return None;
+        }
+        let coordinate = |index| {
+            anchor
+                .get(index)?
+                .as_float()
+                .filter(|x| (0.0..=1.0).contains(x))
+        };
+        Some((coordinate(0)?, coordinate(1)?))
+    }
+
+    pub fn save_preview_anchor(&mut self, anchor: Option<(f64, f64)>) -> Result<(), SaveError> {
+        self.ensure_saveable()?;
+        let mut current = Self::load_for(self.path.clone(), Some(self.locale));
+        current.ensure_saveable()?;
+        let mut document = current.document.clone();
+        table(&document, "tray", self.locale).map_err(SaveError::Message)?;
+        if let Some((x, y)) = anchor {
+            if ![x, y].iter().all(|v| (0.0..=1.0).contains(v)) {
+                return Err(SaveError::Message(
+                    self.locale
+                        .text(
+                            "The preview position is outside the work area.",
+                            "预览条位置超出了工作区",
+                        )
+                        .into(),
+                ));
+            }
+            let coordinates: Array = [x, y].into_iter().collect();
+            document["tray"]["preview_anchor"] = value(coordinates);
+        } else if let Some(tray) = document.get_mut("tray").and_then(Item::as_table_like_mut) {
+            if tray.remove("preview_anchor").is_none() {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+        current.save_document(document)?;
+        *self = current;
+        Ok(())
+    }
+
     pub fn save_tray(
         &mut self,
         settings: Settings,
@@ -271,13 +321,7 @@ impl Config {
         tray: Option<(Hotkey, bool)>,
     ) -> Result<(), SaveError> {
         let locale = self.locale;
-        let path = self.path.display();
-        if self.error.is_some() {
-            return Err(SaveError::Message(match locale {
-                Locale::English => format!("Correct {path} and restart the app before saving."),
-                Locale::SimplifiedChinese => format!("请修正 {path} 并重启应用后再保存"),
-            }));
-        }
+        self.ensure_saveable()?;
         let mut document = self.document.clone();
         if let Some((hotkey, show_launch_preview)) = tray {
             table(&document, "tray", locale).map_err(SaveError::Message)?;
@@ -316,6 +360,25 @@ impl Config {
         document["proxy"]["url"] = value(settings.proxy.url.as_str());
         document["proxy"]["enabled"] = value(settings.proxy.enabled);
 
+        self.save_document(document)?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    fn ensure_saveable(&self) -> Result<(), SaveError> {
+        if self.error.is_some() {
+            let path = self.path.display();
+            return Err(SaveError::Message(match self.locale {
+                Locale::English => format!("Correct {path} and restart the app before saving."),
+                Locale::SimplifiedChinese => format!("请修正 {path} 并重启应用后再保存"),
+            }));
+        }
+        Ok(())
+    }
+
+    fn save_document(&mut self, document: DocumentMut) -> Result<(), SaveError> {
+        let locale = self.locale;
+        let path = self.path.display();
         let text = document.to_string();
         let parent = self.path.parent().ok_or_else(|| {
             SaveError::Message(
@@ -353,7 +416,6 @@ impl Config {
         }
         self.document = document;
         self.original = Some(text);
-        self.settings = settings;
         Ok(())
     }
 }
@@ -498,6 +560,59 @@ fn set_optional(doc: &mut DocumentMut, table: &str, key: &str, text: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_anchor_round_trips_and_preserves_current_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        let mut config = Config::load(path.clone());
+        assert_eq!(config.tray_preview_anchor(), None);
+        let original = "# Keep this comment\n[tray]\nhotkey   = 'Ctrl+Shift+F2' # Keep this key\n\n[other]\nextra = 7\n";
+        fs::write(&path, original).unwrap();
+        config.save_preview_anchor(Some((0.25, 1.0))).unwrap();
+        assert_eq!(
+            Config::load(path.clone()).tray_preview_anchor(),
+            Some((0.25, 1.0))
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("preview_anchor = [0.25, 1.0]")
+        );
+        config.save_preview_anchor(None).unwrap();
+        assert_eq!(Config::load(path.clone()).tray_preview_anchor(), None);
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn preview_anchor_ignores_invalid_values_and_preserves_invalid_toml() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        for value in [
+            "'oops'",
+            "[0.5]",
+            "[0.5, 0.5, 0.5]",
+            "[1, 0.5]",
+            "[-0.1, 1.0]",
+            "[0.0, 1.1]",
+            "[nan, inf]",
+        ] {
+            fs::write(&path, format!("[tray]\npreview_anchor = {value}\n")).unwrap();
+            let config = Config::load(path.clone());
+            assert!(config.error.is_none(), "{value}");
+            assert_eq!(config.tray_preview_anchor(), None, "{value}");
+        }
+        let mut config = Config::load(path.clone());
+        let invalid = "[tray\npreview_anchor = [0.0, 1.0]\n";
+        fs::write(&path, invalid).unwrap();
+        assert!(config.save_preview_anchor(Some((0.0, 1.0))).is_err());
+        assert!(
+            Config::load(path.clone())
+                .save_preview_anchor(None)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
+    }
 
     #[test]
     fn upgrading_requires_consent_and_a_stale_choice_cannot_replace_it() {
