@@ -351,6 +351,7 @@ struct App {
     preview_shortcut: HWND,
     copy_shortcut: HWND,
     pill_font: Option<(i32, HFONT)>,
+    preview_anchor: Option<(f64, f64)>,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
     history: History,
@@ -506,6 +507,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         preview_shortcut: create_preview_shortcut(pill),
         copy_shortcut: create_preview_shortcut(pill),
         pill_font: None,
+        preview_anchor: config.tray_preview_anchor(),
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
         history_pending: 0,
@@ -739,6 +741,30 @@ fn scale_preview(px: i32, dpi: i32) -> i32 {
 
 fn preview_text_height(rows: i32, line_height: i32, dpi: i32) -> i32 {
     rows * line_height + (rows - 1) * scale_preview(PREVIEW_LINE_GAP, dpi)
+}
+
+fn place_bar(
+    work: RECT,
+    width: i32,
+    height: i32,
+    button_row: i32,
+    anchor: Option<(f64, f64)>,
+    dpi: i32,
+) -> (i32, i32) {
+    let Some((x, y)) = anchor else {
+        return (
+            (work.left + work.right - width) / 2,
+            work.bottom - height - 24 * dpi / 96,
+        );
+    };
+    let left = work.left + (x * f64::from(work.right - work.left)).round() as i32 - width / 2;
+    let top = work.top + (y * f64::from(work.bottom - work.top)).round() as i32 - height;
+    let right_limit = (work.right - width).max(work.left);
+    let bottom_limit = (work.bottom - height).max(work.top);
+    (
+        left.clamp(work.left, right_limit),
+        top.clamp((work.top + button_row).min(bottom_limit), bottom_limit),
+    )
 }
 
 fn line_height(dc: HDC, dpi: i32) -> i32 {
@@ -1954,8 +1980,12 @@ impl App {
                 scale_preview(if text.contains('\n') { 68 } else { 36 }, dpi),
             )
         };
-        let left = (work.left + work.right - width) / 2;
-        let top = work.bottom - height - 24 * dpi / 96;
+        let copy = self
+            .last_transcript
+            .as_ref()
+            .map(|_| PreviewBadge::CopyLast);
+        let button_row = self.preview_button_row(shortcut, copy, dpi);
+        let (left, top) = place_bar(work, width, height, button_row, self.preview_anchor, dpi);
         self.set_pill_badge(pill_badge);
         unsafe {
             SetWindowLongPtrW(
@@ -2008,6 +2038,28 @@ impl App {
             return;
         };
         self.position_preview_shortcut(self.preview_shortcut, badge, right, top, dpi);
+    }
+
+    fn preview_button_row(
+        &self,
+        right: Option<PreviewBadge>,
+        left: Option<PreviewBadge>,
+        dpi: i32,
+    ) -> i32 {
+        [
+            right.filter(|_| !self.preview_shortcut.is_null()),
+            left.filter(|_| !self.copy_shortcut.is_null()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|badge| {
+            let label = badge.label(self.binding.map(|binding| binding.hotkey), self.locale);
+            ShortcutStyle::for_label_characters(label.chars()).height
+        })
+        .max()
+        .map_or(0, |height| {
+            scale_preview(height, dpi) + scale_preview(SHORTCUT_GAP, dpi)
+        })
     }
 
     fn position_preview_shortcut(
@@ -2243,7 +2295,11 @@ impl ShortcutStyle {
     };
 
     fn for_label(label: &[u16]) -> Self {
-        if char::decode_utf16(label.iter().copied()).any(|c| c.is_ok_and(is_ideographic)) {
+        Self::for_label_characters(char::decode_utf16(label.iter().copied()).filter_map(Result::ok))
+    }
+
+    fn for_label_characters(mut label: impl Iterator<Item = char>) -> Self {
+        if label.any(is_ideographic) {
             Self::IDEOGRAPHIC
         } else {
             Self::LATIN
@@ -2292,6 +2348,35 @@ fn create_font(dpi: i32, size: i32, weight: u32, face: &str, charset: u8) -> HFO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_bar_preserves_the_default_and_clamps_anchored_edges() {
+        let work = RECT {
+            left: -1200,
+            top: 50,
+            right: 0,
+            bottom: 850,
+        };
+        let width = 400;
+        let height = 100;
+        let dpi = 144;
+        let button_row = scale_preview(ShortcutStyle::IDEOGRAPHIC.height, dpi)
+            + scale_preview(SHORTCUT_GAP, dpi);
+        let place = |anchor| place_bar(work, width, height, button_row, anchor, dpi);
+        assert_eq!(
+            place(None),
+            (
+                (work.left + work.right - width) / 2,
+                work.bottom - height - 24 * dpi / 96
+            )
+        );
+        assert_eq!(place(Some((0.5, 0.5))), (-800, 350));
+        assert_eq!(place(Some((0.0, 0.0))), (work.left, work.top + button_row));
+        assert_eq!(
+            place(Some((1.0, 1.0))),
+            (work.right - width, work.bottom - height)
+        );
+    }
 
     fn create_preview_test_owner() -> HWND {
         unsafe {
@@ -2629,6 +2714,7 @@ mod tests {
                 preview_shortcut: shortcut,
                 copy_shortcut: create_preview_shortcut(pill),
                 pill_font: None,
+                preview_anchor: None,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
                 history: History::new(directory.path().join("history")),
@@ -2913,6 +2999,7 @@ mod tests {
             preview_shortcut: create_preview_shortcut(pill),
             copy_shortcut: create_preview_shortcut(pill),
             pill_font: None,
+            preview_anchor: None,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
             history: History::new(directory.path().join("history")),
@@ -3042,6 +3129,7 @@ mod tests {
             preview_shortcut: null_mut(),
             copy_shortcut: null_mut(),
             pill_font: None,
+            preview_anchor: None,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
             history: History::new(directory.path().join("history")),
@@ -3191,6 +3279,7 @@ mod tests {
                 preview_shortcut: null_mut(),
                 copy_shortcut: null_mut(),
                 pill_font: None,
+                preview_anchor: None,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
                 history: History::new(root.join("unused")),
