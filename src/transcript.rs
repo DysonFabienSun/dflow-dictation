@@ -7,6 +7,27 @@ pub fn clean_text(text: &str) -> String {
         .collect()
 }
 
+pub fn end_with_period(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return text.into();
+    }
+    let last = trimmed
+        .trim_end_matches([
+            '"', '\'', '”', '’', ')', ']', '}', '」', '』', '）', '》', '】',
+        ])
+        .chars()
+        .next_back();
+    if matches!(
+        last,
+        Some('.' | '!' | '?' | '…' | ';' | ':' | '。' | '！' | '？' | '；' | '：')
+    ) {
+        return text.into();
+    }
+    let mark = if last.is_some_and(is_cjk) { '。' } else { '.' };
+    format!("{trimmed}{mark}{}", &text[trimmed.len()..])
+}
+
 pub(super) fn needs_space(left: Option<char>, right: Option<char>) -> bool {
     let (Some(left), Some(right)) = (left, right) else {
         return false;
@@ -84,7 +105,32 @@ fn is_cjk_punct(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_space;
+    use super::{end_with_period, needs_space};
+
+    #[test]
+    fn ends_transcripts_with_the_appropriate_period() {
+        for (input, expected) in [
+            ("", ""),
+            (" \t\n", " \t\n"),
+            ("hello world \n", "hello world. \n"),
+            ("你好", "你好。"),
+            ("かな", "かな。"),
+            ("你好 world", "你好 world."),
+            ("hello 世界", "hello 世界。"),
+            ("第 3", "第 3."),
+            ("你好 👋", "你好 👋."),
+            ("[She said ‘hello’]", "[She said ‘hello’]."),
+            ("《你好》", "《你好》。"),
+            ("[She said ‘hello?!’]", "[She said ‘hello?!’]"),
+            ("（「你好！」）\n", "（「你好！」）\n"),
+        ] {
+            assert_eq!(end_with_period(input), expected, "{input:?}");
+        }
+        for mark in ['.', '!', '?', '…', ';', ':', '。', '！', '？', '；', '：'] {
+            let input = format!("text{mark} ");
+            assert_eq!(end_with_period(&input), input);
+        }
+    }
 
     #[test]
     fn needs_space_handles_cjk_join_boundaries() {
