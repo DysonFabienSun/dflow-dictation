@@ -69,6 +69,7 @@ const CANCEL: u32 = 2;
 const COPY: u32 = 3;
 const EXIT: u32 = 4;
 const RESTART: u32 = 6;
+const MOVE_PREVIEW: u32 = 7;
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -142,11 +143,13 @@ enum PreviewBadge {
     Holding,
     Reconnecting,
     ErrorDismiss,
+    MoveDone,
+    MoveReset,
 }
 
 impl PreviewBadge {
     fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 13] = [
+        const BADGES: [PreviewBadge; 15] = [
             PreviewBadge::Cancel,
             PreviewBadge::Stop,
             PreviewBadge::SkipCleanup,
@@ -160,6 +163,8 @@ impl PreviewBadge {
             PreviewBadge::Holding,
             PreviewBadge::Reconnecting,
             PreviewBadge::ErrorDismiss,
+            PreviewBadge::MoveDone,
+            PreviewBadge::MoveReset,
         ];
         BADGES.get(id as usize).copied()
     }
@@ -180,6 +185,8 @@ impl PreviewBadge {
                 | Self::CopyFailed
                 | Self::CopyLast
                 | Self::Holding
+                | Self::MoveDone
+                | Self::MoveReset
         )
     }
 
@@ -193,7 +200,7 @@ impl PreviewBadge {
             Self::CopyFailed | Self::ErrorDismiss => Some(rgb(184, 70, 24)),
             Self::Holding => Some(rgb(207, 66, 39)),
             Self::Reconnecting => Some(rgb(191, 122, 0)),
-            Self::Dismiss => None,
+            Self::Dismiss | Self::MoveDone | Self::MoveReset => None,
         }
     }
 
@@ -221,6 +228,8 @@ impl PreviewBadge {
             Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
             Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
             Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),
+            Self::MoveDone => locale.text("DONE", "完成"),
+            Self::MoveReset => locale.text("RESET POSITION", "重置位置"),
         };
         match hotkey {
             Some(hotkey) if matches!(self, Self::Cancel | Self::Stop | Self::SkipCleanup) => {
@@ -363,6 +372,7 @@ struct App {
     preview_anchor: Option<(f64, f64)>,
     preview_drag: Option<PreviewDrag>,
     preview_monitor: Option<HMONITOR>,
+    move_preview: bool,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
     history: History,
@@ -521,6 +531,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         preview_anchor: config.tray_preview_anchor(),
         preview_drag: None,
         preview_monitor: None,
+        move_preview: false,
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
         history_pending: 0,
@@ -1509,7 +1520,38 @@ impl App {
         self.status_until = Some(Instant::now() + LAUNCH_PREVIEW_TIME);
     }
 
+    fn show_move_preview(&mut self) {
+        self.move_preview = true;
+        self.status_until = None;
+        self.completed_preview = None;
+        self.indicator(
+            self.locale.text(
+                "Drag this preview anywhere. It will appear here next time.\nThis is how your words will look while you dictate. The preview grows to three lines and keeps the newest words in view.",
+                "拖动预览条到任意位置，下次会显示在这里\n听写时，文字会这样实时显示在预览条中。预览条最多显示三行，并始终显示最新的内容。",
+            ),
+            Some(PreviewBadge::MoveDone),
+        );
+    }
+
     fn activate_preview_shortcut(&mut self, action: isize) {
+        match PreviewBadge::from_id(action) {
+            Some(PreviewBadge::MoveDone) => {
+                if self.move_preview {
+                    self.hide();
+                }
+                return;
+            }
+            Some(PreviewBadge::MoveReset) => {
+                if self.move_preview {
+                    self.preview_anchor = None;
+                    self.preview_monitor = None;
+                    self.show_move_preview();
+                    self.save_preview_anchor();
+                }
+                return;
+            }
+            _ => {}
+        }
         if action == PreviewBadge::CopyLast as isize {
             self.copy_last_transcript(CopyOrigin::Manual);
             return;
@@ -1877,6 +1919,11 @@ impl App {
                 self.locale.text("Settings", "设置"),
                 self.recording.is_none(),
             ),
+            (
+                MOVE_PREVIEW,
+                self.locale.text("Move preview", "移动预览条"),
+                self.recording.is_none(),
+            ),
             (0, "", false),
             (
                 RESTART,
@@ -1917,12 +1964,13 @@ impl App {
         };
         match command {
             SETTINGS => {
-                if !self.preview_shortcut.is_null()
-                    && unsafe {
-                        GetWindowLongPtrW(self.preview_shortcut, GWLP_USERDATA)
-                            == PreviewBadge::Dismiss as isize
-                            && IsWindowVisible(self.preview_shortcut) != 0
-                    }
+                if self.move_preview
+                    || !self.preview_shortcut.is_null()
+                        && unsafe {
+                            GetWindowLongPtrW(self.preview_shortcut, GWLP_USERDATA)
+                                == PreviewBadge::Dismiss as isize
+                                && IsWindowVisible(self.preview_shortcut) != 0
+                        }
                 {
                     self.hide();
                 }
@@ -1936,6 +1984,7 @@ impl App {
                     return true;
                 }
             }
+            MOVE_PREVIEW if self.recording.is_none() => self.show_move_preview(),
             CANCEL
                 if self
                     .recording
@@ -1967,6 +2016,7 @@ impl App {
 
     fn sync_timer(&mut self) {
         let needed = self.recording.is_some()
+            || self.move_preview
             || self.status_until.is_some()
             || self.history_pending != 0
             || !self.copies_pending.is_empty();
@@ -2116,6 +2166,12 @@ impl App {
         if self.pill.is_null() {
             return;
         }
+        if badge != Some(PreviewBadge::MoveDone)
+            && std::mem::take(&mut self.move_preview)
+            && !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
+        {
+            self.preview_monitor = None;
+        }
         let shortcut = badge.filter(|&badge| badge != PreviewBadge::Listening);
         let preview = self.recording.is_some() || shortcut.is_some();
         let target = unsafe { GetForegroundWindow() };
@@ -2143,15 +2199,27 @@ impl App {
         let (text, height) = if preview {
             let content_width =
                 (width - 2 * (border_x + scale_preview(PREVIEW_SIDE_PADDING, dpi))).max(1);
-            let (wrapped, line_height) = if badge == Some(PreviewBadge::Dismiss)
-                && let Some((title, instructions)) = text.split_once('\n')
-            {
-                let (title, line_height) = self.fit_preview(title, content_width, dpi);
-                let (instructions, _) = self.fit_preview(instructions, content_width, dpi);
-                (format!("{title}\r\n{instructions}"), line_height)
-            } else {
-                self.fit_preview(text, content_width, dpi)
-            };
+            let (wrapped, line_height) =
+                if matches!(badge, Some(PreviewBadge::Dismiss | PreviewBadge::MoveDone))
+                    && let Some((title, instructions)) = text.split_once('\n')
+                {
+                    let (title, line_height) = self.fit_preview(title, content_width, dpi);
+                    let (instructions, _) = self.fit_preview(instructions, content_width, dpi);
+                    let wrapped = if badge == Some(PreviewBadge::MoveDone) {
+                        let remaining = PREVIEW_LINES.saturating_sub(title.lines().count());
+                        let skip = instructions.lines().count().saturating_sub(remaining);
+                        title
+                            .lines()
+                            .chain(instructions.lines().skip(skip))
+                            .collect::<Vec<_>>()
+                            .join("\r\n")
+                    } else {
+                        format!("{title}\r\n{instructions}")
+                    };
+                    (wrapped, line_height)
+                } else {
+                    self.fit_preview(text, content_width, dpi)
+                };
             rendered = wrapped;
             let rows = rendered.lines().count().max(1) as i32;
             let height = preview_text_height(rows, line_height, dpi)
@@ -2163,11 +2231,14 @@ impl App {
                 scale_preview(if text.contains('\n') { 68 } else { 36 }, dpi),
             )
         };
-        let copy = self
-            .last_transcript
-            .as_ref()
-            .map(|_| PreviewBadge::CopyLast);
-        let button_row = self.preview_button_row(shortcut, copy, dpi);
+        let left_badge = if self.move_preview {
+            Some(PreviewBadge::MoveReset)
+        } else {
+            self.last_transcript
+                .as_ref()
+                .map(|_| PreviewBadge::CopyLast)
+        };
+        let button_row = self.preview_button_row(shortcut, left_badge, dpi);
         let (left, top) = place_bar(work, width, height, button_row, self.preview_anchor, dpi);
         self.set_pill_badge(pill_badge);
         unsafe {
@@ -2190,8 +2261,9 @@ impl App {
         place_preview_window(self.pill, left, top, width, height);
         self.show_preview_shortcut(shortcut, left + width, top, dpi);
         if !self.copy_shortcut.is_null() {
-            if self.last_transcript.is_some() {
-                let ready = self.completed_preview.is_some() as isize;
+            if let Some(badge) = left_badge {
+                let ready =
+                    (badge == PreviewBadge::CopyLast && self.completed_preview.is_some()) as isize;
                 unsafe {
                     if SetWindowLongPtrW(self.copy_shortcut, SHORTCUT_COPY_READY_SLOT, ready)
                         != ready
@@ -2199,13 +2271,7 @@ impl App {
                         InvalidateRect(self.copy_shortcut, null(), 0);
                     }
                 }
-                self.position_preview_shortcut(
-                    self.copy_shortcut,
-                    PreviewBadge::CopyLast,
-                    left,
-                    top,
-                    dpi,
-                );
+                self.position_preview_shortcut(self.copy_shortcut, badge, left, top, dpi);
             } else {
                 self.hide_preview_shortcut(self.copy_shortcut);
             }
@@ -2253,7 +2319,7 @@ impl App {
         top: i32,
         dpi: i32,
     ) {
-        let copy_button = badge == PreviewBadge::CopyLast;
+        let left_button = matches!(badge, PreviewBadge::CopyLast | PreviewBadge::MoveReset);
         let hotkey = self.binding.map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
         let style = ShortcutStyle::for_label(&label[..label.len() - 1]);
@@ -2299,7 +2365,7 @@ impl App {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, badge as isize);
             }
             let label_changed = set_preview_text(hwnd, &label);
-            let left = if copy_button { anchor } else { anchor - width };
+            let left = if left_button { anchor } else { anchor - width };
             let top = top - height - scale_preview(SHORTCUT_GAP, dpi);
             let mut current = RECT::default();
             if visible && GetCapture() == hwnd && GetWindowRect(hwnd, &mut current) != 0 {
@@ -2403,6 +2469,7 @@ impl App {
         self.status_until = None;
         self.completed_preview = None;
         self.preview_monitor = None;
+        self.move_preview = false;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
         unsafe {
@@ -2904,6 +2971,7 @@ mod tests {
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
+                move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
                 history: History::new(directory.path().join("history")),
@@ -3251,6 +3319,7 @@ mod tests {
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
+            move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.join("config/dflow.toml"),
             history: History::new(directory.join("history")),
@@ -3267,6 +3336,88 @@ mod tests {
             copies_pending: VecDeque::new(),
             timer: false,
             foreground: null_mut(),
+        }
+    }
+
+    #[test]
+    fn move_preview_shows_localized_sample_and_handles_reset_and_done() {
+        for (locale, title, reset, done) in [
+            (
+                Locale::English,
+                "Drag this preview anywhere. It will appear here next time.",
+                "RESET POSITION",
+                "DONE",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "拖动预览条到任意位置，下次会显示在这里",
+                "重置位置",
+                "完成",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
+            app.locale = locale;
+            app.show_move_preview();
+            let default = window_bounds(app.pill).unwrap();
+            app.preview_anchor = Some((0.0, 0.0));
+            assert!(app.save_preview_anchor());
+            app.show_move_preview();
+            let moved = window_bounds(app.pill).unwrap();
+            let left = window_bounds(app.copy_shortcut).unwrap();
+            let right = window_bounds(app.preview_shortcut).unwrap();
+            assert_eq!((left.left, right.right), (moved.left, moved.right));
+            assert_eq!(left.top, right.top);
+            let work =
+                monitor_work_area(unsafe { MonitorFromWindow(app.pill, MONITOR_DEFAULTTONEAREST) })
+                    .unwrap();
+            assert_eq!((moved.left, left.top), (work.left, work.top));
+            let text = |hwnd| {
+                let mut units = [0; 256];
+                let count = unsafe { GetWindowTextW(hwnd, units.as_mut_ptr(), units.len() as i32) };
+                String::from_utf16_lossy(&units[..count as usize])
+            };
+            let sample = text(app.pill);
+            assert_eq!(sample.lines().next(), Some(title));
+            assert_eq!(sample.lines().count(), 3, "{sample}");
+            assert_eq!(text(app.copy_shortcut), reset);
+            assert_eq!(text(app.preview_shortcut), done);
+            assert!(app.status_until.is_none());
+
+            let click_button = |app: &mut App, hwnd| unsafe {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 0, 10);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, 10);
+                let mut action = MSG::default();
+                assert_ne!(
+                    PeekMessageW(
+                        &mut action,
+                        app.hwnd,
+                        PREVIEW_ACTION,
+                        PREVIEW_ACTION,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                assert_eq!(action.lParam, hwnd as LPARAM);
+                app.activate_preview_shortcut(action.wParam as isize);
+            };
+            let [reset_button, done_button] = [app.copy_shortcut, app.preview_shortcut];
+            click_button(&mut app, reset_button);
+            assert!(app.move_preview);
+            assert!(
+                Config::load(app.path.clone())
+                    .tray_preview_anchor()
+                    .is_none()
+            );
+            let restored = window_bounds(app.pill).unwrap();
+            assert_eq!((restored.left, restored.top), (default.left, default.top));
+            click_button(&mut app, done_button);
+            assert!(!app.move_preview);
+            assert!(
+                [app.pill, reset_button, done_button]
+                    .into_iter()
+                    .all(|hwnd| unsafe { IsWindowVisible(hwnd) } == 0)
+            );
         }
     }
 
@@ -3390,6 +3541,7 @@ mod tests {
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
+            move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
             history: History::new(directory.path().join("history")),
@@ -3542,6 +3694,7 @@ mod tests {
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
+                move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
                 history: History::new(root.join("unused")),
