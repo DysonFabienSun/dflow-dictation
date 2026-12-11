@@ -41,6 +41,9 @@ const RESTORE_ICON: u32 = WM_APP + 3;
 const PREVIEW_ACTION: u32 = WM_APP + 4;
 const PREVIEW_HOLD: u32 = WM_APP + 5;
 const RESTART_APP: u32 = WM_APP + 6;
+const PREVIEW_DRAG_START: u32 = WM_APP + 7;
+const PREVIEW_DRAG: u32 = WM_APP + 8;
+const PREVIEW_DRAG_END: u32 = WM_APP + 9;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
 const ABORT_HOLD: Duration = Duration::from_millis(750);
@@ -344,6 +347,12 @@ fn transcript_preview(text: &str, mut fits: impl FnMut(&str) -> bool) -> String 
     rows.make_contiguous().join("\r\n")
 }
 
+struct PreviewDrag {
+    pointer: POINT,
+    offset: POINT,
+    moved: bool,
+}
+
 struct App {
     locale: Locale,
     hwnd: HWND,
@@ -352,6 +361,8 @@ struct App {
     copy_shortcut: HWND,
     pill_font: Option<(i32, HFONT)>,
     preview_anchor: Option<(f64, f64)>,
+    preview_drag: Option<PreviewDrag>,
+    preview_monitor: Option<HMONITOR>,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
     history: History,
@@ -508,6 +519,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         copy_shortcut: create_preview_shortcut(pill),
         pill_font: None,
         preview_anchor: config.tray_preview_anchor(),
+        preview_drag: None,
+        preview_monitor: None,
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
         history_pending: 0,
@@ -594,6 +607,10 @@ pub fn run(mut config: Config) -> Result<(), String> {
             _ => {}
         }
         if msg.hwnd == hwnd {
+            if app.handle_preview_drag(&msg) {
+                app.sync_timer();
+                continue;
+            }
             match msg.message {
                 WM_HOTKEY
                     if app
@@ -767,6 +784,14 @@ fn place_bar(
     )
 }
 
+fn monitor_work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
+}
+
 fn line_height(dc: HDC, dpi: i32) -> i32 {
     let mut metrics = TEXTMETRICW::default();
     if unsafe { GetTextMetricsW(dc, &mut metrics) } != 0 {
@@ -790,7 +815,7 @@ fn create_pill(owner: HWND) -> HWND {
             return null_mut();
         }
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class.as_ptr(),
             null(),
             WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
@@ -818,10 +843,57 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 draw_pill(hwnd, wp as HDC);
                 0
             }
-            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_NCHITTEST => HTCLIENT as LRESULT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                1
+            }
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                if GetCapture() == hwnd {
+                    post_preview_pointer(hwnd, PREVIEW_DRAG_START, lp);
+                }
+                0
+            }
+            WM_MOUSEMOVE if GetCapture() == hwnd => {
+                post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
+                0
+            }
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
+                ReleaseCapture(); // WM_CAPTURECHANGED posts PREVIEW_DRAG_END.
+                0
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(GetWindow(hwnd, GW_OWNER), PREVIEW_DRAG_END, 0, 0);
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+fn post_preview_pointer(hwnd: HWND, message: u32, lp: LPARAM) {
+    let mut point = POINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
+    };
+    unsafe {
+        if ClientToScreen(hwnd, &mut point) != 0 {
+            PostMessageW(
+                GetWindow(hwnd, GW_OWNER),
+                message,
+                point.x as WPARAM,
+                point.y as LPARAM,
+            );
+        }
+    }
+}
+
+fn window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    (!hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut bounds) } != 0).then_some(bounds)
 }
 
 fn paint_preview_window(hwnd: HWND, draw: fn(HWND, HDC)) {
@@ -1571,9 +1643,10 @@ impl App {
         if redraw {
             self.recording_status();
         }
-        if self
-            .status_until
-            .is_some_and(|until| until <= Instant::now())
+        if !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
+            && self
+                .status_until
+                .is_some_and(|until| until <= Instant::now())
         {
             self.hide();
         }
@@ -1918,6 +1991,118 @@ impl App {
         }
     }
 
+    fn handle_preview_drag(&mut self, message: &MSG) -> bool {
+        let pointer = POINT {
+            x: message.wParam as i32,
+            y: message.lParam as i32,
+        };
+        match message.message {
+            PREVIEW_DRAG_START => self.begin_preview_drag(pointer),
+            PREVIEW_DRAG => self.drag_preview(pointer),
+            PREVIEW_DRAG_END => self.end_preview_drag(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn begin_preview_drag(&mut self, pointer: POINT) {
+        if let Some(pill) = window_bounds(self.pill) {
+            self.preview_drag = Some(PreviewDrag {
+                pointer,
+                offset: POINT {
+                    x: pointer.x - pill.left - (pill.right - pill.left) / 2,
+                    y: pointer.y - pill.bottom,
+                },
+                moved: false,
+            });
+        }
+    }
+
+    fn drag_preview(&mut self, pointer: POINT) {
+        let Some(drag) = &mut self.preview_drag else {
+            return;
+        };
+        let dpi = (unsafe { GetWindowLongPtrW(self.pill, GWLP_USERDATA) }).unsigned_abs() as u32;
+        if !drag.moved
+            && (pointer.x - drag.pointer.x).abs()
+                <= unsafe { GetSystemMetricsForDpi(SM_CXDRAG, dpi) }
+            && (pointer.y - drag.pointer.y).abs()
+                <= unsafe { GetSystemMetricsForDpi(SM_CYDRAG, dpi) }
+        {
+            return;
+        }
+        let point = POINT {
+            x: pointer.x - drag.offset.x,
+            y: pointer.y - drag.offset.y,
+        };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        let (Some(work), Some(pill)) = (monitor_work_area(monitor), window_bounds(self.pill))
+        else {
+            return;
+        };
+        if unsafe { IsWindowVisible(self.pill) } == 0 {
+            return;
+        }
+        let anchor = (
+            (f64::from(point.x - work.left) / f64::from(work.right - work.left)).clamp(0.0, 1.0),
+            (f64::from(point.y - work.top) / f64::from(work.bottom - work.top)).clamp(0.0, 1.0),
+        );
+        drag.moved = true;
+        self.preview_anchor = Some(anchor);
+        self.preview_monitor = Some(monitor);
+
+        let buttons = [self.preview_shortcut, self.copy_shortcut].map(|hwnd| {
+            (unsafe { IsWindowVisible(hwnd) } != 0)
+                .then(|| window_bounds(hwnd))
+                .flatten()
+        });
+        let button_row = buttons
+            .iter()
+            .flatten()
+            .map(|button| pill.top - button.top)
+            .max()
+            .unwrap_or(0);
+        let width = pill.right - pill.left;
+        let height = pill.bottom - pill.top;
+        let (left, top) = place_bar(work, width, height, button_row, Some(anchor), dpi as i32);
+        place_preview_window(self.pill, left, top, width, height);
+        for (hwnd, bounds) in [self.preview_shortcut, self.copy_shortcut]
+            .into_iter()
+            .zip(buttons)
+        {
+            if let Some(bounds) = bounds {
+                place_preview_window(
+                    hwnd,
+                    bounds.left + left - pill.left,
+                    bounds.top + top - pill.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                );
+            }
+        }
+    }
+
+    fn end_preview_drag(&mut self) {
+        if !self.preview_drag.take().is_some_and(|drag| drag.moved) {
+            return;
+        }
+        let expired = self
+            .status_until
+            .is_some_and(|until| until <= Instant::now());
+        if self.save_preview_anchor() && expired {
+            self.hide();
+        }
+    }
+
+    fn save_preview_anchor(&mut self) -> bool {
+        let mut config = Config::load_for(self.path.clone(), Some(self.locale));
+        if let Err(error) = config.save_preview_anchor(self.preview_anchor) {
+            self.error_notice(&error.restart_message(&config));
+            return false;
+        }
+        true
+    }
+
     fn indicator(&mut self, text: &str, badge: Option<PreviewBadge>) {
         self.indicator_with_pill_badge(text, badge, badge);
     }
@@ -1934,15 +2119,13 @@ impl App {
         let shortcut = badge.filter(|&badge| badge != PreviewBadge::Listening);
         let preview = self.recording.is_some() || shortcut.is_some();
         let target = unsafe { GetForegroundWindow() };
-        let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-            return;
-        }
-        let work = info.rcWork;
+        let work = self
+            .preview_monitor
+            .and_then(monitor_work_area)
+            .or_else(|| {
+                monitor_work_area(unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY) })
+            });
+        let Some(work) = work else { return };
         let dpi = unsafe { GetDpiForWindow(target) }.max(96) as i32;
         self.update_indicator_font(dpi);
         let width = (if preview {
@@ -2219,9 +2402,13 @@ impl App {
         self.hold = None;
         self.status_until = None;
         self.completed_preview = None;
+        self.preview_monitor = None;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
         unsafe {
+            if GetCapture() == self.pill && !self.pill.is_null() {
+                ReleaseCapture();
+            }
             ShowWindow(self.pill, SW_HIDE);
         }
     }
@@ -2715,6 +2902,8 @@ mod tests {
                 copy_shortcut: create_preview_shortcut(pill),
                 pill_font: None,
                 preview_anchor: None,
+                preview_drag: None,
+                preview_monitor: None,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
                 history: History::new(directory.path().join("history")),
@@ -2987,12 +3176,72 @@ mod tests {
     }
 
     #[test]
-    fn preview_shortcut_closes_completed_preview() {
+    fn dragging_the_preview_moves_both_buttons_and_saves_only_on_release() {
         let directory = tempfile::tempdir().unwrap();
-        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
+        app.indicator("Completed transcript.", Some(PreviewBadge::Copied));
+        let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
+        let bounds = || windows.map(|window| window_bounds(window).unwrap());
+        let before = bounds();
+        let click = |message, x, y| unsafe {
+            SendMessageW(windows[0], message, 0, (x | (y << 16)) as LPARAM);
+        };
+        let dispatch = |app: &mut App| {
+            let mut message = MSG::default();
+            while unsafe {
+                PeekMessageW(
+                    &mut message,
+                    app.hwnd,
+                    PREVIEW_DRAG_START,
+                    PREVIEW_DRAG_END,
+                    PM_REMOVE,
+                )
+            } != 0
+            {
+                assert!(app.handle_preview_drag(&message));
+            }
+        };
+        click(WM_LBUTTONDOWN, 20, 10);
+        click(WM_MOUSEMOVE, 21, 10);
+        click(WM_LBUTTONUP, 21, 10);
+        dispatch(&mut app);
+        assert!(app.preview_anchor.is_none());
+        assert!(!app.path.exists());
+
+        let (dx, dy) = (32, -40);
+        click(WM_LBUTTONDOWN, 20, 50);
+        click(WM_MOUSEMOVE, 20 + dx, 50 + dy);
+        dispatch(&mut app);
+        assert!(app.preview_anchor.is_some());
+        assert!(!app.path.exists());
+        for (before, after) in before.into_iter().zip(bounds()) {
+            assert_eq!(
+                (after.left, after.top, after.right, after.bottom),
+                (
+                    before.left + dx,
+                    before.top + dy,
+                    before.right + dx,
+                    before.bottom + dy
+                )
+            );
+        }
+
+        app.status_until = Some(Instant::now());
+        app.tick();
+        assert_ne!(unsafe { IsWindowVisible(app.pill) }, 0);
+        click(WM_LBUTTONUP, 20, 50);
+        dispatch(&mut app);
+        assert_eq!(
+            Config::load(app.path.clone()).tray_preview_anchor(),
+            app.preview_anchor
+        );
+        assert_eq!(unsafe { IsWindowVisible(app.pill) }, 0);
+    }
+
+    fn preview_test_app(directory: &Path, clipboard: Clipboard) -> App {
         let parent = create_preview_test_owner();
         let pill = create_pill(parent);
-        let mut app = App {
+        App {
             locale: Locale::English,
             hwnd: parent,
             pill,
@@ -3000,9 +3249,11 @@ mod tests {
             copy_shortcut: create_preview_shortcut(pill),
             pill_font: None,
             preview_anchor: None,
+            preview_drag: None,
+            preview_monitor: None,
             icon: NOTIFYICONDATAW::default(),
-            path: directory.path().join("config/dflow.toml"),
-            history: History::new(directory.path().join("history")),
+            path: directory.join("config/dflow.toml"),
+            history: History::new(directory.join("history")),
             history_pending: 0,
             binding: None,
             recording: None,
@@ -3016,7 +3267,14 @@ mod tests {
             copies_pending: VecDeque::new(),
             timer: false,
             foreground: null_mut(),
-        };
+        }
+    }
+
+    #[test]
+    fn preview_shortcut_closes_completed_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let mut app = preview_test_app(directory.path(), clipboard);
         let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
         for (badge, english, chinese) in [
             (PreviewBadge::Copied, "COPIED ×", "已复制 ×"),
@@ -3130,6 +3388,8 @@ mod tests {
             copy_shortcut: null_mut(),
             pill_font: None,
             preview_anchor: None,
+            preview_drag: None,
+            preview_monitor: None,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
             history: History::new(directory.path().join("history")),
@@ -3280,6 +3540,8 @@ mod tests {
                 copy_shortcut: null_mut(),
                 pill_font: None,
                 preview_anchor: None,
+                preview_drag: None,
+                preview_monitor: None,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
                 history: History::new(root.join("unused")),
