@@ -44,15 +44,19 @@ const CHECK_PROXY: i32 = 114;
 const CHECK_CHATGPT: i32 = 115;
 const NETWORK_STATUS: i32 = 116;
 const RESTART_NOW: i32 = 117;
+const END_PERIOD: i32 = 118;
 const HOTKEY_LABEL: i32 = 201;
 const DEVICE_LABEL: i32 = 202;
 const AUTH_LABEL: i32 = 203;
 const LANGUAGE_LABEL: i32 = 204;
 const RESTART_HINT: i32 = 205;
-const SETUP_TITLE: i32 = 206;
+const DICTATION_GROUP: i32 = 206;
 const CONSENT_STATUS: i32 = 207;
 const LOGIN_STATUS: i32 = 208;
 const CLEANUP_DISCLOSURE: i32 = 209;
+const GENERAL_GROUP: i32 = 210;
+const TRANSCRIPT_GROUP: i32 = 211;
+const CONNECTION_GROUP: i32 = 212;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "DFlow";
 const LEGACY_RUN_NAME: &str = "DFlow Tray";
@@ -287,7 +291,14 @@ impl Dialog {
             ),
             (RESTART_HINT, ""),
             (RESTART_NOW, locale.text("Restart now", "立即重启")),
-            (SETUP_TITLE, locale.text("Dictation setup", "听写设置")),
+            (GENERAL_GROUP, locale.text("General", "常规")),
+            (DICTATION_GROUP, locale.text("Dictation", "听写")),
+            (TRANSCRIPT_GROUP, locale.text("Transcript", "听写结果")),
+            (CONNECTION_GROUP, locale.text("Connection", "网络与登录")),
+            (
+                END_PERIOD,
+                locale.text("Add a period at the end", "在听写结果末尾添加句号"),
+            ),
             (
                 CLEANUP,
                 locale.text("Clean up after dictation", "听写后自动 AI 润色"),
@@ -323,6 +334,7 @@ impl Dialog {
         label_network_buttons(hwnd, locale);
         self.refresh_network(hwnd);
         check(hwnd, CLEANUP, settings.cleanup);
+        check(hwnd, END_PERIOD, settings.end_period);
         check(
             hwnd,
             STARTUP,
@@ -620,6 +632,7 @@ impl Dialog {
         if settings.cloud_dictation == Some(true) {
             settings.cleanup = checked(hwnd, CLEANUP);
         }
+        settings.end_period = checked(hwnd, END_PERIOD);
 
         let previous = self.binding;
         let next = if previous.is_some_and(|binding| binding.hotkey == hotkey) {
@@ -1320,6 +1333,16 @@ mod tests {
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
         assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动时显示提示");
+        assert_eq!(get(hwnd, END_PERIOD), "在听写结果末尾添加句号");
+        assert!(!checked(hwnd, END_PERIOD));
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetDlgItem(
+                    hwnd, END_PERIOD,
+                ))
+            },
+            0
+        );
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert_eq!(
             unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_GETCURSEL, 0, 0) },
@@ -1350,12 +1373,17 @@ mod tests {
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert!(!restart_shown());
         select_language(1);
+        unsafe { SendDlgItemMessageW(hwnd, END_PERIOD, BM_CLICK, 0, 0) };
+        assert!(checked(hwnd, END_PERIOD));
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
+        assert!(dialog.config.settings.end_period);
         dialog.populate(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "Interface language");
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
+        assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
+        assert!(checked(hwnd, END_PERIOD));
         unsafe { DestroyWindow(hwnd) };
     }
 }
