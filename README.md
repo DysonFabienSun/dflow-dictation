@@ -71,6 +71,8 @@ Paste the transcript into any app with **Ctrl+V**. To start another recording wh
 
 DFlow saves completed transcripts as Markdown files in `history/` beside `config/`. If dictation fails after producing some text, DFlow copies and saves that partial transcript. Cancelling a recording saves any text already shown in the preview to history.
 
+Drag the preview to move it, or choose **Move preview** from the tray menu to place it using a sample with a **RESET POSITION** button that restores the default.
+
 Look for the dark-red microphone icon in the Windows notification area. If the preview stops appearing, right-click the icon and choose **Restart DFlow**. Restarting discards any recording in progress.
 
 ### DFlow Notes (`dflow-notes.exe`)
