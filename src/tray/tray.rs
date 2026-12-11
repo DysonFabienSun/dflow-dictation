@@ -362,6 +362,12 @@ struct PreviewDrag {
     moved: bool,
 }
 
+struct PreviewContent {
+    text: String,
+    badge: Option<PreviewBadge>,
+    pill_badge: Option<PreviewBadge>,
+}
+
 struct App {
     locale: Locale,
     hwnd: HWND,
@@ -372,6 +378,7 @@ struct App {
     preview_anchor: Option<(f64, f64)>,
     preview_drag: Option<PreviewDrag>,
     preview_monitor: Option<HMONITOR>,
+    preview_content: Option<PreviewContent>,
     move_preview: bool,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
@@ -531,6 +538,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         preview_anchor: config.tray_preview_anchor(),
         preview_drag: None,
         preview_monitor: None,
+        preview_content: None,
         move_preview: false,
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
@@ -2086,6 +2094,7 @@ impl App {
             y: pointer.y - drag.offset.y,
         };
         let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        let previous_monitor = unsafe { MonitorFromWindow(self.pill, MONITOR_DEFAULTTONEAREST) };
         let (Some(work), Some(pill)) = (monitor_work_area(monitor), window_bounds(self.pill))
         else {
             return;
@@ -2112,7 +2121,7 @@ impl App {
             .map(|button| pill.top - button.top)
             .max()
             .unwrap_or(0);
-        let width = pill.right - pill.left;
+        let width = (pill.right - pill.left).min(work.right - work.left);
         let height = pill.bottom - pill.top;
         let (left, top) = place_bar(work, width, height, button_row, Some(anchor), dpi as i32);
         place_preview_window(self.pill, left, top, width, height);
@@ -2129,6 +2138,13 @@ impl App {
                     bounds.bottom - bounds.top,
                 );
             }
+        }
+        // The move updates the pill HWND's DPI. Reflow only when entering another monitor.
+        if monitor != previous_monitor
+            && let Some(content) = self.preview_content.take()
+        {
+            self.render_indicator(&content);
+            self.preview_content = Some(content);
         }
     }
 
@@ -2163,15 +2179,31 @@ impl App {
         badge: Option<PreviewBadge>,
         pill_badge: Option<PreviewBadge>,
     ) {
-        if self.pill.is_null() {
-            return;
-        }
         if badge != Some(PreviewBadge::MoveDone)
             && std::mem::take(&mut self.move_preview)
             && !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
         {
             self.preview_monitor = None;
         }
+        let content = PreviewContent {
+            text: text.to_owned(),
+            badge,
+            pill_badge,
+        };
+        self.render_indicator(&content);
+        self.preview_content = Some(content);
+    }
+
+    fn render_indicator(&mut self, content: &PreviewContent) {
+        if self.pill.is_null() {
+            return;
+        }
+        let PreviewContent {
+            ref text,
+            badge,
+            pill_badge,
+        } = *content;
+        let text = text.as_str();
         let shortcut = badge.filter(|&badge| badge != PreviewBadge::Listening);
         let preview = self.recording.is_some() || shortcut.is_some();
         let target = unsafe { GetForegroundWindow() };
@@ -2182,7 +2214,12 @@ impl App {
                 monitor_work_area(unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY) })
             });
         let Some(work) = work else { return };
-        let dpi = unsafe { GetDpiForWindow(target) }.max(96) as i32;
+        let dpi_target = if self.preview_monitor.is_some() {
+            self.pill
+        } else {
+            target
+        };
+        let dpi = unsafe { GetDpiForWindow(dpi_target) }.max(96) as i32;
         self.update_indicator_font(dpi);
         let width = (if preview {
             560
@@ -2469,6 +2506,7 @@ impl App {
         self.status_until = None;
         self.completed_preview = None;
         self.preview_monitor = None;
+        self.preview_content = None;
         self.move_preview = false;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
@@ -2971,6 +3009,7 @@ mod tests {
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
+                preview_content: None,
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
@@ -3319,6 +3358,7 @@ mod tests {
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
+            preview_content: None,
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.join("config/dflow.toml"),
@@ -3541,6 +3581,7 @@ mod tests {
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
+            preview_content: None,
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
@@ -3694,6 +3735,7 @@ mod tests {
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
+                preview_content: None,
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
