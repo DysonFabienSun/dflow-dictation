@@ -1535,7 +1535,7 @@ impl App {
         self.indicator(
             self.locale.text(
                 "Drag this preview anywhere. It will appear here next time.\nThis is how your words will look while you dictate. The preview grows to three lines and keeps the newest words in view.",
-                "拖动预览条到任意位置，下次会显示在这里\n听写时，文字会这样实时显示在预览条中。预览条最多显示三行，并始终显示最新的内容。",
+                "拖动预览条到任意位置，下次会显示在这里\n听写时，文字会这样实时显示在预览条中，\n最多三行，始终显示最新内容。",
             ),
             Some(PreviewBadge::MoveDone),
         );
@@ -2241,8 +2241,12 @@ impl App {
                     && let Some((title, instructions)) = text.split_once('\n')
                 {
                     let (title, line_height) = self.fit_preview(title, content_width, dpi);
-                    let (instructions, _) = self.fit_preview(instructions, content_width, dpi);
                     let wrapped = if badge == Some(PreviewBadge::MoveDone) {
+                        let instructions = instructions
+                            .lines()
+                            .map(|line| self.fit_preview(line, content_width, dpi).0)
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
                         let remaining = PREVIEW_LINES.saturating_sub(title.lines().count());
                         let skip = instructions.lines().count().saturating_sub(remaining);
                         title
@@ -2251,6 +2255,7 @@ impl App {
                             .collect::<Vec<_>>()
                             .join("\r\n")
                     } else {
+                        let (instructions, _) = self.fit_preview(instructions, content_width, dpi);
                         format!("{title}\r\n{instructions}")
                     };
                     (wrapped, line_height)
