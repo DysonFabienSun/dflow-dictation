@@ -54,7 +54,9 @@ jobs:
           $changelog = ($lines -join "`n").TrimEnd("`r", "`n")
           if ([string]::IsNullOrWhiteSpace($changelog)) { throw 'The changelog is empty.' }
           $quickStart = Get-Content -LiteralPath '.github/release-quickstart.md' -Raw -ErrorAction Stop
-          $sections = @($changelog)
+          $repositoryUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $downloads = & ./.github/release-download-links.ps1 -Tag $env:RELEASE_TAG -RepositoryUrl $repositoryUrl
+          $sections = @($downloads, $changelog)
           if ($env:RELEASE_TAG -cnotin @('v0.3.0', 'v0.3.1')) {
             $sourceUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tagCommit"
             $sections += & ./.github/release-doc-links.ps1 -Tag $env:RELEASE_TAG -SourceUrl $sourceUrl
