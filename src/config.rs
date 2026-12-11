@@ -18,6 +18,7 @@ pub struct Settings {
     pub auth_path: Option<PathBuf>,
     pub cloud_dictation: Option<bool>,
     pub cleanup: bool,
+    pub end_period: bool,
     pub proxy: ProxySettings,
 }
 
@@ -44,6 +45,7 @@ impl Default for Settings {
             auth_path: None,
             cloud_dictation: None,
             cleanup: false,
+            end_period: false,
             proxy: ProxySettings::default(),
         }
     }
@@ -357,6 +359,7 @@ impl Config {
             table.remove("cloud_dictation");
         }
         document["transcription"]["cleanup"] = value(settings.cleanup);
+        document["transcription"]["end_period"] = value(settings.end_period);
         document["proxy"]["url"] = value(settings.proxy.url.as_str());
         document["proxy"]["enabled"] = value(settings.proxy.enabled);
 
@@ -465,6 +468,7 @@ fn parse_settings(
         auth_path: string(transcription, "codex_auth_path", locale)?.map(PathBuf::from),
         cloud_dictation: boolean(transcription, "cloud_dictation", locale)?,
         cleanup: boolean(transcription, "cleanup", locale)?.unwrap_or(false),
+        end_period: boolean(transcription, "end_period", locale)?.unwrap_or(false),
         proxy: ProxySettings {
             url: parse_proxy_url(
                 string(proxy, "url", locale)?.unwrap_or(DEFAULT_PROXY),
@@ -679,6 +683,31 @@ mod tests {
             Config::load(separate).tray_hotkey().unwrap(),
             Hotkey::default()
         );
+    }
+
+    #[test]
+    fn end_period_defaults_off_and_preserves_other_settings_on_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        fs::write(&path, "[transcription]\ncleanup = true\nextra = 7\n").unwrap();
+        let mut config = Config::load(path.clone());
+        assert!(!config.settings.end_period);
+        let mut settings = config.settings.clone();
+        settings.end_period = true;
+        config.save(settings).unwrap();
+        let reloaded = Config::load(path.clone());
+        assert!(reloaded.settings.end_period);
+        assert!(reloaded.settings.cleanup);
+        assert!(fs::read_to_string(&path).unwrap().contains("extra = 7"));
+
+        for key in ["cleanup", "end_period"] {
+            let invalid = format!("[transcription]\n{key} = \"oops\"\n");
+            fs::write(&path, &invalid).unwrap();
+            let config = Config::load_for(path.clone(), Some(Locale::English));
+            assert!(config.error.unwrap().contains(key));
+            assert!(!config.settings.end_period);
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 
     #[test]
