@@ -39,6 +39,7 @@ const OPEN_MENU: u32 = WM_APP + 2;
 const RESTORE_ICON: u32 = WM_APP + 3;
 const RESTART_APP: u32 = WM_APP + 6;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const TRANSCRIPTION_STALL: Duration = Duration::from_secs(5);
 const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
 const TICK_MS: u32 = 30;
 const TIMER: usize = 1;
@@ -73,6 +74,20 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Recording,
+    Transcribing(Instant),
+    Stalled,
+    Cleaning,
+}
+
+impl Phase {
+    fn transcribing(self) -> bool {
+        matches!(self, Self::Transcribing(_) | Self::Stalled)
+    }
+}
+
 struct Recording {
     session: Session,
     started_at: Instant,
@@ -80,8 +95,7 @@ struct Recording {
     listening: bool,
     quiet: bool,
     reconnecting: bool,
-    finishing: bool,
-    cleaning: bool,
+    phase: Phase,
     end_period: bool,
     cleanup: bool,
     cleanup_error: Option<String>,
@@ -109,7 +123,12 @@ enum CopyOrigin {
 
 impl Recording {
     fn update_cancel_window(&mut self, now: Instant) -> bool {
-        if !self.finishing
+        if matches!(self.phase, Phase::Transcribing(last) if now.saturating_duration_since(last) >= TRANSCRIPTION_STALL)
+        {
+            self.phase = Phase::Stalled;
+            return true;
+        }
+        if self.phase == Phase::Recording
             && !self.can_stop
             && (self.previewing()
                 || now.saturating_duration_since(self.started_at) >= CANCEL_WINDOW)
@@ -125,7 +144,7 @@ impl Recording {
             return false;
         }
         self.can_stop = true;
-        self.finishing = true;
+        self.phase = Phase::Transcribing(Instant::now());
         self.session.stop();
         true
     }
@@ -135,25 +154,22 @@ impl Recording {
     }
 
     fn preview_badge(&self) -> PreviewBadge {
-        if self.cleaning {
-            PreviewBadge::SkipCleanup
-        } else if self.finishing {
-            PreviewBadge::Transcribing
-        } else if self.can_stop {
-            PreviewBadge::Stop
-        } else {
-            PreviewBadge::Cancel
+        match self.phase {
+            Phase::Cleaning => PreviewBadge::SkipCleanup,
+            Phase::Transcribing(_) => PreviewBadge::Transcribing,
+            Phase::Recording if self.can_stop => PreviewBadge::Stop,
+            Phase::Recording | Phase::Stalled => PreviewBadge::Cancel,
         }
     }
 
     fn status(&self, locale: Locale) -> String {
         if self.previewing() {
-            if self.finishing && !self.cleaning && self.end_period && !self.cleanup {
+            if self.phase.transcribing() && self.end_period && !self.cleanup {
                 return end_with_period(&self.transcript);
             }
             return self.transcript.clone();
         }
-        if self.reconnecting && !self.finishing {
+        if self.reconnecting && self.phase == Phase::Recording {
             return locale
                 .text(
                     "Reconnecting… · Recording continues",
@@ -161,7 +177,7 @@ impl Recording {
                 )
                 .into();
         }
-        let activity = if self.finishing {
+        let activity = if self.phase != Phase::Recording {
             locale.text("Transcribing…", "正在转写…")
         } else if self.quiet {
             locale.text(
@@ -178,7 +194,7 @@ impl Recording {
                 "{activity} · {}",
                 locale.text("Press again to discard", "再按一次将丢弃录音")
             )
-        } else if !self.finishing && self.listening && !self.quiet {
+        } else if self.phase == Phase::Recording && self.listening && !self.quiet {
             locale
                 .text(
                     "Listening… · Waiting for transcript",
@@ -607,7 +623,11 @@ impl App {
             self.toggle(now);
             return;
         };
-        if recording.cleaning {
+        if recording.phase == Phase::Stalled {
+            self.cancel_recording();
+            return;
+        }
+        if recording.phase == Phase::Cleaning {
             self.finish_recording(None);
             return;
         }
@@ -633,7 +653,12 @@ impl App {
     }
 
     fn begin_hold(&mut self, input: HoldInput, now: Instant) {
-        if self.hold.is_none() && self.recording.as_ref().is_some_and(|r| !r.finishing) {
+        if self.hold.is_none()
+            && self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.phase == Phase::Recording)
+        {
             self.hold = Some(DictationHold {
                 started_at: now,
                 input,
@@ -681,7 +706,7 @@ impl App {
 
     fn toggle(&mut self, at: Instant) {
         if let Some(recording) = self.recording.as_mut() {
-            if !recording.finishing {
+            if recording.phase == Phase::Recording {
                 if recording.finish_requested(at) {
                     self.recording_status();
                 } else {
@@ -698,8 +723,7 @@ impl App {
                 listening: false,
                 quiet: false,
                 reconnecting: false,
-                finishing: false,
-                cleaning: false,
+                phase: Phase::Recording,
                 end_period: false,
                 cleanup: false,
                 cleanup_error: None,
@@ -762,11 +786,20 @@ impl App {
             self.copy_last_transcript(CopyOrigin::Manual);
             return;
         }
+        if action == PreviewBadge::Cancel as isize
+            && self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.phase == Phase::Stalled)
+        {
+            self.cancel_recording();
+            return;
+        }
         if action == PreviewBadge::SkipCleanup as isize {
             if self
                 .recording
                 .as_ref()
-                .is_some_and(|recording| recording.cleaning)
+                .is_some_and(|recording| recording.phase == Phase::Cleaning)
             {
                 self.finish_recording(None);
             }
@@ -795,7 +828,7 @@ impl App {
         if self
             .recording
             .as_ref()
-            .is_some_and(|recording| !recording.finishing)
+            .is_some_and(|recording| recording.phase == Phase::Recording)
         {
             if let Some(hold) = self.hold {
                 if matches!(hold.input, HoldInput::Button) {
@@ -838,34 +871,38 @@ impl App {
                     recording.end_period = end_period;
                     recording.cleanup = cleanup;
                 }
-                Ok(Update::Live) if !recording.finishing => {
+                Ok(Update::Live) if recording.phase == Phase::Recording => {
                     recording.listening = true;
                     redraw = true;
                 }
-                Ok(Update::QuietInput(quiet)) if !recording.finishing => {
+                Ok(Update::QuietInput(quiet)) if recording.phase == Phase::Recording => {
                     recording.quiet = quiet;
                     redraw = true;
                 }
-                Ok(Update::Reconnecting(active)) if !recording.finishing => {
+                Ok(Update::Reconnecting(active)) if recording.phase == Phase::Recording => {
                     recording.reconnecting = active;
                     redraw = true;
                 }
                 Ok(Update::Finishing) => {
                     self.hold = None;
-                    recording.finishing = true;
+                    if recording.phase == Phase::Recording {
+                        recording.phase = Phase::Transcribing(now);
+                    }
                     redraw = true;
                 }
                 Ok(Update::Live | Update::QuietInput(_) | Update::Reconnecting(_)) => {}
                 Ok(Update::Transcript(text)) => {
                     if recording.transcript != text {
+                        if recording.phase.transcribing() {
+                            recording.phase = Phase::Transcribing(now);
+                        }
                         recording.transcript = text;
                         redraw = true;
                     }
                 }
                 Ok(Update::Cleaning) => {
                     self.hold = None;
-                    recording.cleaning = true;
-                    recording.finishing = true;
+                    recording.phase = Phase::Cleaning;
                     if !recording.transcript.trim().is_empty()
                         && self.clipboard.copy(&recording.transcript, None)
                     {
@@ -978,7 +1015,9 @@ impl App {
         drop(recording.session);
         let transcript = cleaned.unwrap_or_else(|| {
             if recording.end_period
-                && (!recording.cleanup || recording.cleaning || recording.cleanup_error.is_some())
+                && (!recording.cleanup
+                    || recording.phase == Phase::Cleaning
+                    || recording.cleanup_error.is_some())
             {
                 end_with_period(&recording.transcript)
             } else {
@@ -1131,7 +1170,7 @@ impl App {
                 if self
                     .recording
                     .as_ref()
-                    .is_some_and(|recording| recording.cleaning)
+                    .is_some_and(|recording| recording.phase == Phase::Cleaning)
                 {
                     self.locale.text("Skip cleanup", "跳过润色环节")
                 } else {
@@ -1215,7 +1254,7 @@ impl App {
                 if self
                     .recording
                     .as_ref()
-                    .is_some_and(|recording| recording.cleaning) =>
+                    .is_some_and(|recording| recording.phase == Phase::Cleaning) =>
             {
                 self.finish_recording(None)
             }
@@ -1650,9 +1689,12 @@ impl App {
             };
             let pill_badge = if badge == PreviewBadge::Holding {
                 Some(badge)
-            } else if recording.reconnecting && !recording.finishing {
+            } else if recording.reconnecting && recording.phase == Phase::Recording {
                 Some(PreviewBadge::Reconnecting)
-            } else if recording.listening || recording.finishing || recording.previewing() {
+            } else if recording.listening
+                || recording.phase != Phase::Recording
+                || recording.previewing()
+            {
                 Some(badge)
             } else {
                 None
@@ -2091,8 +2133,7 @@ mod tests {
                 listening: false,
                 quiet: false,
                 reconnecting: false,
-                finishing: false,
-                cleaning: false,
+                phase: Phase::Recording,
                 end_period: false,
                 cleanup: false,
                 cleanup_error: None,
@@ -2511,6 +2552,62 @@ mod tests {
     }
 
     #[test]
+    fn stalled_transcription_can_be_cancelled_until_text_changes() {
+        for hotkey in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (clipboard, writes, _feedback) = Clipboard::test_sink();
+            let mut app = preview_test_app(directory.path(), clipboard);
+            let (session, send) = Session::test_channel();
+            let last = Instant::now() - TRANSCRIPTION_STALL;
+            app.recording = Some(Recording {
+                session,
+                started_at: last,
+                can_stop: true,
+                listening: true,
+                quiet: false,
+                reconnecting: false,
+                phase: Phase::Transcribing(last),
+                end_period: false,
+                cleanup: false,
+                cleanup_error: None,
+                transcript: String::new(),
+            });
+            let recording = app.recording.as_mut().unwrap();
+            assert!(!recording.update_cancel_window(last + Duration::from_millis(4999)));
+            send.send(Update::Finishing).unwrap();
+            app.tick();
+            assert_eq!(
+                app.recording.as_ref().unwrap().preview_badge(),
+                PreviewBadge::Cancel
+            );
+
+            send.send(Update::Transcript("Partial text".into()))
+                .unwrap();
+            app.tick();
+            app.activate_preview_shortcut(PreviewBadge::Cancel as isize);
+            let recording = app.recording.as_mut().unwrap();
+            assert_eq!(recording.preview_badge(), PreviewBadge::Transcribing);
+            recording.phase = Phase::Transcribing(last);
+            send.send(Update::Transcript("Partial text".into()))
+                .unwrap();
+            app.tick();
+            assert_eq!(
+                unsafe { GetWindowLongPtrW(app.preview_shortcut, GWLP_USERDATA) },
+                PreviewBadge::Cancel as isize
+            );
+            if hotkey {
+                app.dictation_key_pressed();
+            } else {
+                app.activate_preview_shortcut(PreviewBadge::Cancel as isize);
+            }
+            assert!(app.recording.is_none());
+            assert!(send.send(Update::Done).is_err());
+            assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
+            assert_eq!(app.history_pending, 1);
+        }
+    }
+
+    #[test]
     fn dictation_aborts_early_and_copies_the_final_revision_once() {
         let (session, send) = Session::test_channel();
         let now = Instant::now();
@@ -2521,8 +2618,7 @@ mod tests {
             listening: false,
             quiet: false,
             reconnecting: false,
-            finishing: false,
-            cleaning: false,
+            phase: Phase::Recording,
             end_period: false,
             cleanup: false,
             cleanup_error: None,
@@ -2536,7 +2632,7 @@ mod tests {
         let early = now + CANCEL_WINDOW - Duration::from_millis(1);
         assert!(!recording.update_cancel_window(early));
         assert!(!recording.finish_requested(early));
-        assert!(!recording.finishing);
+        assert!(recording.phase == Phase::Recording);
         recording.listening = true;
         recording.transcript = "Meet Wednesday.".into();
         assert!(recording.previewing());
@@ -2608,7 +2704,7 @@ mod tests {
         let press = Instant::now();
         app.recording.as_mut().unwrap().started_at = press - (early - now);
         app.begin_hold(HoldInput::Button, press);
-        assert!(!app.recording.as_ref().unwrap().finishing);
+        assert!(app.recording.as_ref().unwrap().phase == Phase::Recording);
         app.activate_preview_shortcut(PreviewBadge::Holding as isize);
         assert_eq!(
             app.recording.as_ref().unwrap().preview_badge(),
@@ -2671,8 +2767,7 @@ mod tests {
             listening: true,
             quiet: false,
             reconnecting: false,
-            finishing: false,
-            cleaning: false,
+            phase: Phase::Recording,
             end_period: false,
             cleanup: false,
             cleanup_error: None,
@@ -2805,8 +2900,7 @@ mod tests {
                     listening: true,
                     quiet: false,
                     reconnecting: false,
-                    finishing: false,
-                    cleaning: false,
+                    phase: Phase::Recording,
                     end_period: false,
                     cleanup: false,
                     cleanup_error: None,
