@@ -13,7 +13,7 @@ use std::{
     io::Cursor,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
@@ -34,8 +34,39 @@ pub struct InputDevice {
     pub label: String,
 }
 
+// CPAL 0.17 caches its WASAPI enumerator process-wide, but its COM apartment
+// belongs to the first calling thread. Keep that thread alive across sessions
+// and Settings refreshes. Only discovery and stream setup run here.
+fn with_audio_host<T: Send + 'static>(
+    locale: Locale,
+    operation: impl FnOnce(&cpal::Host) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    type Job = Box<dyn FnOnce(&cpal::Host) + Send>;
+    static JOBS: LazyLock<Sender<Job>> = LazyLock::new(|| {
+        let (send, jobs) = mpsc::channel::<Job>();
+        thread::spawn(move || {
+            let host = cpal::default_host();
+            for job in jobs {
+                job(&host);
+            }
+        });
+        send
+    });
+
+    let unavailable = locale.text("Could not list microphone inputs.", "无法获取麦克风列表");
+    let (reply, result) = mpsc::channel();
+    JOBS.send(Box::new(move |host| {
+        let _ = reply.send(operation(host));
+    }))
+    .map_err(|_| unavailable)?;
+    result.recv().map_err(|_| unavailable)?
+}
+
 pub fn devices(locale: Locale) -> Result<Vec<InputDevice>, String> {
-    let host = cpal::default_host();
+    with_audio_host(locale, move |host| list_devices(host, locale))
+}
+
+fn list_devices(host: &cpal::Host, locale: Locale) -> Result<Vec<InputDevice>, String> {
     let mut devices: Vec<_> = host
         .input_devices()
         .map_err(|_| {
@@ -160,40 +191,13 @@ fn record(
         return Ok(());
     }
     login_status(&settings, locale)?;
-    let host = cpal::default_host();
-    let device = match settings.device.as_deref() {
-        None => host.default_input_device().ok_or(locale.text(
-            "No default microphone. Choose one in Settings.",
-            "没有默认麦克风，请在设置中选择",
-        ))?,
-        Some(id) => {
-            let id = id.parse().map_err(|_| {
-                locale.text(
-                    "Invalid saved microphone ID. Choose one in Settings.",
-                    "保存的麦克风 ID 无效，请在设置中重新选择",
-                )
-            })?;
-            host.device_by_id(&id).ok_or(locale.text(
-                "The saved microphone is unavailable. Choose one in Settings.",
-                "所选麦克风不可用，请在设置中重新选择",
-            ))?
-        }
-    };
-    let supported = device.default_input_config().map_err(|_| {
-        locale.text("Could not open the selected microphone. Check microphone access or choose another in Settings.", "无法打开所选麦克风，请检查麦克风权限或在设置中选择其他设备")
-    })?;
-    let format = supported.sample_format();
-    let config = supported.config();
     let (samples_tx, samples_rx) = mpsc::sync_channel(48);
     let stream_failed = Arc::new(AtomicBool::new(false));
-    let stream = microphone(
-        &device,
-        &config,
-        format,
-        samples_tx,
-        Arc::clone(&stream_failed),
-        locale,
-    )?;
+    let failed = Arc::clone(&stream_failed);
+    let device_id = settings.device.clone();
+    let (stream, sample_rate) = with_audio_host(locale, move |host| {
+        open_microphone(host, device_id.as_deref(), samples_tx, failed, locale)
+    })?;
 
     if state.load(Ordering::Acquire) != RECORDING {
         send_update(state, updates, Update::Done);
@@ -219,7 +223,7 @@ fn record(
             send_update(&update_state, &stream_updates, update);
         },
     );
-    let mut pcm = PcmFrames::new(config.sample_rate);
+    let mut pcm = PcmFrames::new(sample_rate);
     let mut monitor = InputMonitor::new(Instant::now());
     let mut capture_error = None;
     while state.load(Ordering::Acquire) == RECORDING && !recording.is_finished() {
@@ -445,6 +449,40 @@ fn request_transcript<'a>(
     result.map(|text| Some(clean_text(&text)))
 }
 
+fn open_microphone(
+    host: &cpal::Host,
+    device_id: Option<&str>,
+    samples: SyncSender<Vec<f32>>,
+    failed: Arc<AtomicBool>,
+    locale: Locale,
+) -> Result<(Stream, u32), String> {
+    let device = match device_id {
+        None => host.default_input_device().ok_or(locale.text(
+            "No default microphone. Choose one in Settings.",
+            "没有默认麦克风，请在设置中选择",
+        ))?,
+        Some(id) => {
+            let id = id.parse().map_err(|_| {
+                locale.text(
+                    "Invalid saved microphone ID. Choose one in Settings.",
+                    "保存的麦克风 ID 无效，请在设置中重新选择",
+                )
+            })?;
+            host.device_by_id(&id).ok_or(locale.text(
+                "The saved microphone is unavailable. Choose one in Settings.",
+                "所选麦克风不可用，请在设置中重新选择",
+            ))?
+        }
+    };
+    let supported = device.default_input_config().map_err(|_| {
+        locale.text("Could not open the selected microphone. Check microphone access or choose another in Settings.", "无法打开所选麦克风，请检查麦克风权限或在设置中选择其他设备")
+    })?;
+    let format = supported.sample_format();
+    let config = supported.config();
+    let stream = microphone(&device, &config, format, samples, failed, locale)?;
+    Ok((stream, config.sample_rate))
+}
+
 fn microphone(
     device: &Device,
     config: &StreamConfig,
@@ -612,6 +650,26 @@ fn wav(samples: impl IntoIterator<Item = i16>) -> Result<Vec<u8>, hound::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_microphone_lookups_outlive_the_calling_threads() {
+        let lookup = || {
+            thread::spawn(|| {
+                with_audio_host(Locale::English, |host| {
+                    // Query only, even when a microphone is connected.
+                    let _ = host.default_input_device();
+                    Ok(thread::current().id())
+                })
+                .unwrap()
+            })
+            .join()
+            .unwrap()
+        };
+        let first = lookup();
+        let _ = devices(Locale::English);
+        assert_eq!(first, lookup());
+    }
 
     #[test]
     fn recording_checks_consent_before_opening_the_login_file() {
