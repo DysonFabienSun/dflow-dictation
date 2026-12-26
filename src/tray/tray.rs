@@ -84,6 +84,11 @@ enum Phase {
 }
 
 impl Phase {
+    /// Holding the shortcut or preview button cancels in these phases.
+    fn holdable(self) -> bool {
+        matches!(self, Self::Recording | Self::Stalled)
+    }
+
     fn transcribing(self) -> bool {
         matches!(self, Self::Transcribing(_) | Self::Stalled)
     }
@@ -159,7 +164,8 @@ impl Recording {
             Phase::Cleaning => PreviewBadge::SkipCleanup,
             Phase::Transcribing(_) => PreviewBadge::Transcribing,
             Phase::Recording if self.can_stop => PreviewBadge::Stop,
-            Phase::Recording | Phase::Stalled => PreviewBadge::Cancel,
+            Phase::Recording => PreviewBadge::Cancel,
+            Phase::Stalled => PreviewBadge::HoldCancel,
         }
     }
 
@@ -625,10 +631,6 @@ impl App {
             self.toggle(now);
             return;
         };
-        if recording.phase == Phase::Stalled {
-            self.cancel_recording("shortcut while stalled");
-            return;
-        }
         if recording.phase == Phase::Cleaning {
             self.finish_recording(None);
             return;
@@ -655,12 +657,7 @@ impl App {
     }
 
     fn begin_hold(&mut self, input: HoldInput, now: Instant) {
-        if self.hold.is_none()
-            && self
-                .recording
-                .as_ref()
-                .is_some_and(|r| r.phase == Phase::Recording)
-        {
+        if self.hold.is_none() && self.recording.as_ref().is_some_and(|r| r.phase.holdable()) {
             self.hold = Some(DictationHold {
                 started_at: now,
                 input,
@@ -674,7 +671,9 @@ impl App {
         if now.saturating_duration_since(hold.started_at) >= ABORT_HOLD {
             self.cancel_recording("held to cancel");
         } else {
+            // A tap does nothing once the transcription has stalled.
             self.toggle(hold.started_at);
+            self.recording_status();
         }
     }
 
@@ -788,15 +787,6 @@ impl App {
             self.copy_last_transcript(CopyOrigin::Manual);
             return;
         }
-        if action == PreviewBadge::Cancel as isize
-            && self
-                .recording
-                .as_ref()
-                .is_some_and(|r| r.phase == Phase::Stalled)
-        {
-            self.cancel_recording("preview button while stalled");
-            return;
-        }
         if action == PreviewBadge::SkipCleanup as isize {
             if self
                 .recording
@@ -830,7 +820,7 @@ impl App {
         if self
             .recording
             .as_ref()
-            .is_some_and(|recording| recording.phase == Phase::Recording)
+            .is_some_and(|recording| recording.phase.holdable())
         {
             if let Some(hold) = self.hold {
                 if matches!(hold.input, HoldInput::Button) {
@@ -897,6 +887,7 @@ impl App {
                 Ok(Update::Transcript(text)) => {
                     if recording.transcript != text {
                         if recording.phase.transcribing() {
+                            self.hold = None;
                             recording.phase = Phase::Transcribing(now);
                         }
                         recording.transcript = text;
@@ -2581,13 +2572,13 @@ mod tests {
             app.tick();
             assert_eq!(
                 app.recording.as_ref().unwrap().preview_badge(),
-                PreviewBadge::Cancel
+                PreviewBadge::HoldCancel
             );
 
             send.send(Update::Transcript("Partial text".into()))
                 .unwrap();
             app.tick();
-            app.activate_preview_shortcut(PreviewBadge::Cancel as isize);
+            app.activate_preview_shortcut(PreviewBadge::HoldCancel as isize);
             let recording = app.recording.as_mut().unwrap();
             assert_eq!(recording.preview_badge(), PreviewBadge::Transcribing);
             recording.phase = Phase::Transcribing(last);
@@ -2596,13 +2587,22 @@ mod tests {
             app.tick();
             assert_eq!(
                 unsafe { GetWindowLongPtrW(app.preview_shortcut, GWLP_USERDATA) },
-                PreviewBadge::Cancel as isize
+                PreviewBadge::HoldCancel as isize
             );
-            if hotkey {
-                app.dictation_key_pressed();
+            let (tap, hold) = if hotkey {
+                let input = || HoldInput::Hotkey(Hotkey::default().key);
+                (input(), input())
             } else {
-                app.activate_preview_shortcut(PreviewBadge::Cancel as isize);
-            }
+                (HoldInput::Button, HoldInput::Button)
+            };
+            let pressed = Instant::now();
+            app.begin_hold(tap, pressed);
+            let released = app.hold.unwrap();
+            app.finish_hold(released, pressed + ABORT_HOLD - Duration::from_millis(1));
+            assert!(app.recording.as_ref().unwrap().phase == Phase::Stalled);
+            app.begin_hold(hold, pressed);
+            let held = app.hold.unwrap();
+            app.finish_hold(held, pressed + ABORT_HOLD);
             assert!(app.recording.is_none());
             assert!(send.send(Update::Done).is_err());
             assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));

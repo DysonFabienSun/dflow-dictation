@@ -59,11 +59,12 @@ pub(super) enum PreviewBadge {
     ErrorDismiss,
     MoveDone,
     MoveReset,
+    HoldCancel,
 }
 
 impl PreviewBadge {
     pub(super) fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 15] = [
+        const BADGES: [PreviewBadge; 16] = [
             PreviewBadge::Cancel,
             PreviewBadge::Stop,
             PreviewBadge::SkipCleanup,
@@ -79,6 +80,7 @@ impl PreviewBadge {
             PreviewBadge::ErrorDismiss,
             PreviewBadge::MoveDone,
             PreviewBadge::MoveReset,
+            PreviewBadge::HoldCancel,
         ];
         BADGES.get(id as usize).copied()
     }
@@ -101,12 +103,15 @@ impl PreviewBadge {
                 | Self::Holding
                 | Self::MoveDone
                 | Self::MoveReset
+                | Self::HoldCancel
         )
     }
 
     pub(super) fn accent(self) -> Option<COLORREF> {
         match self {
-            Self::Listening | Self::Cancel | Self::Stop | Self::CopyLast => Some(rgb(0, 129, 146)),
+            Self::Listening | Self::Cancel | Self::HoldCancel | Self::Stop | Self::CopyLast => {
+                Some(rgb(0, 129, 146))
+            }
             Self::Transcribing => Some(rgb(27, 104, 227)),
             Self::SkipCleanup => Some(rgb(126, 69, 211)),
             Self::Copying => Some(rgb(0, 119, 193)),
@@ -140,13 +145,19 @@ impl PreviewBadge {
             Self::CopyFailed => locale.text("COPY FAILED ×", "复制失败 ×"),
             Self::Listening => locale.text("LISTENING…", "正在录音…"),
             Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
+            Self::HoldCancel => locale.text("HOLD TO CANCEL", "按住取消"),
             Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
             Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),
             Self::MoveDone => locale.text("DONE", "完成"),
             Self::MoveReset => locale.text("RESET POSITION", "重置位置"),
         };
         match hotkey {
-            Some(hotkey) if matches!(self, Self::Cancel | Self::Stop | Self::SkipCleanup) => {
+            Some(hotkey)
+                if matches!(
+                    self,
+                    Self::Cancel | Self::HoldCancel | Self::Stop | Self::SkipCleanup
+                ) =>
+            {
                 format!("{label} · {}", hotkey.to_string().to_ascii_uppercase())
             }
             _ => label.into(),
@@ -653,8 +664,10 @@ pub(super) unsafe extern "system" fn preview_shortcut_proc(
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 let action = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-                if action == PreviewBadge::Stop as isize || action == PreviewBadge::Cancel as isize
-                {
+                if matches!(
+                    PreviewBadge::from_id(action),
+                    Some(PreviewBadge::Stop | PreviewBadge::Cancel | PreviewBadge::HoldCancel)
+                ) {
                     PostMessageW(
                         GetAncestor(hwnd, GA_ROOTOWNER),
                         PREVIEW_HOLD,
@@ -724,7 +737,9 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
             face
         } else {
             match badge {
-                PreviewBadge::Cancel | PreviewBadge::Stop => blend_color(face, ink, 1),
+                PreviewBadge::Cancel | PreviewBadge::HoldCancel | PreviewBadge::Stop => {
+                    blend_color(face, ink, 1)
+                }
                 PreviewBadge::CopyLast => blend_color(face, accent, 2),
                 _ => blend_color(face, accent, 3),
             }
