@@ -6,6 +6,7 @@ use dflow::{
     history::{History, Operation},
     hotkey::Hotkey,
     locale::{APP_NAME, Locale},
+    log,
     transcript::end_with_period,
 };
 use std::{
@@ -320,6 +321,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
     let Some(mut single_instance) = acquire_single_instance()? else {
         return Ok(());
     };
+    log::start(&config.path, "dflow");
     settings::migrate_startup();
     let class = wide("DFlowTrayWindow");
     let icon_resource = std::ptr::without_provenance(1);
@@ -624,7 +626,7 @@ impl App {
             return;
         };
         if recording.phase == Phase::Stalled {
-            self.cancel_recording();
+            self.cancel_recording("shortcut while stalled");
             return;
         }
         if recording.phase == Phase::Cleaning {
@@ -670,7 +672,7 @@ impl App {
     fn finish_hold(&mut self, hold: DictationHold, now: Instant) {
         self.hold = None;
         if now.saturating_duration_since(hold.started_at) >= ABORT_HOLD {
-            self.cancel_recording();
+            self.cancel_recording("held to cancel");
         } else {
             self.toggle(hold.started_at);
         }
@@ -710,7 +712,7 @@ impl App {
                 if recording.finish_requested(at) {
                     self.recording_status();
                 } else {
-                    self.cancel_recording();
+                    self.cancel_recording("tapped again at the start");
                 }
             }
         } else {
@@ -792,7 +794,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|r| r.phase == Phase::Stalled)
         {
-            self.cancel_recording();
+            self.cancel_recording("preview button while stalled");
             return;
         }
         if action == PreviewBadge::SkipCleanup as isize {
@@ -837,21 +839,22 @@ impl App {
             } else if action == PreviewBadge::Stop as isize {
                 self.toggle(Instant::now());
             } else if action == PreviewBadge::Cancel as isize {
-                self.cancel_recording();
+                self.cancel_recording("preview button");
             }
         }
     }
 
-    fn cancel_recording(&mut self) {
+    fn cancel_recording(&mut self, how: &'static str) {
         let recording = self.recording.take();
         self.hide();
         if let Some(recording) = recording {
+            recording.session.log_cancelled(how);
             self.save_history(&recording.transcript);
         }
     }
 
     fn restart_failed(&mut self, error: &io::Error) {
-        self.cancel_recording();
+        self.cancel_recording("restart");
         let message = self
             .locale
             .text("Could not restart DFlow.", "无法重启 DFlow");
@@ -1258,7 +1261,7 @@ impl App {
             {
                 self.finish_recording(None)
             }
-            CANCEL => self.cancel_recording(),
+            CANCEL => self.cancel_recording("tray menu"),
             COPY => self.copy_last_transcript(CopyOrigin::Manual),
             RESTART => return true,
             EXIT => unsafe {
@@ -2254,7 +2257,7 @@ mod tests {
             assert_eq!(app.recording_id, previous_id + 1);
             assert!(app.completed_preview.is_none());
             assert!(app.status_until.is_none());
-            app.cancel_recording();
+            app.cancel_recording("test");
             app.hide();
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
             app.indicator("Listening…", Some(PreviewBadge::Listening));
@@ -2979,7 +2982,7 @@ mod tests {
                 Ending::SkipCleanup => {
                     app.activate_preview_shortcut(PreviewBadge::SkipCleanup as isize)
                 }
-                Ending::Cancelled => app.cancel_recording(),
+                Ending::Cancelled => app.cancel_recording("test"),
                 Ending::RestartFailed => {
                     app.restart_failed(&io::Error::other("Spawn failed."));
                     assert!(app.recording.is_none());

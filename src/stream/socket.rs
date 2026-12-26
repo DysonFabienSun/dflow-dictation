@@ -1,5 +1,5 @@
 use super::{Event, append, close, connection, start};
-use crate::{codex::settings_login, config::Settings, locale::Locale};
+use crate::{codex::settings_login, config::Settings, locale::Locale, log::DictationLog};
 use std::{
     io,
     sync::{
@@ -19,14 +19,16 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct Service {
     pub settings: Settings,
     pub locale: Locale,
+    pub log: DictationLog,
     endpoint: String,
 }
 
 impl Service {
-    pub fn new(settings: Settings, locale: Locale) -> Self {
+    pub fn new(settings: Settings, locale: Locale, log: DictationLog) -> Self {
         Self {
             settings,
             locale,
+            log,
             endpoint: ENDPOINT.into(),
         }
     }
@@ -36,15 +38,15 @@ impl Service {
         self.endpoint = endpoint;
         self
     }
-
-    fn network_error(&self) -> Failure {
-        Failure::Retry(connection::ConnectError::Network.message(&self.settings.proxy, self.locale))
-    }
 }
 
 pub(super) enum Failure {
+    /// The cause, for the log only.
     Retry(String),
-    End(String),
+    End {
+        message: String,
+        cause: String,
+    },
 }
 
 pub(super) enum Command {
@@ -93,6 +95,10 @@ pub(super) fn spawn(
     SessionSocket { send, cancelled }
 }
 
+fn lost(error: &Error) -> Failure {
+    Failure::Retry(format!("connection lost, {}", connection::cause(error)))
+}
+
 fn run(
     service: &Service,
     segment: usize,
@@ -101,14 +107,21 @@ fn run(
     cancelled: &AtomicBool,
     notify: &impl Fn(Reply) -> bool,
 ) -> Result<(), Failure> {
-    let login = settings_login(&service.settings, service.locale).map_err(Failure::End)?;
+    let login =
+        settings_login(&service.settings, service.locale).map_err(|message| Failure::End {
+            message,
+            cause: "login unavailable".into(),
+        })?;
     let token = &login.access_token;
     let mut socket = connection::connect(&service.endpoint, &service.settings.proxy, token)
-        .map_err(|error| {
-            let message = error.message(&service.settings.proxy, service.locale);
-            match error {
-                connection::ConnectError::Http(401 | 403) => Failure::End(message),
-                _ => Failure::Retry(message),
+        .map_err(|error| match error {
+            connection::ConnectError::Http(status @ (401 | 403)) => Failure::End {
+                message: error.message(&service.settings.proxy, service.locale),
+                cause: format!("HTTP {status}"),
+            },
+            connection::ConnectError::Http(status) => Failure::Retry(format!("HTTP {status}")),
+            connection::ConnectError::Network(cause) => {
+                Failure::Retry(format!("could not connect, {cause}"))
             }
         })?;
     if cancelled.load(Ordering::Acquire) {
@@ -118,7 +131,7 @@ fn run(
         .send(Message::Text(
             start(session_id, segment + 1).to_string().into(),
         ))
-        .map_err(|_| service.network_error())?;
+        .map_err(|error| lost(&error))?;
     let deadline = Instant::now() + START_TIMEOUT;
     let mut started = false;
     loop {
@@ -126,7 +139,7 @@ fn run(
             return Ok(());
         }
         if !started && Instant::now() >= deadline {
-            return Err(service.network_error());
+            return Err(Failure::Retry("session did not start in time".into()));
         }
         for command in commands.try_iter().take(16) {
             if cancelled.load(Ordering::Acquire) {
@@ -138,14 +151,16 @@ fn run(
             };
             socket
                 .send(Message::Text(message.to_string().into()))
-                .map_err(|_| service.network_error())?;
+                .map_err(|error| lost(&error))?;
         }
         let mut event: Event = match socket.read() {
             Ok(Message::Text(text)) => match serde_json::from_str(text.as_str()) {
                 Ok(event) => event,
                 Err(_) => continue,
             },
-            Ok(Message::Close(_)) => return Err(service.network_error()),
+            Ok(Message::Close(_)) => {
+                return Err(Failure::Retry("server closed the connection".into()));
+            }
             Ok(_) => continue,
             Err(Error::Io(error))
                 if matches!(
@@ -155,14 +170,17 @@ fn run(
             {
                 continue;
             }
-            Err(_) => return Err(service.network_error()),
+            Err(error) => return Err(lost(&error)),
         };
         match &mut event {
             Event::Partial { text, .. } | Event::Final { text, .. } if text.contains(token) => {
                 *text = text.replace(token, "[redacted]");
             }
             Event::Started => started = true,
-            Event::Failed | Event::Error { fatal: true } => return Err(service.network_error()),
+            Event::Failed => return Err(Failure::Retry("server could not transcribe".into())),
+            Event::Error { fatal: true } => {
+                return Err(Failure::Retry("server reported a fatal error".into()));
+            }
             _ => {}
         }
         let closed = event.closed();

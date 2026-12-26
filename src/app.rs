@@ -796,7 +796,12 @@ impl App {
         }
         if self.dictation.is_some() {
             match key.code {
-                KeyCode::Esc => self.end(),
+                KeyCode::Esc => {
+                    if let Some(dictation) = &self.dictation {
+                        dictation.session.log_cancelled("Esc");
+                    }
+                    self.end();
+                }
                 KeyCode::Char(' ')
                     if control && !self.space_down && key.kind == KeyEventKind::Press =>
                 {

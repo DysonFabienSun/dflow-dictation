@@ -2,7 +2,7 @@ use super::{
     Event, FRAME_SAMPLES, SAMPLE_RATE, StreamTranscript,
     socket::{self, Command, Failure, Reply, Service, SessionSocket},
 };
-use crate::{config::Settings, locale::Locale};
+use crate::{config::Settings, locale::Locale, log::DictationLog};
 use std::{
     sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
@@ -57,11 +57,12 @@ impl Recording {
     pub(crate) fn start(
         settings: Settings,
         locale: Locale,
+        log: DictationLog,
         cancelled: impl Fn() -> bool + Send + 'static,
         notify: impl Fn(RecordingUpdate) + Send + 'static,
     ) -> Self {
         Self::spawn(
-            Service::new(settings, locale),
+            Service::new(settings, locale, log),
             Timings::default(),
             cancelled,
             notify,
@@ -274,7 +275,13 @@ impl Manager {
                     ));
                     segment.state = State::Connecting;
                 }
-                State::Closing { deadline, .. } if deadline <= now => segment.settle(false),
+                State::Closing { deadline, .. } if deadline <= now => {
+                    self.service.log.event(format_args!(
+                        "stream {}: no final text before the close deadline",
+                        index + 1
+                    ));
+                    segment.settle(false);
+                }
                 _ => {}
             }
         }
@@ -326,12 +333,19 @@ impl Manager {
     fn apply_socket(&mut self, index: usize, reply: Reply, now: Instant) {
         let current = index == self.current() && !self.stopping;
         match reply {
-            Reply::Failed(Failure::End(error)) => self.error = Some(error),
-            Reply::Failed(Failure::Retry(_error)) => self.failed(index, current, now),
+            Reply::Failed(Failure::End { message, cause }) => {
+                self.log(index, &cause);
+                self.error = Some(message);
+            }
+            Reply::Failed(Failure::Retry(cause)) => {
+                self.log(index, &cause);
+                self.failed(index, current, now);
+            }
             Reply::Event(event) => {
                 self.transcript_changed |= self.transcript.apply(index, &event);
                 match event {
                     Event::Started => {
+                        self.log(index, "started");
                         self.segments[index].started();
                         if current {
                             self.retries = 0;
@@ -352,6 +366,7 @@ impl Manager {
                         {
                             self.segments[index].settle(true);
                         } else {
+                            self.log(index, "closed without final text");
                             self.failed(index, current, now);
                         }
                     }
@@ -359,6 +374,12 @@ impl Manager {
                 }
             }
         }
+    }
+
+    fn log(&self, index: usize, message: &str) {
+        self.service
+            .log
+            .event(format_args!("stream {}: {message}", index + 1));
     }
 
     fn failed(&mut self, index: usize, current: bool, now: Instant) {
@@ -442,6 +463,7 @@ mod tests {
                 ..Settings::default()
             },
             Locale::English,
+            DictationLog::next(),
         )
         .with_endpoint(format!("ws://{}", listener.local_addr().unwrap()));
         (listener, directory, service)

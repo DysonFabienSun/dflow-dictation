@@ -31,15 +31,42 @@ static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
 #[derive(Debug)]
 pub(super) enum ConnectError {
     Http(u16),
-    Network,
+    Network(&'static str),
 }
 
 impl ConnectError {
     pub(super) fn message(&self, proxy: &ProxySettings, locale: Locale) -> String {
         match self {
             Self::Http(status) => codex::http_error(*status, locale),
-            Self::Network => codex::connection_error(proxy.enabled, locale).into(),
+            Self::Network(_) => codex::connection_error(proxy.enabled, locale).into(),
         }
+    }
+}
+
+/// Describes a socket error for the log without quoting any of its contents.
+pub(super) fn cause(error: &Error) -> &'static str {
+    match error {
+        Error::Io(error) => io_cause(error),
+        Error::ConnectionClosed | Error::AlreadyClosed => "connection closed",
+        Error::Tls(_) => "TLS error",
+        Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake) => {
+            "connection reset"
+        }
+        Error::Protocol(_) => "protocol error",
+        _ => "WebSocket error",
+    }
+}
+
+fn io_cause(error: &io::Error) -> &'static str {
+    use io::ErrorKind::*;
+    match error.kind() {
+        TimedOut | WouldBlock => "timed out",
+        ConnectionRefused => "connection refused",
+        ConnectionReset | ConnectionAborted | BrokenPipe => "connection reset",
+        UnexpectedEof => "connection closed early",
+        HostUnreachable | NetworkUnreachable | NetworkDown => "network unreachable",
+        InvalidData => "unexpected proxy or TLS response",
+        _ => "network error",
     }
 }
 
@@ -51,14 +78,13 @@ pub(super) fn connect(
     token: &str,
 ) -> Result<Socket, ConnectError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let url = Url::parse(endpoint).map_err(|_| ConnectError::Network)?;
-    let host = url.host_str().ok_or(ConnectError::Network)?;
-    let port = url.port_or_known_default().ok_or(ConnectError::Network)?;
-    let mut request = endpoint
-        .into_client_request()
-        .map_err(|_| ConnectError::Network)?;
+    let invalid = || ConnectError::Network("invalid request");
+    let url = Url::parse(endpoint).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let port = url.port_or_known_default().ok_or_else(invalid)?;
+    let mut request = endpoint.into_client_request().map_err(|_| invalid())?;
     let mut protocols = HeaderValue::from_str(&format!("chatgpt-dictation, openai-bearer.{token}"))
-        .map_err(|_| ConnectError::Network)?;
+        .map_err(|_| invalid())?;
     protocols.set_sensitive(true);
     request
         .headers_mut()
@@ -70,7 +96,8 @@ pub(super) fn connect(
         USER_AGENT,
         HeaderValue::from_static(concat!("DFlow/", env!("CARGO_PKG_VERSION"))),
     );
-    let tunnel = tunnel(proxy, host, port, deadline).map_err(|_| ConnectError::Network)?;
+    let tunnel = tunnel(proxy, host, port, deadline)
+        .map_err(|error| ConnectError::Network(io_cause(&error)))?;
     let (mut socket, _) = tungstenite::client_tls_with_config(
         request,
         tunnel,
@@ -81,12 +108,13 @@ pub(super) fn connect(
         HandshakeError::Failure(Error::Http(response)) => {
             ConnectError::Http(response.status().as_u16())
         }
-        _ => ConnectError::Network,
+        HandshakeError::Failure(error) => ConnectError::Network(cause(&error)),
+        HandshakeError::Interrupted(_) => ConnectError::Network("handshake interrupted"),
     })?;
     let tunnel = match socket.get_mut() {
         MaybeTlsStream::Plain(tunnel) => tunnel,
         MaybeTlsStream::Rustls(tls) => &mut tls.sock,
-        _ => return Err(ConnectError::Network),
+        _ => return Err(invalid()),
     };
     tunnel.tcp().deadline = None;
     Ok(socket)

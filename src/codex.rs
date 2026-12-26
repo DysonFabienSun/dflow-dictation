@@ -144,6 +144,8 @@ pub struct TranscriptionError {
     pub message: String,
     pub retryable: bool,
     pub authorization: bool,
+    /// What happened, for the log. Never includes server or config text.
+    pub(crate) cause: String,
 }
 
 impl TranscriptionError {
@@ -152,6 +154,7 @@ impl TranscriptionError {
             message: message.into(),
             retryable: false,
             authorization: false,
+            cause: "request could not be completed".into(),
         }
     }
 }
@@ -262,6 +265,7 @@ impl Transcriber for Codex {
         let login =
             settings_login(&self.settings, locale).map_err(|message| TranscriptionError {
                 authorization: true,
+                cause: "login unavailable".into(),
                 ..TranscriptionError::permanent(message)
             })?;
         let part = multipart::Part::bytes(wav)
@@ -291,6 +295,13 @@ impl Transcriber for Codex {
                 connection_error(self.settings.proxy.enabled, locale)
             };
             TranscriptionError {
+                cause: if error.is_timeout() {
+                    "timed out".into()
+                } else if error.is_connect() {
+                    "could not connect".into()
+                } else {
+                    "connection lost".into()
+                },
                 retryable: error.is_timeout()
                     || error.is_connect()
                     || error.is_body()
@@ -303,6 +314,7 @@ impl Transcriber for Codex {
             return Err(TranscriptionError {
                 retryable: matches!(status, 408 | 429 | 500..=599),
                 authorization: matches!(status, 401 | 403),
+                cause: format!("HTTP {status}"),
                 ..TranscriptionError::permanent(http_error(status, locale))
             });
         }

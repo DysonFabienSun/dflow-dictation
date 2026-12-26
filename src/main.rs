@@ -10,7 +10,7 @@ use dflow::{
     config::{self, Config},
     editor,
     locale::Locale,
-    transcript,
+    log, transcript,
 };
 
 use crossterm::{
@@ -300,7 +300,10 @@ fn main() -> std::process::ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    if let Err(error) = run(config, agent_access) {
+    log::start(&config.path, "dflow-notes");
+    let result = run(config, agent_access);
+    log::finish();
+    if let Err(error) = result {
         let message = locale.text("Could not run DFlow Notes", "记事本运行失败");
         eprintln!("DFlow Notes: {message} · {error}");
         return ExitCode::FAILURE;

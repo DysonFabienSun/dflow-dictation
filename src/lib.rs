@@ -8,6 +8,7 @@ pub mod editor;
 pub mod history;
 pub mod hotkey;
 pub mod locale;
+pub mod log;
 pub mod setup;
 mod stream;
 pub mod transcript;

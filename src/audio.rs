@@ -2,6 +2,7 @@ use crate::{
     codex::{Codex, Transcriber, TranscriptionError, login_status},
     config::{Config, Settings},
     locale::Locale,
+    log::DictationLog,
     stream::{FRAME_SAMPLES, Recording, RecordingUpdate, ResultOfRecording, SAMPLE_RATE},
     transcript::clean_text,
 };
@@ -108,6 +109,20 @@ pub enum Update {
 pub struct Session {
     pub updates: Receiver<Update>,
     state: Arc<AtomicU8>,
+    log: DictationLog,
+}
+
+struct Failure {
+    /// Names the failed step for the log. `message` stays out of it because
+    /// settings errors can quote the config file.
+    step: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn at(step: &'static str) -> impl Fn(String) -> Self {
+        move |message| Self { step, message }
+    }
 }
 
 impl Session {
@@ -137,8 +152,11 @@ impl Session {
         let (updates, result) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(RECORDING));
         let worker_state = Arc::clone(&state);
+        let log = DictationLog::next();
+        log.event(format_args!("starting"));
         thread::spawn(move || {
-            if let Err(error) = settings().and_then(|settings| {
+            let settings = settings().map_err(Failure::at("settings"));
+            if let Err(failure) = settings.and_then(|settings| {
                 if settings.end_period {
                     send_update(
                         &worker_state,
@@ -149,18 +167,25 @@ impl Session {
                         },
                     );
                 }
-                record(settings, &worker_state, &updates, locale)
+                record(settings, &worker_state, &updates, locale, log)
             }) {
-                report_failure(&worker_state, &updates, error);
+                report_failure(&worker_state, &updates, failure, log);
             }
         });
         Self {
             updates: result,
             state,
+            log,
         }
     }
 
+    /// Records why the user ended this session before dropping it.
+    pub fn log_cancelled(&self, how: &'static str) {
+        self.log.event(format_args!("cancelled: {how}"));
+    }
+
     pub fn stop(&self) {
+        self.log.event(format_args!("stop requested"));
         let _ =
             self.state
                 .compare_exchange(RECORDING, STOPPING, Ordering::AcqRel, Ordering::Acquire);
@@ -170,7 +195,14 @@ impl Session {
     pub fn test_channel() -> (Self, Sender<Update>) {
         let (send, updates) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(RECORDING));
-        (Self { updates, state }, send)
+        (
+            Self {
+                updates,
+                state,
+                log: DictationLog::next(),
+            },
+            send,
+        )
     }
 }
 
@@ -185,19 +217,21 @@ fn record(
     state: &Arc<AtomicU8>,
     updates: &Sender<Update>,
     locale: Locale,
-) -> Result<(), String> {
+    log: DictationLog,
+) -> Result<(), Failure> {
     if state.load(Ordering::Acquire) != RECORDING {
         send_update(state, updates, Update::Done);
         return Ok(());
     }
-    login_status(&settings, locale)?;
+    login_status(&settings, locale).map_err(Failure::at("login"))?;
     let (samples_tx, samples_rx) = mpsc::sync_channel(48);
     let stream_failed = Arc::new(AtomicBool::new(false));
     let failed = Arc::clone(&stream_failed);
     let device_id = settings.device.clone();
     let (stream, sample_rate) = with_audio_host(locale, move |host| {
         open_microphone(host, device_id.as_deref(), samples_tx, failed, locale)
-    })?;
+    })
+    .map_err(Failure::at("opening the microphone"))?;
 
     if state.load(Ordering::Acquire) != RECORDING {
         send_update(state, updates, Update::Done);
@@ -205,7 +239,13 @@ fn record(
     }
     stream
         .play()
-        .map_err(|_| locale.text("Could not start the microphone.", "无法启动麦克风"))?;
+        .map_err(|_| {
+            locale
+                .text("Could not start the microphone.", "无法启动麦克风")
+                .into()
+        })
+        .map_err(Failure::at("starting the microphone"))?;
+    log.event(format_args!("microphone live at {sample_rate} Hz"));
     let _ = updates.send(Update::Live);
 
     let capture_state = Arc::clone(state);
@@ -214,6 +254,7 @@ fn record(
     let recording = Recording::start(
         settings.clone(),
         locale,
+        log,
         move || capture_state.load(Ordering::Acquire) == CANCELLED,
         move |update| {
             let update = match update {
@@ -258,30 +299,37 @@ fn record(
         recording.stop();
     }
     let Some(mut result) = recording.join().map_err(|_| {
-        locale.text(
-            "The transcription worker stopped unexpectedly.",
-            "转写任务意外中断",
+        Failure::at("transcription worker")(
+            locale
+                .text(
+                    "The transcription worker stopped unexpectedly.",
+                    "转写任务意外中断",
+                )
+                .into(),
         )
     })?
     else {
         return Ok(());
     };
     if let Some(error) = result.error.take() {
-        return Err(error);
+        return Err(Failure::at("connection rejected")(error));
     }
     if !result.failed.is_empty() && state.load(Ordering::Acquire) != CANCELLED {
-        let mut provider = Codex::new(settings.clone(), locale)?;
+        let mut provider = Codex::new(settings.clone(), locale)
+            .map_err(Failure::at("preparing audio recovery"))?;
         recover(
             &mut provider,
             &mut result,
             state,
             updates,
             locale,
+            log,
             [Duration::from_secs(1), Duration::from_secs(3)],
-        )?;
+        )
+        .map_err(Failure::at("audio recovery"))?;
     }
     if let Some(error) = capture_error {
-        return Err(error.into());
+        return Err(Failure::at("microphone interrupted")(error.into()));
     }
     if state.load(Ordering::Acquire) != CANCELLED {
         let completed = complete_recording(
@@ -294,6 +342,14 @@ fn record(
                 })
             },
         );
+        log.event(format_args!(
+            "finished{}",
+            if matches!(completed, Update::CleanupFailed(_)) {
+                ", cleanup failed"
+            } else {
+                ""
+            }
+        ));
         send_update(state, updates, completed);
     }
     Ok(())
@@ -352,9 +408,10 @@ fn check_input(monitor: &mut InputMonitor, samples: &[f32], updates: &Sender<Upd
     }
 }
 
-fn report_failure(state: &AtomicU8, updates: &Sender<Update>, error: String) {
+fn report_failure(state: &AtomicU8, updates: &Sender<Update>, failure: Failure, log: DictationLog) {
     if state.swap(CANCELLED, Ordering::AcqRel) != CANCELLED {
-        let _ = updates.send(Update::Failed(error));
+        log.event(format_args!("failed: {}", failure.step));
+        let _ = updates.send(Update::Failed(failure.message));
     }
 }
 
@@ -364,6 +421,7 @@ fn recover(
     state: &AtomicU8,
     updates: &Sender<Update>,
     locale: Locale,
+    log: DictationLog,
     delays: [Duration; 2],
 ) -> Result<(), String> {
     let mut first_error = None;
@@ -384,15 +442,26 @@ fn recover(
         });
         resampler.finish(|sample| samples.push(sample as i16));
         let mut retries = delays.into_iter();
+        log.event(format_args!(
+            "recovering stream {}, {} s of audio",
+            index + 1,
+            samples.len() / WAV_RATE as usize
+        ));
         loop {
             match request_transcript(provider, samples.iter(), state, locale) {
                 Ok(Some(text)) => {
+                    log.event(format_args!("recovered stream {}", index + 1));
                     result.transcript.recover(index, text);
                     send_update(state, updates, Update::Transcript(result.transcript.text()));
                     break;
                 }
                 Ok(None) => return Ok(()),
                 Err(error) => {
+                    log.event(format_args!(
+                        "could not recover stream {}: {}",
+                        index + 1,
+                        error.cause
+                    ));
                     if error.authorization {
                         return Err(error.message);
                     }
@@ -867,6 +936,7 @@ mod tests {
             &state,
             &updates,
             Locale::English,
+            DictationLog::next(),
             [Duration::ZERO; 2],
         )
         .unwrap();
@@ -898,10 +968,16 @@ mod tests {
             &state,
             &updates,
             Locale::English,
+            DictationLog::next(),
             [Duration::ZERO; 2],
         )
         .unwrap_err();
-        report_failure(&state, &updates, error);
+        report_failure(
+            &state,
+            &updates,
+            Failure::at("audio recovery")(error),
+            DictationLog::next(),
+        );
         assert_eq!(provider.attempts, 1);
         assert!(
             matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Partial. After.")

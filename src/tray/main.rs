@@ -12,6 +12,7 @@ fn main() {
     use dflow::{
         config::{self, Config},
         locale::Locale,
+        log,
     };
     use std::ptr::null_mut;
 
@@ -46,6 +47,7 @@ fn main() {
     if let Err(error) = tray::run(config) {
         tray::message(null_mut(), &error);
     }
+    log::finish();
 }
 
 #[cfg(windows)]
