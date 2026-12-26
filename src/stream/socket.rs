@@ -43,10 +43,8 @@ impl Service {
 pub(super) enum Failure {
     /// The cause, for the log only.
     Retry(String),
-    End {
-        message: String,
-        cause: String,
-    },
+    /// The login was refused or could not be read.
+    Rejected { message: String, cause: String },
 }
 
 pub(super) enum Command {
@@ -108,14 +106,14 @@ fn run(
     notify: &impl Fn(Reply) -> bool,
 ) -> Result<(), Failure> {
     let login =
-        settings_login(&service.settings, service.locale).map_err(|message| Failure::End {
+        settings_login(&service.settings, service.locale).map_err(|message| Failure::Rejected {
             message,
             cause: "login unavailable".into(),
         })?;
     let token = &login.access_token;
     let mut socket = connection::connect(&service.endpoint, &service.settings.proxy, token)
         .map_err(|error| match error {
-            connection::ConnectError::Http(status @ (401 | 403)) => Failure::End {
+            connection::ConnectError::Http(status @ (401 | 403)) => Failure::Rejected {
                 message: error.message(&service.settings.proxy, service.locale),
                 cause: format!("HTTP {status}"),
             },

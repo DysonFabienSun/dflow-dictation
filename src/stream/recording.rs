@@ -212,6 +212,8 @@ struct Manager {
     segments: Vec<Segment>,
     transcript: StreamTranscript,
     stopping: bool,
+    /// Whether any stream has started, which shows that the login works.
+    accepted: bool,
     error: Option<String>,
     retries: usize,
     published_reconnecting: bool,
@@ -228,6 +230,7 @@ impl Manager {
             segments: Vec::new(),
             transcript: StreamTranscript::default(),
             stopping: false,
+            accepted: false,
             error: None,
             retries: 0,
             published_reconnecting: false,
@@ -333,9 +336,15 @@ impl Manager {
     fn apply_socket(&mut self, index: usize, reply: Reply, now: Instant) {
         let current = index == self.current() && !self.stopping;
         match reply {
-            Reply::Failed(Failure::End { message, cause }) => {
+            Reply::Failed(Failure::Rejected { message, cause }) => {
                 self.log(index, &cause);
-                self.error = Some(message);
+                // A refusal after the login has worked is usually temporary: a
+                // proxy changed route or Codex is renewing the login file.
+                if self.accepted {
+                    self.failed(index, current, now);
+                } else {
+                    self.error = Some(message);
+                }
             }
             Reply::Failed(Failure::Retry(cause)) => {
                 self.log(index, &cause);
@@ -346,6 +355,7 @@ impl Manager {
                 match event {
                     Event::Started => {
                         self.log(index, "started");
+                        self.accepted = true;
                         self.segments[index].started();
                         if current {
                             self.retries = 0;
@@ -435,6 +445,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::{
         fs,
+        io::{Read, Write},
         net::{TcpListener, TcpStream},
         sync::atomic::{AtomicBool, Ordering},
         sync::{Arc, mpsc::Receiver},
@@ -628,6 +639,51 @@ mod tests {
         let result = recording.join().unwrap().unwrap();
         assert_eq!(result.failed, vec![(0, vec![123; FRAME_SAMPLES])]);
         assert_eq!(reconnects.into_iter().collect::<Vec<_>>(), [true, false]);
+        fixture.join().unwrap();
+    }
+
+    fn reject(server: &TcpListener, status: &str) {
+        let (mut tcp, _) = server.accept().unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            tcp.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        write!(tcp, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+    }
+
+    #[test]
+    fn a_rejected_reconnect_keeps_recording_and_a_rejected_start_ends_it() {
+        let (server, _directory, service) = fixture();
+        let (third_started, wait_for_third) = mpsc::channel();
+        let fixture = thread::spawn(move || {
+            let mut first = accept(&server, "1");
+            assert_eq!(read(&mut first)["type"], "audio.append");
+            drop(first);
+            reject(&server, "403 Forbidden");
+            let mut third = accept(&server, "3");
+            third_started.send(()).unwrap();
+            assert_eq!(read(&mut third)["type"], "audio.append");
+            transcript(&mut third, "transcript.final", 1, "Later.");
+            close(&mut third);
+        });
+        let (recording, updates, _, _) = start_recording(service);
+        recording.audio(vec![1; FRAME_SAMPLES]);
+        wait_for_third.recv_timeout(Duration::from_secs(3)).unwrap();
+        recording.audio(vec![2; FRAME_SAMPLES]);
+        assert_eq!(next(&updates), "Later.");
+        recording.stop();
+        let result = recording.join().unwrap().unwrap();
+        assert!(result.error.is_none());
+        assert_eq!(result.failed, vec![(0, vec![1; FRAME_SAMPLES])]);
+        fixture.join().unwrap();
+
+        let (server, _directory, service) = self::fixture();
+        let fixture = thread::spawn(move || reject(&server, "403 Forbidden"));
+        let (recording, _, _, _) = start_recording(service);
+        let result = recording.join().unwrap().unwrap();
+        assert!(result.error.unwrap().contains("denied transcription"));
         fixture.join().unwrap();
     }
 
