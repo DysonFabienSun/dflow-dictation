@@ -3,6 +3,12 @@
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
+mod paint;
+#[cfg(windows)]
+mod palette;
+#[cfg(windows)]
+mod ruler;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod tray;

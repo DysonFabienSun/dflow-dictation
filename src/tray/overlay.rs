@@ -1,6 +1,11 @@
-//! Preview overlay windows: the bar ("pill"), its shortcut buttons, painting and placement.
+//! Preview overlay windows: the bar ("pill"), its button cells, painting and placement.
 
-use crate::tray::{instance, wide};
+use crate::{
+    paint::{BarFont, Glyph, Style, disc},
+    palette,
+    ruler::Mark,
+    tray::{instance, wide},
+};
 use dflow::{hotkey::Hotkey, locale::Locale};
 use std::{
     collections::VecDeque,
@@ -13,7 +18,8 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Controls::WM_MOUSELEAVE,
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -29,132 +35,70 @@ pub(super) const COMPLETED_PREVIEW_TIME: Duration = Duration::from_secs(3);
 pub(super) const FAILURE_NOTICE_TIME: Duration = Duration::from_secs(6);
 pub(super) const LAUNCH_PREVIEW_TIME: Duration = Duration::from_secs(7);
 pub(super) const PREVIEW_LINES: usize = 3;
-pub(super) const PREVIEW_SIDE_PADDING: i32 = 12;
-pub(super) const PREVIEW_VERTICAL_PADDING: i32 = 10;
-pub(super) const PREVIEW_LINE_GAP: i32 = 3;
-pub(super) const PREVIEW_ACCENT_WIDTH: i32 = 3;
-pub(super) const SHORTCUT_HEIGHT: i32 = 23;
-pub(super) const SHORTCUT_GAP: i32 = 4;
-pub(super) const SHORTCUT_MIN_WIDTH: i32 = 72;
-pub(super) const PROGRESS_CYCLE_MS: isize = 1100;
-pub(super) const PILL_WELCOME_SLOT: i32 = size_of::<isize>() as i32;
-pub(super) const PILL_BADGE_SLOT: i32 = PILL_WELCOME_SLOT + size_of::<isize>() as i32;
-pub(super) const SHORTCUT_COPY_READY_SLOT: i32 = size_of::<isize>() as i32;
+pub(super) const PREVIEW_SIDE_PADDING: i32 = 14;
+/// Inner height of the bar's top and bottom strips, and of the buttons in them.
+pub(super) const STRIP_HEIGHT: i32 = 31;
+/// Body and label text sizes, in tenths of a pixel at 96 dpi.
+pub(super) const TEXT_SIZE: i32 = 144;
+pub(super) const LABEL_SIZE: i32 = 120;
+const CELL_PADDING: i32 = 12;
+pub(super) const PROGRESS_CYCLE_MS: u128 = 1100;
+const PILL_STYLE_SLOT: i32 = 0;
+const PILL_RULER_SLOT: i32 = PILL_STYLE_SLOT + size_of::<isize>() as i32;
+const SHORTCUT_HOVER_SLOT: i32 = 0;
+const ITALIC_SHIFT: i32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(isize)]
 pub(super) enum PreviewBadge {
     Cancel = 0,
     Stop = 1,
-    SkipCleanup,
-    Dismiss,
-    Transcribing,
-    Copying,
-    Copied,
-    CopyFailed,
-    Listening,
-    CopyLast,
-    Holding,
-    Reconnecting,
-    ErrorDismiss,
-    MoveDone,
-    MoveReset,
-    HoldCancel,
-    Restore,
+    SkipCleanup = 2,
+    Dismiss = 3,
+    Copied = 6,
+    CopyFailed = 7,
+    CopyLast = 9,
+    ErrorDismiss = 12,
+    MoveDone = 13,
+    MoveReset = 14,
+    HoldCancel = 15,
+    Restore = 16,
 }
 
 impl PreviewBadge {
     pub(super) fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 17] = [
-            PreviewBadge::Cancel,
-            PreviewBadge::Stop,
-            PreviewBadge::SkipCleanup,
-            PreviewBadge::Dismiss,
-            PreviewBadge::Transcribing,
-            PreviewBadge::Copying,
-            PreviewBadge::Copied,
-            PreviewBadge::CopyFailed,
-            PreviewBadge::Listening,
-            PreviewBadge::CopyLast,
-            PreviewBadge::Holding,
-            PreviewBadge::Reconnecting,
-            PreviewBadge::ErrorDismiss,
-            PreviewBadge::MoveDone,
-            PreviewBadge::MoveReset,
-            PreviewBadge::HoldCancel,
-            PreviewBadge::Restore,
-        ];
-        BADGES.get(id as usize).copied()
-    }
-
-    pub(super) fn working(self) -> bool {
-        matches!(self, Self::Transcribing | Self::SkipCleanup | Self::Copying)
-    }
-
-    pub(super) fn clickable(self) -> bool {
-        matches!(
-            self,
-            Self::Cancel
-                | Self::Stop
-                | Self::SkipCleanup
-                | Self::Dismiss
-                | Self::ErrorDismiss
-                | Self::Copied
-                | Self::CopyFailed
-                | Self::CopyLast
-                | Self::Holding
-                | Self::MoveDone
-                | Self::MoveReset
-                | Self::HoldCancel
-                | Self::Restore
-        )
-    }
-
-    pub(super) fn accent(self) -> Option<COLORREF> {
-        match self {
-            Self::Listening | Self::Cancel | Self::HoldCancel | Self::Stop | Self::CopyLast => {
-                Some(rgb(0, 129, 146))
-            }
-            Self::Transcribing => Some(rgb(27, 104, 227)),
-            Self::SkipCleanup => Some(rgb(126, 69, 211)),
-            Self::Copying => Some(rgb(0, 119, 193)),
-            Self::Copied => Some(rgb(0, 137, 77)),
-            Self::CopyFailed | Self::ErrorDismiss => Some(rgb(184, 70, 24)),
-            Self::Holding => Some(rgb(207, 66, 39)),
-            Self::Restore => Some(rgb(126, 69, 211)),
-            Self::Reconnecting => Some(rgb(191, 122, 0)),
-            Self::Dismiss | Self::MoveDone | Self::MoveReset => None,
-        }
-    }
-
-    pub(super) fn countdown(action: isize) -> Option<Duration> {
-        match action {
-            value if value == Self::Dismiss as isize => Some(LAUNCH_PREVIEW_TIME),
-            value if value == Self::ErrorDismiss as isize => Some(FAILURE_NOTICE_TIME),
-            value if value == Self::Copied as isize => Some(COMPLETED_PREVIEW_TIME),
-            _ => None,
-        }
+        [
+            Self::Cancel,
+            Self::Stop,
+            Self::SkipCleanup,
+            Self::Dismiss,
+            Self::Copied,
+            Self::CopyFailed,
+            Self::CopyLast,
+            Self::ErrorDismiss,
+            Self::MoveDone,
+            Self::MoveReset,
+            Self::HoldCancel,
+            Self::Restore,
+        ]
+        .into_iter()
+        .find(|&badge| badge as isize == id)
     }
 
     pub(super) fn label(self, hotkey: Option<Hotkey>, locale: Locale) -> String {
         let label = match self {
-            Self::Cancel => locale.text("CANCEL", "取消"),
-            Self::Stop => locale.text("STOP & COPY", "停止并复制"),
-            Self::SkipCleanup => locale.text("SKIP CLEANUP", "跳过润色环节"),
-            Self::Dismiss => locale.text("DISMISS", "知道了"),
-            Self::ErrorDismiss => locale.text("DISMISS", "关闭"),
-            Self::Transcribing => locale.text("TRANSCRIBING…", "正在转写…"),
-            Self::Copying => locale.text("COPYING…", "正在复制…"),
-            Self::Copied => locale.text("COPIED ×", "已复制 ×"),
-            Self::CopyFailed => locale.text("COPY FAILED ×", "复制失败 ×"),
-            Self::Listening => locale.text("LISTENING…", "正在录音…"),
-            Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
-            Self::Restore => locale.text("RESTORE PREVIOUS", "恢复上次听写"),
-            Self::HoldCancel => locale.text("HOLD TO CANCEL", "按住取消"),
-            Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
-            Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),
-            Self::MoveDone => locale.text("DONE", "完成"),
-            Self::MoveReset => locale.text("RESET POSITION", "重置位置"),
+            Self::Cancel => locale.text("Cancel", "取消"),
+            Self::Stop => locale.text("Stop & copy", "停止并复制"),
+            Self::SkipCleanup => locale.text("Skip cleanup", "跳过润色环节"),
+            Self::Dismiss => locale.text("Dismiss", "知道了"),
+            Self::ErrorDismiss => locale.text("Dismiss", "关闭"),
+            Self::Copied => locale.text("Dismiss", "关闭"),
+            Self::CopyFailed => locale.text("Dismiss", "关闭"),
+            Self::CopyLast => locale.text("Copy last", "复制上次听写结果"),
+            Self::Restore => locale.text("Restore previous", "恢复上次听写"),
+            Self::HoldCancel => locale.text("Hold to cancel", "按住取消"),
+            Self::MoveDone => locale.text("Done", "完成"),
+            Self::MoveReset => locale.text("Reset position", "重置位置"),
         };
         match hotkey {
             Some(hotkey)
@@ -163,7 +107,7 @@ impl PreviewBadge {
                     Self::Cancel | Self::HoldCancel | Self::Stop | Self::SkipCleanup
                 ) =>
             {
-                format!("{label} · {}", hotkey.to_string().to_ascii_uppercase())
+                format!("{label}\t{hotkey}")
             }
             _ => label.into(),
         }
@@ -211,24 +155,161 @@ pub(super) struct PreviewDrag {
     pub(super) moved: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BarState {
+    Notice,
+    Starting,
+    ListeningEarly,
+    Listening,
+    Quiet,
+    Reconnecting,
+    Restored,
+    Holding,
+    Transcribing,
+    Stalled,
+    Cleanup,
+    Copying,
+    Copied,
+    CopyFailed,
+    DictationFailed,
+    Error,
+    StartupTip,
+    MovePreview,
+}
+
+impl BarState {
+    const STATES: [Self; 18] = [
+        Self::Notice,
+        Self::Starting,
+        Self::ListeningEarly,
+        Self::Listening,
+        Self::Quiet,
+        Self::Reconnecting,
+        Self::Restored,
+        Self::Holding,
+        Self::Transcribing,
+        Self::Stalled,
+        Self::Cleanup,
+        Self::Copying,
+        Self::Copied,
+        Self::CopyFailed,
+        Self::DictationFailed,
+        Self::Error,
+        Self::StartupTip,
+        Self::MovePreview,
+    ];
+
+    pub(super) fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Notice => "",
+            Self::Starting => locale.text("Starting microphone…", "正在启动麦克风…"),
+            Self::ListeningEarly | Self::Listening | Self::Quiet | Self::Restored => {
+                locale.text("Listening", "正在录音")
+            }
+            Self::Reconnecting => locale.text("Reconnecting…", "正在重新连接…"),
+            Self::Holding => locale.text("Hold to abort", "继续按住以取消"),
+            Self::Transcribing | Self::Stalled => locale.text("Transcribing…", "正在转写…"),
+            Self::Cleanup => locale.text("Cleaning up…", "正在润色…"),
+            Self::Copying => locale.text("Copying…", "正在复制…"),
+            Self::Copied => locale.text("Copied", "已复制"),
+            Self::CopyFailed => locale.text("Copy failed", "复制失败"),
+            Self::DictationFailed => locale.text("Dictation stopped", "听写中断"),
+            Self::Error => "DFlow",
+            Self::StartupTip => locale.text("Welcome to DFlow :O", "欢迎使用 DFlow :O"),
+            Self::MovePreview => locale.text("Move preview", "移动预览条"),
+        }
+    }
+
+    pub(super) fn hint(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Starting | Self::ListeningEarly => {
+                locale.text("Press again to discard", "再按一次将丢弃录音")
+            }
+            Self::Listening => locale.text("Waiting for transcript", "等待转写"),
+            Self::Quiet => locale.text("Microphone is quiet", "麦克风音量过低"),
+            Self::Reconnecting => locale.text("Recording continues", "录音仍在继续"),
+            Self::Restored => locale.text(
+                "Previous recording restored · Keep talking or stop",
+                "已恢复上次录音 · 可继续说话或停止",
+            ),
+            _ => "",
+        }
+    }
+
+    pub(super) fn countdown(self) -> Option<Duration> {
+        match self {
+            Self::StartupTip => Some(LAUNCH_PREVIEW_TIME),
+            Self::Error | Self::DictationFailed => Some(FAILURE_NOTICE_TIME),
+            Self::Copied => Some(COMPLETED_PREVIEW_TIME),
+            _ => None,
+        }
+    }
+
+    pub(super) fn color(self) -> COLORREF {
+        match self {
+            Self::Copied => palette::OK,
+            Self::Quiet | Self::Reconnecting => palette::ATTENTION,
+            Self::Holding | Self::CopyFailed | Self::DictationFailed | Self::Error => {
+                palette::DANGER
+            }
+            Self::Cleanup => palette::SECOND,
+            _ => palette::RED,
+        }
+    }
+
+    /// The microphone cell turns grey once recording has stopped.
+    fn recording(self) -> bool {
+        matches!(
+            self,
+            Self::Starting
+                | Self::ListeningEarly
+                | Self::Listening
+                | Self::Quiet
+                | Self::Reconnecting
+                | Self::Restored
+                | Self::Holding
+        )
+    }
+}
+
+/// Which lines of the bar's text come from DFlow. Those are drawn in italics,
+/// so they never look like dictated words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SystemText {
+    None,
+    All,
+    FirstLine,
+    LastLine,
+}
+
+impl SystemText {
+    /// Splits the text into paragraphs, marking those that come from DFlow.
+    pub(super) fn paragraphs(self, text: &str) -> Vec<(bool, &str)> {
+        match self {
+            Self::None => vec![(false, text)],
+            Self::All => text.lines().map(|line| (true, line)).collect(),
+            Self::FirstLine => text.split_once('\n').map_or_else(
+                || vec![(true, text)],
+                |(first, rest)| {
+                    std::iter::once((true, first))
+                        .chain(rest.lines().map(|line| (false, line)))
+                        .collect()
+                },
+            ),
+            Self::LastLine => text.rsplit_once('\n').map_or_else(
+                || vec![(true, text)],
+                |(rest, last)| vec![(false, rest), (true, last)],
+            ),
+        }
+    }
+}
+
 pub(super) struct PreviewContent {
+    pub(super) state: BarState,
+    pub(super) hint: bool,
+    pub(super) system: SystemText,
     pub(super) text: String,
     pub(super) badge: Option<PreviewBadge>,
-    pub(super) pill_badge: Option<PreviewBadge>,
-}
-
-pub(super) fn blend_color(base: COLORREF, ink: COLORREF, ink_parts: u32) -> COLORREF {
-    let mut color = 0;
-    for shift in [0, 8, 16] {
-        let base_channel = (base >> shift) & 0xff;
-        let ink_channel = (ink >> shift) & 0xff;
-        color |= (((12 - ink_parts) * base_channel + ink_parts * ink_channel) / 12) << shift;
-    }
-    color
-}
-
-pub(super) const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
-    red | (green << 8) | (blue << 16)
 }
 
 pub(super) fn high_contrast() -> bool {
@@ -247,19 +328,87 @@ pub(super) fn high_contrast() -> bool {
     }
 }
 
+/// The bar's colours: the palette, or system colours in high contrast.
+struct Colors {
+    ground: COLORREF,
+    raised: COLORREF,
+    line: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    unlit: COLORREF,
+}
+
+impl Colors {
+    fn current(contrast: bool) -> Self {
+        if contrast {
+            let [face, line, text] = [COLOR_BTNFACE, COLOR_WINDOWFRAME, COLOR_BTNTEXT]
+                .map(|index| unsafe { GetSysColor(index) });
+            Self {
+                ground: face,
+                raised: face,
+                line,
+                text,
+                muted: text,
+                unlit: line,
+            }
+        } else {
+            Self {
+                ground: palette::GROUND,
+                raised: palette::RAISED,
+                line: palette::LINE,
+                text: palette::TEXT,
+                muted: palette::MUTED,
+                unlit: palette::LINE,
+            }
+        }
+    }
+}
+
+fn accent(state: BarState, contrast: bool) -> COLORREF {
+    if contrast {
+        unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+    } else {
+        state.color()
+    }
+}
+
+fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+    unsafe {
+        SetDCBrushColor(dc, color);
+        FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+    }
+}
+
 pub(super) fn scale_preview(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
-pub(super) fn preview_text_height(rows: i32, line_height: i32, dpi: i32) -> i32 {
-    rows * line_height + (rows - 1) * scale_preview(PREVIEW_LINE_GAP, dpi)
+pub(super) fn bar_height(rows: i32, dpi: i32) -> i32 {
+    let px = |value| scale_preview(value, dpi);
+    4 * px(1) + 2 * px(STRIP_HEIGHT) + px(19) + rows * px(22)
+}
+
+/// Bit `n` of `italic` marks row `n` of the text as DFlow's own.
+pub(super) fn set_bar_style(hwnd: HWND, state: BarState, locale: Locale, hint: bool, italic: u16) {
+    let index = BarState::STATES
+        .iter()
+        .position(|&value| value == state)
+        .unwrap();
+    let flags = index as isize
+        | (isize::from(locale == Locale::SimplifiedChinese) << 8)
+        | (isize::from(hint) << 9)
+        | ((italic as isize) << ITALIC_SHIFT);
+    unsafe {
+        if SetWindowLongPtrW(hwnd, PILL_STYLE_SLOT, flags) != flags {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
 }
 
 pub(super) fn place_bar(
     work: RECT,
     width: i32,
     height: i32,
-    button_row: i32,
     anchor: Option<(f64, f64)>,
     dpi: i32,
 ) -> (i32, i32) {
@@ -275,7 +424,7 @@ pub(super) fn place_bar(
     let bottom_limit = (work.bottom - height).max(work.top);
     (
         left.clamp(work.left, right_limit),
-        top.clamp((work.top + button_row).min(bottom_limit), bottom_limit),
+        top.clamp(work.top, bottom_limit),
     )
 }
 
@@ -287,20 +436,12 @@ pub(super) fn monitor_work_area(monitor: HMONITOR) -> Option<RECT> {
     (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
 }
 
-pub(super) fn line_height(dc: HDC, dpi: i32) -> i32 {
-    let mut metrics = TEXTMETRICW::default();
-    if unsafe { GetTextMetricsW(dc, &mut metrics) } != 0 {
-        metrics.tmHeight
-    } else {
-        scale_preview(18, dpi)
-    }
-}
-
 pub(super) fn create_pill(owner: HWND) -> HWND {
     let class = wide("DFlowPreview");
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(pill_proc),
-        cbWndExtra: PILL_BADGE_SLOT + size_of::<isize>() as i32,
+        style: CS_DROPSHADOW,
+        cbWndExtra: PILL_RULER_SLOT + size_of::<isize>() as i32,
         hInstance: instance(),
         lpszClassName: class.as_ptr(),
         ..Default::default()
@@ -313,7 +454,7 @@ pub(super) fn create_pill(owner: HWND) -> HWND {
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class.as_ptr(),
             null(),
-            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             0,
@@ -336,8 +477,22 @@ pub(super) unsafe extern "system" fn pill_proc(
         match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
-                paint_preview_window(hwnd, draw_pill);
+                let mut dirty = RECT::default();
+                let ruler = ruler_bounds(hwnd);
+                let ruler_only = GetUpdateRect(hwnd, &mut dirty, 0) != 0
+                    && dirty.left >= ruler.left
+                    && dirty.top >= ruler.top
+                    && dirty.right <= ruler.right
+                    && dirty.bottom <= ruler.bottom;
+                paint_preview_window(hwnd, if ruler_only { draw_ruler } else { draw_pill });
                 0
+            }
+            WM_NCDESTROY => {
+                let data = SetWindowLongPtrW(hwnd, PILL_RULER_SLOT, 0) as *mut Ruler;
+                if !data.is_null() {
+                    drop(Box::from_raw(data));
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_PRINTCLIENT => {
                 draw_pill(hwnd, wp as HDC);
@@ -400,16 +555,20 @@ pub(super) fn paint_preview_window(hwnd: HWND, draw: fn(HWND, HDC)) {
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut paint);
-        let mut area = RECT::default();
-        GetClientRect(hwnd, &mut area);
+        let area = paint.rcPaint;
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
         let buffer = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
         if buffer.is_null() || bitmap.is_null() {
             draw(hwnd, dc);
         } else {
             let previous = SelectObject(buffer, bitmap);
+            SetViewportOrgEx(buffer, -area.left, -area.top, null_mut());
             draw(hwnd, buffer);
-            BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
+            BitBlt(
+                dc, area.left, area.top, width, height, buffer, area.left, area.top, SRCCOPY,
+            );
             SelectObject(buffer, previous);
         }
         if !bitmap.is_null() {
@@ -473,155 +632,274 @@ pub(super) fn raise_topmost(hwnd: HWND) {
     }
 }
 
+/// The voice marks, and the x where their area ends (the button's left edge).
+struct Ruler {
+    right: i32,
+    marks: Vec<Mark>,
+}
+
+fn window_dpi(hwnd: HWND) -> i32 {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32 }
+        .abs()
+        .max(96)
+}
+
+fn window_ruler<'a>(hwnd: HWND) -> Option<&'a mut Ruler> {
+    unsafe { (GetWindowLongPtrW(hwnd, PILL_RULER_SLOT) as *mut Ruler).as_mut() }
+}
+
+/// Width of the microphone cell: the icon with the same space on both sides, so
+/// it is centred to the pixel at every scale.
+fn mic_cell(dpi: i32) -> i32 {
+    scale_preview(16, dpi) + 2 * scale_preview(6, dpi)
+}
+
+fn mark_area_left(dpi: i32) -> i32 {
+    let px = |value| scale_preview(value, dpi);
+    px(1) + mic_cell(dpi) + px(1) + px(13)
+}
+
+/// How many voice marks fit before the button that starts at `right`.
+pub(super) fn mark_count(right: i32, dpi: i32) -> usize {
+    let px = |value| scale_preview(value, dpi);
+    let span = right - px(13) - mark_area_left(dpi) - px(2);
+    (span / px(6) + 1).max(1) as usize
+}
+
+fn ruler_bounds(hwnd: HWND) -> RECT {
+    let dpi = window_dpi(hwnd);
+    let px = |value| scale_preview(value, dpi);
+    let mut area = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut area) };
+    // The marks end level with the bottom of the keys.
+    let bottom = area.bottom - px(1) - px(6);
+    RECT {
+        left: mark_area_left(dpi),
+        top: bottom - px(17),
+        right: window_ruler(hwnd).map_or(area.right, |ruler| ruler.right) - px(13),
+        bottom,
+    }
+}
+
+pub(super) fn set_ruler(hwnd: HWND, right: i32, marks: Vec<Mark>) {
+    unsafe {
+        let moved = if let Some(current) = window_ruler(hwnd) {
+            if current.right == right && current.marks == marks {
+                return;
+            }
+            let moved = current.right != right;
+            *current = Ruler { right, marks };
+            moved
+        } else {
+            let data = Box::into_raw(Box::new(Ruler { right, marks }));
+            SetWindowLongPtrW(hwnd, PILL_RULER_SLOT, data as isize);
+            true
+        };
+        if moved {
+            InvalidateRect(hwnd, null(), 0);
+        } else {
+            InvalidateRect(hwnd, &ruler_bounds(hwnd), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn ruler_lit(hwnd: HWND) -> (usize, usize) {
+    window_ruler(hwnd).map_or((0, 0), |ruler| {
+        let lit = ruler.marks.iter().filter(|mark| mark.lit).count();
+        (lit, ruler.marks.len())
+    })
+}
+
+fn draw_ruler(hwnd: HWND, dc: HDC) {
+    let style = unsafe { GetWindowLongPtrW(hwnd, PILL_STYLE_SLOT) };
+    let state = BarState::STATES[(style & 0xff) as usize];
+    if state == BarState::Notice {
+        return;
+    }
+    let area = ruler_bounds(hwnd);
+    let dpi = window_dpi(hwnd);
+    let contrast = high_contrast();
+    let colors = Colors::current(contrast);
+    fill(dc, area, colors.ground);
+    let Some(ruler) = window_ruler(hwnd) else {
+        return;
+    };
+    for (index, mark) in ruler.marks.iter().enumerate() {
+        let left = area.left + index as i32 * scale_preview(6, dpi);
+        let height = mark.height * dpi as f32 / 96.0;
+        let height = if contrast { height.round() } else { height };
+        let color = if !mark.lit {
+            colors.unlit
+        } else if mark.restored && !contrast {
+            palette::SECOND
+        } else {
+            accent(state, contrast)
+        };
+        let rect = RECT {
+            left,
+            top: area.bottom - height as i32,
+            right: left + scale_preview(2, dpi),
+            bottom: area.bottom,
+        };
+        fill(dc, rect, color);
+        // A partly covered top pixel keeps the motion smooth.
+        let part = (height.fract() * 100.0).round() as u32;
+        if part > 0 {
+            fill(
+                dc,
+                RECT {
+                    top: rect.top - 1,
+                    bottom: rect.top,
+                    ..rect
+                },
+                palette::blend(colors.ground, color, part),
+            );
+        }
+    }
+}
+
 pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
     unsafe {
         let mut area = RECT::default();
         GetClientRect(hwnd, &mut area);
-        let layout_dpi = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
-        let preview = layout_dpi > 0;
-        let dpi = layout_dpi.abs().max(96);
-        let face = GetSysColor(COLOR_BTNFACE);
-        let badge = PreviewBadge::from_id(GetWindowLongPtrW(hwnd, PILL_BADGE_SLOT) - 1);
-        let accent = badge.and_then(PreviewBadge::accent);
+        let dpi = window_dpi(hwnd);
+        let px = |value| scale_preview(value, dpi);
+        let style = GetWindowLongPtrW(hwnd, PILL_STYLE_SLOT);
+        let state = BarState::STATES[(style & 0xff) as usize];
+        let locale = if style & (1 << 8) != 0 {
+            Locale::SimplifiedChinese
+        } else {
+            Locale::English
+        };
+        let hint = style & (1 << 9) != 0;
         let contrast = high_contrast();
-        let white_welcome = badge == Some(PreviewBadge::Dismiss) && !contrast;
-        let ink = if white_welcome {
-            rgb(23, 23, 23)
-        } else {
-            GetSysColor(COLOR_BTNTEXT)
+        let colors = Colors::current(contrast);
+        let accent = accent(state, contrast);
+        let (width, height) = (area.right, area.bottom);
+        let edge = px(1);
+        let strip = px(STRIP_HEIGHT);
+        let inside = |top, bottom| RECT {
+            left: edge,
+            top,
+            right: width - edge,
+            bottom,
         };
-        let background = if white_welcome {
-            rgb(255, 255, 255)
-        } else {
-            match accent {
-                Some(accent) if !contrast => blend_color(face, accent, 2),
-                _ if preview && !contrast => blend_color(face, ink, 1),
-                _ => face,
-            }
-        };
-        SetDCBrushColor(dc, background);
-        FillRect(dc, &area, GetStockObject(DC_BRUSH));
-        if let Some(accent) = accent {
-            let edge = RECT {
-                right: scale_preview(PREVIEW_ACCENT_WIDTH, dpi),
-                ..area
-            };
-            SetDCBrushColor(
-                dc,
-                if contrast {
-                    GetSysColor(COLOR_HIGHLIGHT)
-                } else {
-                    accent
-                },
-            );
-            FillRect(dc, &edge, GetStockObject(DC_BRUSH));
-        }
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, ink);
-        let font = GetWindowLongPtrW(hwnd, 0) as HFONT;
-        let previous = if font.is_null() {
-            null_mut()
-        } else {
-            SelectObject(dc, font)
-        };
+        fill(dc, area, colors.line);
         let mut text = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
-        let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-        let inset = scale_preview(PREVIEW_SIDE_PADDING, dpi);
-        area.left += inset;
-        area.right -= inset;
-        if preview {
-            let rows = text[..length as usize].split(|&unit| unit == b'\n' as u16);
-            let height = line_height(dc, dpi);
-            let block = preview_text_height(rows.clone().count() as i32, height, dpi);
-            area.top += (area.bottom - area.top - block).max(0) / 2;
-            let prefix = GetWindowLongPtrW(hwnd, PILL_WELCOME_SLOT) as usize;
-            for (index, row) in rows.enumerate() {
-                let row = row.strip_suffix(&[b'\r' as u16]).unwrap_or(row);
-                area.bottom = area.top + height;
-                if !(prefix > 0 && index == 0 && draw_welcome_title(dc, row, area, dpi, prefix)) {
-                    DrawTextW(
-                        dc,
-                        row.as_ptr(),
-                        row.len() as i32,
-                        &mut area,
-                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                }
-                area.top += height + scale_preview(PREVIEW_LINE_GAP, dpi);
+        let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) as usize;
+        let text = String::from_utf16_lossy(&text[..length]);
+        let [upright, italic] =
+            [Style::Regular, Style::Italic].map(|style| BarFont::new(dpi, TEXT_SIZE, style));
+        let inset = edge + px(PREVIEW_SIDE_PADDING);
+        let line = px(22);
+        if state == BarState::Notice {
+            fill(dc, inside(edge, height - edge), colors.ground);
+            let room = width - 2 * inset;
+            let rows: Vec<_> = text
+                .lines()
+                .map(|row| transcript_preview(row, |part| italic.width(dc, part) <= room))
+                .collect();
+            let rows: Vec<_> = rows.iter().flat_map(|row| row.lines()).collect();
+            let mut top = (height - rows.len() as i32 * line) / 2;
+            for row in rows {
+                let left = (width - italic.width(dc, row)) / 2;
+                italic.draw(dc, row, left, top, top + line, colors.text);
+                top += line;
             }
+            return;
+        }
+        let body_top = edge + strip + edge;
+        let foot_top = height - edge - strip;
+        fill(dc, inside(edge, edge + strip), colors.raised);
+        fill(dc, inside(body_top, foot_top - edge), colors.ground);
+        fill(dc, inside(foot_top, height - edge), colors.ground);
+
+        disc(
+            dc,
+            edge + px(CELL_PADDING + 1),
+            edge + (strip - px(8)) / 2,
+            px(8),
+            accent,
+        );
+        BarFont::new(dpi, LABEL_SIZE, Style::Bold).draw(
+            dc,
+            state.label(locale),
+            edge + px(LABEL_LEFT),
+            edge,
+            edge + strip,
+            colors.text,
+        );
+
+        // The window text keeps the startup title for accessibility.
+        let body = if state == BarState::StartupTip {
+            text.split_once('\n').map_or(&*text, |(_, body)| body)
         } else {
-            let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
-            let mut measured = area;
-            DrawTextW(
-                dc,
-                text.as_ptr(),
-                length,
-                &mut measured,
-                flags | DT_CALCRECT,
-            );
-            area.top += (area.bottom - measured.bottom).max(0) / 2;
-            DrawTextW(dc, text.as_ptr(), length, &mut area, flags);
+            &text
+        };
+        let ink = if hint { colors.muted } else { colors.text };
+        for (index, row) in body.lines().enumerate() {
+            let top = body_top + px(9) + index as i32 * line;
+            let font = if style & (1 << (ITALIC_SHIFT as usize + index)) != 0 {
+                &italic
+            } else {
+                &upright
+            };
+            font.draw(dc, row, inset, top, top + line, ink);
         }
-        if !previous.is_null() {
-            SelectObject(dc, previous);
-        }
+
+        let cell = RECT {
+            left: edge,
+            top: foot_top,
+            right: edge + mic_cell(dpi),
+            bottom: height - edge,
+        };
+        fill(dc, cell, colors.raised);
+        fill(
+            dc,
+            RECT {
+                left: cell.right,
+                right: cell.right + edge,
+                ..cell
+            },
+            colors.line,
+        );
+        Glyph::Microphone.draw(
+            dc,
+            cell.left + px(6),
+            cell.top + (strip - px(16)) / 2,
+            dpi,
+            if state.recording() {
+                accent
+            } else {
+                colors.muted
+            },
+        );
+        draw_ruler(hwnd, dc);
     }
+}
+
+/// Where the state label starts, after its dot.
+const LABEL_LEFT: i32 = CELL_PADDING + 1 + 8 + 7;
+
+/// Width of the state label with the space on both sides.
+pub(super) fn state_cell_width(dc: HDC, state: BarState, locale: Locale, dpi: i32) -> i32 {
+    scale_preview(LABEL_LEFT + CELL_PADDING + 1, dpi)
+        + BarFont::new(dpi, LABEL_SIZE, Style::Bold).width(dc, state.label(locale))
 }
 
 pub(super) fn welcome_prefix(locale: Locale) -> &'static str {
     locale.text("Welcome to ", "欢迎使用 ")
 }
 
-pub(super) fn draw_welcome_title(
-    dc: HDC,
-    row: &[u16],
-    area: RECT,
-    dpi: i32,
-    prefix: usize,
-) -> bool {
-    if row.len() <= prefix {
-        return false;
-    }
-    let (welcome, name) = row.split_at(prefix);
-    let bold = create_indicator_font_with_weight(dpi, 14, FW_BOLD);
-    if bold.is_null() {
-        return false;
-    }
-    unsafe {
-        let mut regular_size = SIZE::default();
-        let mut bold_size = SIZE::default();
-        GetTextExtentPoint32W(
-            dc,
-            welcome.as_ptr(),
-            welcome.len() as i32,
-            &mut regular_size,
-        );
-        let regular = SelectObject(dc, bold);
-        GetTextExtentPoint32W(dc, name.as_ptr(), name.len() as i32, &mut bold_size);
-        let start = (area.left + area.right - regular_size.cx - bold_size.cx) / 2;
-        let top = area.top + (area.bottom - area.top - bold_size.cy) / 2;
-        TextOutW(
-            dc,
-            start + regular_size.cx,
-            top,
-            name.as_ptr(),
-            name.len() as i32,
-        );
-        SelectObject(dc, regular);
-        TextOutW(dc, start, top, welcome.as_ptr(), welcome.len() as i32);
-        DeleteObject(bold);
-    }
-    true
-}
-
 pub(super) fn create_preview_shortcut(pill: HWND) -> HWND {
     let class = wide("DFlowPreviewShortcut");
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(preview_shortcut_proc),
-        cbWndExtra: 2 * size_of::<isize>() as i32,
+        cbWndExtra: SHORTCUT_HOVER_SLOT + size_of::<isize>() as i32,
         hInstance: instance(),
         lpszClassName: class.as_ptr(),
-        hCursor: unsafe { LoadCursorW(null_mut(), IDC_HAND) },
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         ..Default::default()
     };
     unsafe {
@@ -655,16 +933,8 @@ pub(super) unsafe extern "system" fn preview_shortcut_proc(
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             WM_ERASEBKGND => 1,
-            WM_SETCURSOR
-                if !PreviewBadge::from_id(GetWindowLongPtrW(hwnd, GWLP_USERDATA))
-                    .is_some_and(PreviewBadge::clickable) =>
-            {
-                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
-                1
-            }
             WM_LBUTTONDOWN
-                if PreviewBadge::from_id(GetWindowLongPtrW(hwnd, GWLP_USERDATA))
-                    .is_some_and(PreviewBadge::clickable) =>
+                if PreviewBadge::from_id(GetWindowLongPtrW(hwnd, GWLP_USERDATA)).is_some() =>
             {
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, null(), 0);
@@ -682,6 +952,24 @@ pub(super) unsafe extern "system" fn preview_shortcut_proc(
                 }
                 0
             }
+            WM_MOUSEMOVE if GetWindowLongPtrW(hwnd, SHORTCUT_HOVER_SLOT) == 0 => {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    ..Default::default()
+                };
+                if TrackMouseEvent(&mut tracking) != 0 {
+                    SetWindowLongPtrW(hwnd, SHORTCUT_HOVER_SLOT, 1);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE | WM_SHOWWINDOW if msg == WM_MOUSELEAVE || wp == 0 => {
+                SetWindowLongPtrW(hwnd, SHORTCUT_HOVER_SLOT, 0);
+                InvalidateRect(hwnd, null(), 0);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CAPTURECHANGED => {
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -694,7 +982,7 @@ pub(super) unsafe extern "system" fn preview_shortcut_proc(
                 };
                 let mut area = RECT::default();
                 let action = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-                if PreviewBadge::from_id(action).is_some_and(PreviewBadge::clickable)
+                if PreviewBadge::from_id(action).is_some()
                     && GetClientRect(hwnd, &mut area) != 0
                     && PtInRect(&area, point) != 0
                 {
@@ -716,239 +1004,231 @@ pub(super) unsafe extern "system" fn preview_shortcut_proc(
     }
 }
 
+fn badge_glyph(badge: PreviewBadge) -> Option<Glyph> {
+    match badge {
+        PreviewBadge::CopyLast => Some(Glyph::Copy),
+        PreviewBadge::Restore => Some(Glyph::Restore),
+        PreviewBadge::Dismiss
+        | PreviewBadge::ErrorDismiss
+        | PreviewBadge::Copied
+        | PreviewBadge::CopyFailed => Some(Glyph::Close),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ButtonItem<'a> {
+    Glyph(Glyph),
+    Label(&'a str),
+    Key(&'a str),
+}
+
+fn button_items(badge: PreviewBadge, title: &str) -> Vec<ButtonItem<'_>> {
+    let (label, keys) = title.split_once('\t').unwrap_or((title, ""));
+    let glyph = badge_glyph(badge);
+    let mut items = Vec::with_capacity(7);
+    if let Some(glyph @ (Glyph::Copy | Glyph::Restore)) = glyph {
+        items.push(ButtonItem::Glyph(glyph));
+    }
+    items.push(ButtonItem::Label(label));
+    if let Some(glyph @ Glyph::Close) = glyph {
+        items.push(ButtonItem::Glyph(glyph));
+    }
+    items.extend(
+        keys.split('+')
+            .filter(|key| !key.is_empty())
+            .map(ButtonItem::Key),
+    );
+    items
+}
+
+fn button_item_width(dc: HDC, font: &BarFont, item: ButtonItem<'_>, dpi: i32) -> i32 {
+    match item {
+        ButtonItem::Glyph(_) => scale_preview(14, dpi),
+        ButtonItem::Label(text) => font.width(dc, text),
+        ButtonItem::Key(text) => font.width(dc, text) + 2 * scale_preview(6, dpi),
+    }
+}
+
+fn button_item_gap(previous: ButtonItem<'_>, item: ButtonItem<'_>, dpi: i32) -> i32 {
+    scale_preview(
+        if matches!((previous, item), (ButtonItem::Key(_), ButtonItem::Key(_))) {
+            3
+        } else {
+            6
+        },
+        dpi,
+    )
+}
+
+/// The button's width with its padding and the line on its left. Restore also
+/// has a line on its right.
+pub(super) fn measure_button(dc: HDC, badge: PreviewBadge, title: &str, dpi: i32) -> i32 {
+    let font = BarFont::new(dpi, LABEL_SIZE, Style::Regular);
+    let items = button_items(badge, title);
+    let widths: i32 = items
+        .iter()
+        .map(|&item| button_item_width(dc, &font, item, dpi))
+        .sum();
+    let gaps: i32 = items
+        .windows(2)
+        .map(|pair| button_item_gap(pair[0], pair[1], dpi))
+        .sum();
+    let lines = 1 + i32::from(badge == PreviewBadge::Restore);
+    widths + gaps + 2 * scale_preview(CELL_PADDING, dpi) + lines * scale_preview(1, dpi)
+}
+
 pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
-    let mut area = RECT::default();
-    let mut text = [0; 64];
     unsafe {
+        let mut area = RECT::default();
         GetClientRect(hwnd, &mut area);
         let action = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        let badge = PreviewBadge::from_id(action).unwrap_or(PreviewBadge::Cancel);
-        let copy_button = badge == PreviewBadge::CopyLast;
-        let face = GetSysColor(COLOR_BTNFACE);
-        let ink = GetSysColor(COLOR_BTNTEXT);
-        let highlight = GetSysColor(COLOR_HIGHLIGHT);
+        let Some(badge) = PreviewBadge::from_id(action) else {
+            return;
+        };
         let contrast = high_contrast();
-        let accent = if contrast {
-            highlight
-        } else if copy_button && GetWindowLongPtrW(hwnd, SHORTCUT_COPY_READY_SLOT) != 0 {
-            rgb(54, 98, 172)
-        } else {
-            badge.accent().unwrap_or(highlight)
-        };
-        let pressed = GetCapture() == hwnd && badge != PreviewBadge::Holding;
-        let background = if pressed {
-            highlight
-        } else if contrast {
-            face
-        } else {
-            match badge {
-                PreviewBadge::Cancel | PreviewBadge::HoldCancel | PreviewBadge::Stop => {
-                    blend_color(face, ink, 1)
-                }
-                PreviewBadge::CopyLast => blend_color(face, accent, 2),
-                _ => blend_color(face, accent, 3),
-            }
-        };
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        SetDCBrushColor(dc, background);
-        FillRect(dc, &area, GetStockObject(DC_BRUSH));
-        if badge.clickable() && badge != PreviewBadge::Holding {
-            SetDCBrushColor(
-                dc,
-                if pressed {
-                    GetSysColor(COLOR_HIGHLIGHTTEXT)
-                } else if contrast {
-                    ink
-                } else if copy_button {
-                    GetSysColor(COLOR_WINDOWFRAME)
-                } else {
-                    accent
-                },
-            );
-            FrameRect(dc, &area, GetStockObject(DC_BRUSH));
-        }
-        if copy_button {
-            let owner = GetWindow(hwnd, GW_OWNER);
-            let preview_dpi = (GetWindowLongPtrW(owner, GWLP_USERDATA) as i32)
-                .abs()
-                .max(96);
-            let inset = GetSystemMetricsForDpi(SM_CXBORDER, preview_dpi as u32);
-            let edge = RECT {
-                left: inset,
-                top: 1,
-                right: inset + scale_preview(PREVIEW_ACCENT_WIDTH, preview_dpi),
-                bottom: area.bottom - 1,
-            };
-            SetDCBrushColor(
-                dc,
-                if pressed {
-                    GetSysColor(COLOR_HIGHLIGHTTEXT)
-                } else {
-                    accent
-                },
-            );
-            FillRect(dc, &edge, GetStockObject(DC_BRUSH));
-            area.left = edge.right;
-        }
-        let progress = GetWindowLongPtrW(hwnd, 0);
-        let width = area.right;
-        let mut track = area;
-        if badge.working() {
-            let segment = width / 3;
-            let start =
-                ((width + segment) as isize * progress / PROGRESS_CYCLE_MS) as i32 - segment;
-            track.left = start.max(0);
-            track.right = (start + segment).min(width);
-        } else if let Some(duration) = PreviewBadge::countdown(action) {
-            track.right = (width as isize * progress / duration.as_millis() as isize) as i32;
-        } else if badge == PreviewBadge::Holding {
-            track.right = (width as isize * progress / ABORT_HOLD.as_millis() as isize) as i32;
-        } else {
-            track.right = 0;
-        }
-        if track.right > track.left {
-            track.top = track.bottom - scale_preview(3, dpi);
-            SetDCBrushColor(
-                dc,
-                if pressed && contrast {
-                    GetSysColor(COLOR_HIGHLIGHTTEXT)
-                } else {
-                    accent
-                },
-            );
-            FillRect(dc, &track, GetStockObject(DC_BRUSH));
-        }
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(
-            dc,
-            if pressed {
-                GetSysColor(COLOR_HIGHLIGHTTEXT)
-            } else {
-                ink
-            },
+        let pressed = GetCapture() == hwnd;
+        let hover = GetWindowLongPtrW(hwnd, SHORTCUT_HOVER_SLOT) != 0;
+        let colors = Colors::current(contrast);
+        let main = !matches!(
+            badge,
+            PreviewBadge::CopyLast | PreviewBadge::Restore | PreviewBadge::MoveReset
         );
-        let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
-        let label = &text[..length];
-        let style = ShortcutStyle::for_label(label);
-        let font = style.font(dpi);
-        if !font.is_null() {
-            let previous = SelectObject(dc, font);
-            let tracking = style.tracking(dpi);
-            let previous_tracking = SetTextCharacterExtra(dc, tracking);
-            let width = shortcut_text_width(dc, label, tracking);
-            let mut metrics = TEXTMETRICW::default();
-            // Centre the glyphs, not the font's line box: capitals and CJK ideographs both
-            // have their visual middle about 0.37 em above the baseline.
-            let top = if GetTextMetricsW(dc, &mut metrics) != 0 {
-                let em = metrics.tmHeight - metrics.tmInternalLeading;
-                (area.top + area.bottom) / 2 + (em * 37 + 50) / 100 - metrics.tmAscent
+        let (background, ink) = if contrast {
+            if hover || pressed {
+                (
+                    GetSysColor(COLOR_HIGHLIGHT),
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                )
             } else {
-                area.top
-            };
-            TextOutW(
-                dc,
-                (area.left + area.right - width) / 2,
-                top,
-                label.as_ptr(),
-                label.len() as i32,
-            );
-            SetTextCharacterExtra(dc, previous_tracking);
-            SelectObject(dc, previous);
-            DeleteObject(font);
-        }
-    }
-}
-
-pub(super) fn is_ideographic(character: char) -> bool {
-    matches!(character, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
-}
-
-/// Type and box metrics for the small overlay buttons, in 96-dpi pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ShortcutStyle {
-    pub(super) face: &'static str,
-    pub(super) charset: u8,
-    pub(super) size: i32,
-    pub(super) tracking: i32,
-    pub(super) padding: i32,
-    pub(super) height: i32,
-}
-
-impl ShortcutStyle {
-    pub(super) const LATIN: Self = Self {
-        face: "Segoe UI",
-        charset: ANSI_CHARSET,
-        size: 11,
-        tracking: 0,
-        padding: 18,
-        height: SHORTCUT_HEIGHT,
-    };
-    // Chinese glyphs borrowed by Segoe UI at 11 px set too close and too small; use the
-    // native CJK UI face a size up, with a pixel of tracking and a roomier box.
-    pub(super) const IDEOGRAPHIC: Self = Self {
-        face: "Microsoft YaHei UI",
-        charset: DEFAULT_CHARSET,
-        size: 13,
-        tracking: 1,
-        padding: 32,
-        height: 27,
-    };
-
-    pub(super) fn for_label(label: &[u16]) -> Self {
-        Self::for_label_characters(char::decode_utf16(label.iter().copied()).filter_map(Result::ok))
-    }
-
-    pub(super) fn for_label_characters(mut label: impl Iterator<Item = char>) -> Self {
-        if label.any(is_ideographic) {
-            Self::IDEOGRAPHIC
+                (colors.raised, colors.text)
+            }
         } else {
-            Self::LATIN
+            (
+                match (pressed, hover) {
+                    (true, _) => palette::GROUND,
+                    (_, true) => palette::HOVER,
+                    _ => colors.raised,
+                },
+                match badge {
+                    PreviewBadge::Restore => palette::SECOND,
+                    _ if main => colors.text,
+                    _ => colors.muted,
+                },
+            )
+        };
+        let owner = GetWindow(hwnd, GW_OWNER);
+        let dpi = (GetWindowLongPtrW(owner, GWLP_USERDATA) as i32).abs();
+        let dpi = if dpi == 0 {
+            GetDpiForWindow(hwnd).max(96) as i32
+        } else {
+            dpi
+        };
+        let px = |n| scale_preview(n, dpi);
+        let edge = px(1);
+        fill(dc, area, colors.line);
+        fill(
+            dc,
+            RECT {
+                left: edge,
+                right: area.right
+                    - if badge == PreviewBadge::Restore {
+                        edge
+                    } else {
+                        0
+                    },
+                ..area
+            },
+            background,
+        );
+        let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+        let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) as usize;
+        let title = String::from_utf16_lossy(&title[..length]);
+        let font = BarFont::new(dpi, LABEL_SIZE, Style::Regular);
+        let mut left = edge + px(CELL_PADDING);
+        let mut previous_item = None;
+        for item in button_items(badge, &title) {
+            if let Some(previous) = previous_item {
+                left += button_item_gap(previous, item, dpi);
+            }
+            let width = button_item_width(dc, &font, item, dpi);
+            match item {
+                ButtonItem::Glyph(glyph) => {
+                    glyph.draw(dc, left, (area.bottom - px(14)) / 2, dpi, ink);
+                }
+                ButtonItem::Label(text) => font.draw(dc, text, left, 0, area.bottom, ink),
+                ButtonItem::Key(text) => {
+                    let top = (area.bottom - px(19)) / 2;
+                    let cap = RECT {
+                        left,
+                        top,
+                        right: left + width,
+                        bottom: top + px(19),
+                    };
+                    let inner = RECT {
+                        left: cap.left + edge,
+                        top: cap.top + edge,
+                        right: cap.right - edge,
+                        bottom: cap.bottom - edge,
+                    };
+                    fill(dc, cap, colors.line);
+                    fill(dc, inner, colors.raised);
+                    // The same vertical box as the label, so both share one baseline.
+                    font.draw(dc, text, left + px(6), 0, area.bottom, colors.muted);
+                }
+            }
+            left += width;
+            previous_item = Some(item);
         }
     }
-
-    pub(super) fn font(self, dpi: i32) -> HFONT {
-        create_font(dpi, self.size, FW_NORMAL, self.face, self.charset)
-    }
-
-    pub(super) fn tracking(self, dpi: i32) -> i32 {
-        scale_preview(self.tracking, dpi)
-    }
-}
-
-/// Ink width of a label drawn with `tracking` set: GDI adds the extra after every
-/// character, including the last, which would push centred text off by a pixel.
-pub(super) fn shortcut_text_width(dc: HDC, label: &[u16], tracking: i32) -> i32 {
-    let mut size = SIZE::default();
-    unsafe { GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32, &mut size) };
-    size.cx - if label.is_empty() { 0 } else { tracking }
-}
-
-pub(super) fn create_indicator_font(dpi: i32, size: i32) -> HFONT {
-    create_indicator_font_with_weight(dpi, size, FW_NORMAL)
-}
-
-pub(super) fn create_indicator_font_with_weight(dpi: i32, size: i32, weight: u32) -> HFONT {
-    create_font(dpi, size, weight, "Segoe UI", ANSI_CHARSET)
-}
-
-pub(super) fn create_font(dpi: i32, size: i32, weight: u32, face: &str, charset: u8) -> HFONT {
-    let mut font = LOGFONTW {
-        lfHeight: -(size * dpi + 48) / 96,
-        lfWeight: weight as i32,
-        lfCharSet: charset,
-        lfQuality: CLEARTYPE_QUALITY,
-        ..Default::default()
-    };
-    for (slot, unit) in font.lfFaceName.iter_mut().zip(face.encode_utf16()) {
-        *slot = unit;
-    }
-    unsafe { CreateFontIndirectW(&font) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn state_labels_hints_and_colors_cover_both_languages() {
+        use crate::palette::*;
+        use BarState::*;
+        for (state, en, zh, color) in [
+            (Starting, "Starting microphone…", "正在启动麦克风…", RED),
+            (ListeningEarly, "Listening", "正在录音", RED),
+            (Listening, "Listening", "正在录音", RED),
+            (Quiet, "Listening", "正在录音", ATTENTION),
+            (Reconnecting, "Reconnecting…", "正在重新连接…", ATTENTION),
+            (Restored, "Listening", "正在录音", RED),
+            (Holding, "Hold to abort", "继续按住以取消", DANGER),
+            (Transcribing, "Transcribing…", "正在转写…", RED),
+            (Stalled, "Transcribing…", "正在转写…", RED),
+            (Cleanup, "Cleaning up…", "正在润色…", SECOND),
+            (Copying, "Copying…", "正在复制…", RED),
+            (Copied, "Copied", "已复制", OK),
+            (CopyFailed, "Copy failed", "复制失败", DANGER),
+            (DictationFailed, "Dictation stopped", "听写中断", DANGER),
+            (Error, "DFlow", "DFlow", DANGER),
+            (StartupTip, "Welcome to DFlow :O", "欢迎使用 DFlow :O", RED),
+            (MovePreview, "Move preview", "移动预览条", RED),
+        ] {
+            assert_eq!(state.label(Locale::English), en, "{state:?}");
+            assert_eq!(state.label(Locale::SimplifiedChinese), zh, "{state:?}");
+            assert_eq!(state.color(), color, "{state:?}");
+            let (en_hint, zh_hint) = match state {
+                Starting | ListeningEarly => ("Press again to discard", "再按一次将丢弃录音"),
+                Listening => ("Waiting for transcript", "等待转写"),
+                Quiet => ("Microphone is quiet", "麦克风音量过低"),
+                Reconnecting => ("Recording continues", "录音仍在继续"),
+                Restored => (
+                    "Previous recording restored · Keep talking or stop",
+                    "已恢复上次录音 · 可继续说话或停止",
+                ),
+                _ => ("", ""),
+            };
+            assert_eq!(state.hint(Locale::English), en_hint, "{state:?}");
+            assert_eq!(state.hint(Locale::SimplifiedChinese), zh_hint, "{state:?}");
+        }
+    }
 
     #[test]
     fn place_bar_preserves_the_default_and_clamps_anchored_edges() {
@@ -961,9 +1241,7 @@ mod tests {
         let width = 400;
         let height = 100;
         let dpi = 144;
-        let button_row = scale_preview(ShortcutStyle::IDEOGRAPHIC.height, dpi)
-            + scale_preview(SHORTCUT_GAP, dpi);
-        let place = |anchor| place_bar(work, width, height, button_row, anchor, dpi);
+        let place = |anchor| place_bar(work, width, height, anchor, dpi);
         assert_eq!(
             place(None),
             (
@@ -972,7 +1250,7 @@ mod tests {
             )
         );
         assert_eq!(place(Some((0.5, 0.5))), (-800, 350));
-        assert_eq!(place(Some((0.0, 0.0))), (work.left, work.top + button_row));
+        assert_eq!(place(Some((0.0, 0.0))), (work.left, work.top));
         assert_eq!(
             place(Some((1.0, 1.0))),
             (work.right - width, work.bottom - height)
@@ -980,103 +1258,97 @@ mod tests {
     }
 
     #[test]
-    fn indicator_resolves_to_segoe_ui() {
-        let font = create_indicator_font(96, 14);
-        assert!(!font.is_null());
-        let dc = unsafe { CreateCompatibleDC(null_mut()) };
-        assert!(!dc.is_null());
-        let previous = unsafe { SelectObject(dc, font) };
-        let mut name = [0; 32];
-        let length = unsafe { GetTextFaceW(dc, name.len() as i32, name.as_mut_ptr()) };
-        unsafe {
-            SelectObject(dc, previous);
-            DeleteDC(dc);
-            DeleteObject(font);
-        }
-        assert!(length > 0);
-        let end = name.iter().position(|&unit| unit == 0).unwrap();
-        assert_eq!(String::from_utf16_lossy(&name[..end]), "Segoe UI");
-    }
-
-    #[test]
-    fn preview_paints_centered_rows_at_normal_and_high_dpi() {
+    fn preview_paints_strips_and_left_aligned_rows_at_normal_and_high_dpi() {
         unsafe {
             let pill = create_pill(null_mut());
             assert!(!pill.is_null());
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);
-            let face = GetSysColor(COLOR_BTNFACE);
-            let background = if high_contrast() {
-                face
-            } else {
-                blend_color(face, GetSysColor(COLOR_BTNTEXT), 1)
-            };
+            let colors = Colors::current(high_contrast());
             for dpi in [96, 144] {
-                let font = create_indicator_font(dpi, 14);
-                assert!(!font.is_null());
-                let previous_font = SelectObject(dc, font);
-                SetWindowLongPtrW(pill, 0, font as isize);
+                let px = |value| scale_preview(value, dpi);
                 SetWindowLongPtrW(pill, GWLP_USERDATA, dpi as isize);
-                let line = line_height(dc, dpi);
-                let padding = scale_preview(PREVIEW_VERTICAL_PADDING, dpi);
-                let gap = scale_preview(PREVIEW_LINE_GAP, dpi);
-                let width = scale_preview(300, dpi);
+                set_bar_style(pill, BarState::Listening, Locale::English, false, 0);
+                let width = px(560);
                 for rows in 1..=3 {
-                    let height = preview_text_height(rows, line, dpi) + 2 * padding;
+                    let height = bar_height(rows, dpi);
+                    if dpi == 96 {
+                        assert_eq!(height, 85 + rows * 22);
+                    }
                     let bitmap = CreateCompatibleBitmap(screen, width, height);
-                    assert!(!bitmap.is_null());
-                    let previous_bitmap = SelectObject(dc, bitmap);
-                    let sample = vec!["Agjp & Agjp"; rows as usize].join("\r\n");
+                    let previous = SelectObject(dc, bitmap);
+                    let sample = vec!["Agjp & 听写"; rows as usize].join("\r\n");
                     SetWindowTextW(pill, wide(&sample).as_ptr());
-                    let mut area = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: height,
-                    };
-                    AdjustWindowRect(&mut area, WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, 0);
                     SetWindowPos(
                         pill,
                         null_mut(),
                         0,
                         0,
-                        area.right - area.left,
-                        area.bottom - area.top,
+                        width,
+                        height,
                         SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                     SendMessageW(pill, WM_PRINTCLIENT, dc as WPARAM, 0);
-                    let ink = |y| {
-                        ((width / 4)..(3 * width / 4)).any(|x| GetPixel(dc, x, y) != background)
-                    };
-                    assert!(!(0..padding).any(ink));
-                    assert!(!(height - padding..height).any(ink));
-                    for row in 0..rows {
-                        let top = padding + row * (line + gap);
-                        assert!((top..top + line).any(ink));
-                        if row + 1 < rows {
-                            assert!(!(top + line..top + line + gap).any(ink));
-                        }
+                    let (edge, strip) = (px(1), px(STRIP_HEIGHT));
+                    let (head, foot) = (edge + strip, height - 2 * edge - strip);
+                    for y in [0, head, foot, height - 1] {
+                        assert_eq!(GetPixel(dc, width / 2, y), colors.line, "line at {y}");
                     }
-                    SetWindowLongPtrW(pill, PILL_BADGE_SLOT, PreviewBadge::Dismiss as isize + 1);
-                    SendMessageW(pill, WM_PRINTCLIENT, dc as WPARAM, 0);
-                    let welcome = if high_contrast() {
-                        face
-                    } else {
-                        rgb(255, 255, 255)
-                    };
-                    assert_eq!(GetPixel(dc, width / 2, 0), welcome);
-                    SetWindowLongPtrW(pill, PILL_BADGE_SLOT, 0);
-                    SelectObject(dc, previous_bitmap);
+                    for (x, y, color) in [
+                        (width / 2, head / 2, colors.raised),
+                        (width / 2, head + edge, colors.ground),
+                        (edge, height - 2 * edge, colors.raised),
+                        (width - 2 * edge, height - 2 * edge, colors.ground),
+                    ] {
+                        assert_eq!(GetPixel(dc, x, y), color, "({x}, {y})");
+                    }
+                    // The microphone has the same space on both sides.
+                    let ink: Vec<_> = (edge..edge + mic_cell(dpi))
+                        .filter(|&x| {
+                            (foot + edge..height - edge)
+                                .any(|y| GetPixel(dc, x, y) != colors.raised)
+                        })
+                        .collect();
+                    assert_eq!(
+                        ink[0] - edge,
+                        edge + mic_cell(dpi) - 1 - ink[ink.len() - 1],
+                        "{dpi} dpi"
+                    );
+                    for row in 0..rows {
+                        let top = head + edge + px(9) + row * px(22);
+                        let ink = |x: i32| {
+                            (top..top + px(22)).any(|y| GetPixel(dc, x, y) != colors.ground)
+                        };
+                        assert!((px(15)..px(28)).any(ink));
+                        assert!(!(edge..px(14)).any(ink) && !ink(width / 2));
+                    }
+                    SelectObject(dc, previous);
                     DeleteObject(bitmap);
                 }
-                SetWindowLongPtrW(pill, 0, 0);
-                SelectObject(dc, previous_font);
-                DeleteObject(font);
             }
             DeleteDC(dc);
             ReleaseDC(null_mut(), screen);
             DestroyWindow(pill);
         }
+    }
+
+    #[test]
+    fn marks_the_lines_that_come_from_dflow() {
+        use SystemText::*;
+        let text = "one\ntwo\nthree";
+        assert_eq!(None.paragraphs(text), [(false, text)]);
+        assert_eq!(
+            All.paragraphs(text),
+            [(true, "one"), (true, "two"), (true, "three")]
+        );
+        assert_eq!(
+            FirstLine.paragraphs(text),
+            [(true, "one"), (false, "two"), (false, "three")]
+        );
+        assert_eq!(
+            LastLine.paragraphs(text),
+            [(false, "one\ntwo"), (true, "three")]
+        );
     }
 
     #[test]

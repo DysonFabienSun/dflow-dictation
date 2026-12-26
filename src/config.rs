@@ -258,6 +258,15 @@ impl Config {
             .unwrap_or(Ok(true))
     }
 
+    pub fn tray_reduce_motion(&self) -> Result<bool, String> {
+        boolean(
+            table(&self.document, "tray", self.locale)?,
+            "reduce_motion",
+            self.locale,
+        )
+        .map(|value| value.unwrap_or(false))
+    }
+
     pub fn tray_preview_anchor(&self) -> Option<(f64, f64)> {
         let anchor = self
             .document
@@ -317,22 +326,24 @@ impl Config {
         settings: Settings,
         hotkey: Hotkey,
         show_launch_preview: bool,
+        reduce_motion: bool,
     ) -> Result<(), SaveError> {
-        self.save_with_tray(settings, Some((hotkey, show_launch_preview)))
+        self.save_with_tray(settings, Some((hotkey, show_launch_preview, reduce_motion)))
     }
 
     fn save_with_tray(
         &mut self,
         settings: Settings,
-        tray: Option<(Hotkey, bool)>,
+        tray: Option<(Hotkey, bool, bool)>,
     ) -> Result<(), SaveError> {
         let locale = self.locale;
         self.ensure_saveable()?;
         let mut document = self.document.clone();
-        if let Some((hotkey, show_launch_preview)) = tray {
+        if let Some((hotkey, show_launch_preview, reduce_motion)) = tray {
             table(&document, "tray", locale).map_err(SaveError::Message)?;
             set_optional(&mut document, "tray", "hotkey", Some(&hotkey.to_string()));
             document["tray"]["show_launch_preview"] = value(show_launch_preview);
+            document["tray"]["reduce_motion"] = value(reduce_motion);
         }
         set_optional(
             &mut document,
@@ -570,6 +581,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reduce_motion_defaults_off_and_round_trips_with_other_tray_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        std::fs::write(&path, "[tray]\npreview_anchor = [0.5, 0.8]\ncustom = 42\n").unwrap();
+        let mut config = Config::load(path.clone());
+        assert_eq!(config.tray_reduce_motion(), Ok(false));
+        config
+            .save_tray(config.settings.clone(), Hotkey::default(), true, true)
+            .unwrap();
+        let saved = Config::load(path.clone());
+        assert_eq!(saved.tray_reduce_motion(), Ok(true));
+        assert_eq!(saved.tray_preview_anchor(), Some((0.5, 0.8)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("custom = 42"));
+        std::fs::write(
+            &path,
+            text.replace("reduce_motion = true", "reduce_motion = 1"),
+        )
+        .unwrap();
+        assert!(Config::load(path).tray_reduce_motion().is_err());
+    }
+
+    #[test]
     fn preview_anchor_round_trips_and_preserves_current_settings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("dflow.toml");
@@ -681,7 +715,7 @@ mod tests {
         let mut tray = Config::load(tray);
         assert_eq!(tray.tray_hotkey().unwrap(), Hotkey::default());
         assert!(tray.tray_launch_preview().unwrap());
-        tray.save_tray(tray.settings.clone(), alternate, false)
+        tray.save_tray(tray.settings.clone(), alternate, false, false)
             .unwrap();
         let mut scratchpad = Config::load(scratchpad);
         let mut settings = scratchpad.settings.clone();
@@ -824,7 +858,8 @@ mod tests {
             language: Language::English,
             ..tray.settings.clone()
         };
-        tray.save_tray(english, Hotkey::default(), true).unwrap();
+        tray.save_tray(english, Hotkey::default(), true, false)
+            .unwrap();
         assert_eq!(tray.locale, Locale::SimplifiedChinese);
         let mut scratchpad = Config::load(path.clone());
         assert_eq!(scratchpad.locale, Locale::English);

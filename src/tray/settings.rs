@@ -45,6 +45,7 @@ const CHECK_CHATGPT: i32 = 115;
 const NETWORK_STATUS: i32 = 116;
 const RESTART_NOW: i32 = 117;
 const END_PERIOD: i32 = 118;
+const REDUCE_MOTION: i32 = 119;
 const HOTKEY_LABEL: i32 = 201;
 const DEVICE_LABEL: i32 = 202;
 const AUTH_LABEL: i32 = 203;
@@ -292,6 +293,7 @@ impl Dialog {
             (RESTART_HINT, ""),
             (RESTART_NOW, locale.text("Restart now", "立即重启")),
             (GENERAL_GROUP, locale.text("General", "常规")),
+            (REDUCE_MOTION, locale.text("Reduce motion", "减少动态效果")),
             (DICTATION_GROUP, locale.text("Dictation", "听写")),
             (TRANSCRIPT_GROUP, locale.text("Transcript", "听写结果")),
             (CONNECTION_GROUP, locale.text("Connection", "网络与登录")),
@@ -344,6 +346,11 @@ impl Dialog {
             hwnd,
             LAUNCH_PREVIEW,
             self.config.tray_launch_preview().unwrap_or(true),
+        );
+        check(
+            hwnd,
+            REDUCE_MOTION,
+            self.config.tray_reduce_motion().unwrap_or(false),
         );
         self.set_devices(hwnd, Ok(Vec::new()));
         self.check_login();
@@ -650,6 +657,7 @@ impl Dialog {
             hotkey,
             checked(hwnd, STARTUP),
             checked(hwnd, LAUNCH_PREVIEW),
+            checked(hwnd, REDUCE_MOTION),
         );
         if let Err(error) = result {
             if let Some(binding) = next {
@@ -694,6 +702,7 @@ impl Dialog {
         hotkey: Hotkey,
         startup: bool,
         show_launch_preview: bool,
+        reduce_motion: bool,
     ) -> Result<(), String> {
         let locale = self.config.locale;
         let desired = if startup {
@@ -713,7 +722,10 @@ impl Dialog {
                 format!("{hint} {error}")
             })?;
         }
-        if let Err(error) = self.config.save_tray(settings, hotkey, show_launch_preview) {
+        if let Err(error) =
+            self.config
+                .save_tray(settings, hotkey, show_launch_preview, reduce_motion)
+        {
             let message = match error {
                 SaveError::ChangedOnDisk => locale
                     .text(
@@ -1302,6 +1314,44 @@ mod tests {
         unsafe { DestroyWindow(hwnd) };
     }
 
+    fn assert_general_row_fits(hwnd: HWND) {
+        use windows_sys::Win32::{
+            Foundation::{RECT, SIZE},
+            Graphics::Gdi::*,
+        };
+        unsafe {
+            let bounds = |id| {
+                let control = GetDlgItem(hwnd, id);
+                let mut rect = RECT::default();
+                assert_ne!(GetWindowRect(control, &mut rect), 0);
+                rect
+            };
+            let group = bounds(GENERAL_GROUP);
+            let mut right = group.left;
+            let top = bounds(STARTUP).top;
+            for id in [STARTUP, LAUNCH_PREVIEW, REDUCE_MOTION] {
+                let control = GetDlgItem(hwnd, id);
+                let rect = bounds(id);
+                assert!(rect.left > right && rect.right < group.right);
+                assert_eq!(rect.top, top);
+                let dc = GetDC(control);
+                let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+                let previous = SelectObject(dc, font);
+                let units = wide(&get(hwnd, id));
+                let mut size = SIZE::default();
+                assert_ne!(
+                    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32 - 1, &mut size),
+                    0
+                );
+                SelectObject(dc, previous);
+                ReleaseDC(control, dc);
+                assert!(size.cx + GetSystemMetrics(SM_CXMENUCHECK) + 4 <= rect.right - rect.left);
+                assert!(size.cy <= rect.bottom - rect.top);
+                right = rect.right;
+            }
+        }
+    }
+
     #[test]
     fn settings_dialog_displays_and_saves_the_shared_language() {
         let directory = tempfile::tempdir().unwrap();
@@ -1333,6 +1383,9 @@ mod tests {
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
         assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动时显示提示");
+        assert_eq!(get(hwnd, REDUCE_MOTION), "减少动态效果");
+        assert!(!checked(hwnd, REDUCE_MOTION));
+        assert_general_row_fits(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "在听写结果末尾添加句号");
         assert!(!checked(hwnd, END_PERIOD));
         assert_ne!(
@@ -1375,6 +1428,8 @@ mod tests {
         select_language(1);
         unsafe { SendDlgItemMessageW(hwnd, END_PERIOD, BM_CLICK, 0, 0) };
         assert!(checked(hwnd, END_PERIOD));
+        unsafe { SendDlgItemMessageW(hwnd, REDUCE_MOTION, BM_CLICK, 0, 0) };
+        assert!(checked(hwnd, REDUCE_MOTION));
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
@@ -1382,6 +1437,9 @@ mod tests {
         dialog.populate(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "Interface language");
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
+        assert_eq!(get(hwnd, REDUCE_MOTION), "Reduce motion");
+        assert!(checked(hwnd, REDUCE_MOTION));
+        assert_general_row_fits(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
         assert!(checked(hwnd, END_PERIOD));
         unsafe { DestroyWindow(hwnd) };

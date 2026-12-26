@@ -1,4 +1,9 @@
-use crate::{overlay::*, settings};
+use crate::{
+    overlay::*,
+    paint::{BarFont, Style},
+    ruler::{self, LevelHistory},
+    settings,
+};
 use dflow::{
     audio::{Kept, Session, Unfinished, Update},
     clipboard::{Clipboard, ClipboardFeedback},
@@ -45,6 +50,7 @@ const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
 /// How long an interrupted dictation can still be restored.
 const RESTORE_WINDOW: Duration = Duration::from_secs(60 * 60);
 const TICK_MS: u32 = 30;
+const SHORT_NOTICE_TIME: Duration = Duration::from_secs(2);
 const TIMER: usize = 1;
 const SETTINGS: u32 = 1;
 const CANCEL: u32 = 2;
@@ -121,6 +127,7 @@ enum HoldInput {
 struct DictationHold {
     started_at: Instant,
     input: HoldInput,
+    badge: PreviewBadge,
 }
 
 enum CopyOrigin {
@@ -165,65 +172,51 @@ impl Recording {
         !self.transcript.trim().is_empty()
     }
 
-    fn preview_badge(&self) -> PreviewBadge {
-        match self.phase {
+    fn preview_badge(&self) -> Option<PreviewBadge> {
+        Some(match self.phase {
             Phase::Cleaning => PreviewBadge::SkipCleanup,
-            Phase::Transcribing(_) => PreviewBadge::Transcribing,
+            Phase::Transcribing(_) => return None,
             Phase::Recording if self.can_stop => PreviewBadge::Stop,
             Phase::Recording => PreviewBadge::Cancel,
             Phase::Stalled => PreviewBadge::HoldCancel,
-        }
+        })
     }
 
-    fn status(&self, locale: Locale) -> String {
-        if self.previewing() {
-            if self.phase.transcribing() && self.end_period && !self.cleanup {
-                return end_with_period(&self.transcript);
-            }
-            return self.transcript.clone();
-        }
-        if self.reconnecting && self.phase == Phase::Recording {
-            return locale
-                .text(
-                    "Reconnecting… · Recording continues",
-                    "正在重新连接… · 录音仍在继续",
-                )
-                .into();
-        }
-        if self.restored && self.phase == Phase::Recording {
-            return locale
-                .text(
-                    "Previous recording restored · Keep talking or stop",
-                    "已恢复上次录音 · 可继续说话或停止",
-                )
-                .into();
-        }
-        let activity = if self.phase != Phase::Recording {
-            locale.text("Transcribing…", "正在转写…")
-        } else if self.quiet {
-            locale.text(
-                "Listening… · Microphone is quiet",
-                "正在录音… · 麦克风音量过低",
-            )
-        } else if self.listening {
-            locale.text("Listening…", "正在录音…")
-        } else {
-            locale.text("Starting microphone…", "正在启动麦克风…")
+    fn bar_content(&self, locale: Locale, held_badge: Option<PreviewBadge>) -> PreviewContent {
+        let state = match self.phase {
+            Phase::Cleaning => BarState::Cleanup,
+            Phase::Transcribing(_) => BarState::Transcribing,
+            Phase::Stalled => BarState::Stalled,
+            Phase::Recording if self.reconnecting => BarState::Reconnecting,
+            Phase::Recording if self.restored => BarState::Restored,
+            Phase::Recording if self.quiet => BarState::Quiet,
+            Phase::Recording if !self.listening && !self.previewing() => BarState::Starting,
+            Phase::Recording if !self.can_stop => BarState::ListeningEarly,
+            Phase::Recording => BarState::Listening,
         };
-        if !self.can_stop {
-            format!(
-                "{activity} · {}",
-                locale.text("Press again to discard", "再按一次将丢弃录音")
-            )
-        } else if self.phase == Phase::Recording && self.listening && !self.quiet {
-            locale
-                .text(
-                    "Listening… · Waiting for transcript",
-                    "正在录音… · 等待转写",
-                )
-                .into()
+        let hint = !self.previewing();
+        let text = if hint {
+            state.hint(locale).into()
+        } else if self.phase.transcribing() && self.end_period && !self.cleanup {
+            end_with_period(&self.transcript)
         } else {
-            activity.into()
+            self.transcript.clone()
+        };
+        let badge = held_badge.or_else(|| self.preview_badge());
+        PreviewContent {
+            state: if held_badge.is_some() {
+                BarState::Holding
+            } else {
+                state
+            },
+            text,
+            hint,
+            system: if hint {
+                SystemText::All
+            } else {
+                SystemText::None
+            },
+            badge,
         }
     }
 }
@@ -239,11 +232,13 @@ struct App {
     previous: Option<(Unfinished, Instant)>,
     /// A cancelled transcription that has yet to hand over its recording.
     waiting: Option<Kept>,
-    pill_font: Option<(i32, HFONT)>,
     preview_anchor: Option<(f64, f64)>,
     preview_drag: Option<PreviewDrag>,
     preview_monitor: Option<HMONITOR>,
     preview_content: Option<PreviewContent>,
+    level_history: LevelHistory,
+    reduce_motion: bool,
+    ruler_epoch: Instant,
     move_preview: bool,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
@@ -254,8 +249,9 @@ struct App {
     hold: Option<DictationHold>,
     last_transcript: Option<String>,
     recording_id: u64,
-    completed_preview: Option<PreviewBadge>,
+    completed_preview: Option<BarState>,
     status_until: Option<Instant>,
+    error_duration: Duration,
     partial_error: Option<String>,
     clipboard: Clipboard,
     copies_pending: VecDeque<CopyOrigin>,
@@ -403,11 +399,13 @@ pub fn run(mut config: Config) -> Result<(), String> {
         restore_shortcut: create_preview_shortcut(pill),
         previous: None,
         waiting: None,
-        pill_font: None,
         preview_anchor: config.tray_preview_anchor(),
         preview_drag: None,
         preview_monitor: None,
         preview_content: None,
+        level_history: LevelHistory::default(),
+        reduce_motion: config.tray_reduce_motion().unwrap_or(false),
+        ruler_epoch: Instant::now(),
         move_preview: false,
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
@@ -419,6 +417,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         recording_id: 0,
         completed_preview: None,
         status_until: None,
+        error_duration: FAILURE_NOTICE_TIME,
         partial_error: None,
         clipboard: Clipboard::new(),
         copies_pending: VecDeque::new(),
@@ -443,7 +442,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         .and_then(|hotkey| Binding::register(hwnd, hotkey, 1, locale));
     match binding {
         Ok(binding) => app.binding = Some(binding),
-        Err(error) => app.notice(&error),
+        Err(error) => app.error_notice_for(&error, SHORT_NOTICE_TIME),
     }
     if !app.add_icon() {
         return Err(locale
@@ -473,16 +472,17 @@ pub fn run(mut config: Config) -> Result<(), String> {
             Err(error) => message(hwnd, &error),
         }
         config = Config::load_for(config.path.clone(), Some(locale));
+        app.reduce_motion = config.tray_reduce_motion().unwrap_or(false);
     }
     if let Some(error) = config.error.as_deref() {
-        app.notice(error);
+        app.error_notice_for(error, SHORT_NOTICE_TIME);
     } else if config.settings.cloud_dictation == Some(true)
         && let Some(binding) = app.binding
     {
         match config.tray_launch_preview() {
             Ok(true) => app.show_launch_preview(binding.hotkey),
             Ok(false) => {}
-            Err(error) => app.notice(&error),
+            Err(error) => app.error_notice_for(&error, SHORT_NOTICE_TIME),
         }
     }
     app.sync_timer();
@@ -680,10 +680,17 @@ impl App {
     }
 
     fn begin_hold(&mut self, input: HoldInput, now: Instant) {
-        if self.hold.is_none() && self.recording.as_ref().is_some_and(|r| r.phase.holdable()) {
+        if self.hold.is_none()
+            && let Some(badge) = self
+                .recording
+                .as_ref()
+                .filter(|r| r.phase.holdable())
+                .and_then(Recording::preview_badge)
+        {
             self.hold = Some(DictationHold {
                 started_at: now,
                 input,
+                badge,
             });
             self.recording_status();
         }
@@ -748,6 +755,7 @@ impl App {
                 self.previous = None;
             }
             self.recording_id += 1;
+            self.level_history = LevelHistory::default();
             self.recording = Some(Recording {
                 session: Session::start_from_config(self.path.clone(), self.locale),
                 started_at: at,
@@ -812,6 +820,7 @@ impl App {
                         format!("按 {hotkey} 开始听写，再按一次停止并复制"),
                 },
             ),
+            BarState::StartupTip,
             Some(PreviewBadge::Dismiss),
         );
         self.status_until = Some(Instant::now() + LAUNCH_PREVIEW_TIME);
@@ -826,6 +835,7 @@ impl App {
                 "Drag this preview anywhere. It will appear here next time.\nThis is how your words will look while you dictate. The preview grows to three lines and keeps the newest words in view.",
                 "拖动预览条到任意位置，下次会显示在这里\n听写时，文字会这样实时显示在预览条中，\n最多三行，始终显示最新内容。",
             ),
+            BarState::MovePreview,
             Some(PreviewBadge::MoveDone),
         );
     }
@@ -1020,7 +1030,15 @@ impl App {
                 self.history_failed();
             }
         }
-        self.update_preview_progress(Instant::now());
+        let now = Instant::now();
+        if let Some(recording) = &self.recording
+            && recording.phase == Phase::Recording
+        {
+            self.level_history.push(now, recording.session.level());
+        }
+        if let Some(content) = &self.preview_content {
+            self.update_ruler(content.state, now);
+        }
         self.keep_overlay_on_top();
     }
 
@@ -1045,39 +1063,56 @@ impl App {
         }
     }
 
-    fn update_preview_progress(&self, now: Instant) {
-        let hwnd = self.preview_shortcut;
-        if hwnd.is_null() || unsafe { IsWindowVisible(hwnd) } == 0 {
+    fn update_ruler(&self, state: BarState, now: Instant) {
+        if state == BarState::Notice || self.pill.is_null() {
             return;
         }
-        unsafe {
-            let action = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            let Some(badge) = PreviewBadge::from_id(action) else {
-                return;
-            };
-            let progress = if badge == PreviewBadge::Holding {
-                self.hold.map(|hold| {
-                    now.saturating_duration_since(hold.started_at)
-                        .min(ABORT_HOLD)
-                        .as_millis() as isize
-                })
-            } else if badge.working() {
-                Some((GetWindowLongPtrW(hwnd, 0) + TICK_MS as isize) % PROGRESS_CYCLE_MS)
+        let restored = self
+            .recording
+            .as_ref()
+            .is_some_and(|recording| recording.restored && recording.phase == Phase::Recording);
+        let progress = if state == BarState::Holding {
+            self.hold.map_or(0.0, |hold| {
+                now.saturating_duration_since(hold.started_at).as_secs_f32()
+                    / ABORT_HOLD.as_secs_f32()
+            })
+        } else if let Some(duration) = state.countdown() {
+            let duration = if state == BarState::Error {
+                self.error_duration
             } else {
-                self.status_until
-                    .zip(PreviewBadge::countdown(action))
-                    .map(|(until, duration)| {
-                        until
-                            .saturating_duration_since(now)
-                            .min(duration)
-                            .as_millis() as isize
-                    })
+                duration
             };
-            if let Some(progress) = progress {
-                SetWindowLongPtrW(hwnd, 0, progress);
-                InvalidateRect(hwnd, null(), 0);
-            }
-        }
+            self.status_until.map_or(1.0, |until| {
+                until.saturating_duration_since(now).as_secs_f32() / duration.as_secs_f32()
+            })
+        } else {
+            (now.saturating_duration_since(self.ruler_epoch).as_millis() % PROGRESS_CYCLE_MS) as f32
+                / PROGRESS_CYCLE_MS as f32
+        };
+        let Some(bar) = window_bounds(self.pill) else {
+            return;
+        };
+        let dpi = (unsafe { GetWindowLongPtrW(self.pill, GWLP_USERDATA) } as i32)
+            .abs()
+            .max(96);
+        let button = self.preview_shortcut;
+        let right = window_bounds(button)
+            .filter(|_| unsafe { IsWindowVisible(button) } != 0)
+            .map_or(bar.right - scale_preview(1, dpi), |button| button.left)
+            - bar.left;
+        set_ruler(
+            self.pill,
+            right,
+            ruler::marks(
+                mark_count(right, dpi),
+                state,
+                &self.level_history,
+                now,
+                restored,
+                progress.clamp(0.0, 1.0),
+                self.reduce_motion,
+            ),
+        );
     }
 
     fn finish_recording(&mut self, cleaned: Option<String>) {
@@ -1107,12 +1142,18 @@ impl App {
             );
             return;
         }
-        self.completed_preview = Some(PreviewBadge::Copying);
-        let preview = recording.cleanup_error.map_or_else(
-            || transcript.clone(),
-            |error| format!("{transcript}\n{error}"),
-        );
-        self.indicator(&preview, self.completed_preview);
+        self.completed_preview = Some(BarState::Copying);
+        let (text, system) = match recording.cleanup_error {
+            Some(error) => (format!("{transcript}\n{error}"), SystemText::LastLine),
+            None => (transcript.clone(), SystemText::None),
+        };
+        self.show_bar(PreviewContent {
+            state: BarState::Copying,
+            hint: false,
+            system,
+            text,
+            badge: None,
+        });
         for hwnd in [
             self.pill,
             self.preview_shortcut,
@@ -1143,7 +1184,7 @@ impl App {
                     "Could not copy the partial transcript. It is in history and the tray menu.",
                     "无法复制部分听写结果，可在历史记录和托盘菜单中找到",
                 );
-                self.error_notice(&format!("{error}\n{hint}"));
+                self.dictation_error(&format!("{error}\n{hint}"));
             }
             return;
         }
@@ -1157,13 +1198,18 @@ impl App {
                 } else {
                     PreviewBadge::CopyFailed
                 };
-                self.completed_preview = Some(badge);
+                let state = if copied {
+                    BarState::Copied
+                } else {
+                    BarState::CopyFailed
+                };
+                self.completed_preview = Some(state);
                 self.status_until = Some(Instant::now() + COMPLETED_PREVIEW_TIME);
-                let mut area = RECT::default();
-                if !self.pill.is_null() && unsafe { GetWindowRect(self.pill, &mut area) } != 0 {
-                    let dpi = unsafe { GetDpiForWindow(self.pill) }.max(96) as i32;
-                    self.set_pill_badge(Some(badge));
-                    self.show_preview_shortcut(Some(badge), area.right, area.top, dpi);
+                if let Some(mut content) = self.preview_content.take() {
+                    content.state = state;
+                    content.badge = Some(badge);
+
+                    self.show_bar(content);
                 }
                 return;
             }
@@ -1207,7 +1253,7 @@ impl App {
                 "部分听写结果已复制并保存到历史记录",
             );
             self.partial_error = Some(error.into());
-            self.error_notice(format!("{error}\n{hint}\n{restore_hint}").trim_end());
+            self.dictation_error(format!("{error}\n{hint}\n{restore_hint}").trim_end());
             let transcript = if recording.end_period {
                 end_with_period(&recording.transcript)
             } else {
@@ -1217,7 +1263,7 @@ impl App {
             self.last_transcript = Some(transcript);
             self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
         } else {
-            self.error_notice(format!("{error}\n{restore_hint}").trim_end());
+            self.dictation_error(format!("{error}\n{restore_hint}").trim_end());
         }
     }
 
@@ -1333,6 +1379,12 @@ impl App {
                 }
                 let restart =
                     settings::open(self.hwnd, &self.path, &mut self.binding, self.locale, false);
+                self.reduce_motion = Config::load_for(self.path.clone(), Some(self.locale))
+                    .tray_reduce_motion()
+                    .unwrap_or(false);
+                if let Some(content) = &self.preview_content {
+                    self.update_ruler(content.state, Instant::now());
+                }
                 self.set_tooltip();
                 unsafe {
                     Shell_NotifyIconW(NIM_MODIFY, &self.icon);
@@ -1384,17 +1436,6 @@ impl App {
                 KillTimer(self.hwnd, TIMER);
             }
             self.timer = false;
-        }
-    }
-
-    fn set_pill_badge(&self, badge: Option<PreviewBadge>) {
-        unsafe {
-            SetWindowLongPtrW(
-                self.pill,
-                PILL_BADGE_SLOT,
-                badge.map_or(0, |badge| badge as isize + 1),
-            );
-            InvalidateRect(self.pill, null(), 0);
         }
     }
 
@@ -1469,15 +1510,9 @@ impl App {
                 .then(|| window_bounds(hwnd))
                 .flatten()
         });
-        let button_row = buttons
-            .iter()
-            .flatten()
-            .map(|button| pill.top - button.top)
-            .max()
-            .unwrap_or(0);
         let width = (pill.right - pill.left).min(work.right - work.left);
         let height = pill.bottom - pill.top;
-        let (left, top) = place_bar(work, width, height, button_row, Some(anchor), dpi as i32);
+        let (left, top) = place_bar(work, width, height, Some(anchor), dpi as i32);
         place_preview_window(self.pill, left, top, width, height);
         for (hwnd, bounds) in shortcuts.into_iter().zip(buttons) {
             if let Some(bounds) = bounds {
@@ -1520,27 +1555,28 @@ impl App {
         true
     }
 
-    fn indicator(&mut self, text: &str, badge: Option<PreviewBadge>) {
-        self.indicator_with_pill_badge(text, badge, badge);
+    fn indicator(&mut self, text: &str, state: BarState, badge: Option<PreviewBadge>) {
+        let system = match state {
+            BarState::Notice | BarState::Error | BarState::StartupTip => SystemText::All,
+            BarState::MovePreview => SystemText::FirstLine,
+            _ => SystemText::None,
+        };
+        self.show_bar(PreviewContent {
+            state,
+            hint: false,
+            system,
+            text: text.to_owned(),
+            badge,
+        });
     }
 
-    fn indicator_with_pill_badge(
-        &mut self,
-        text: &str,
-        badge: Option<PreviewBadge>,
-        pill_badge: Option<PreviewBadge>,
-    ) {
-        if badge != Some(PreviewBadge::MoveDone)
+    fn show_bar(&mut self, content: PreviewContent) {
+        if content.badge != Some(PreviewBadge::MoveDone)
             && std::mem::take(&mut self.move_preview)
             && !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
         {
             self.preview_monitor = None;
         }
-        let content = PreviewContent {
-            text: text.to_owned(),
-            badge,
-            pill_badge,
-        };
         self.render_indicator(&content);
         self.preview_content = Some(content);
     }
@@ -1552,11 +1588,12 @@ impl App {
         let PreviewContent {
             ref text,
             badge,
-            pill_badge,
+            state,
+            hint,
+            system,
         } = *content;
         let text = text.as_str();
-        let shortcut = badge.filter(|&badge| badge != PreviewBadge::Listening);
-        let preview = self.recording.is_some() || shortcut.is_some();
+        let preview = state != BarState::Notice;
         let target = unsafe { GetForegroundWindow() };
         let work = self
             .preview_monitor
@@ -1571,7 +1608,6 @@ impl App {
             target
         };
         let dpi = unsafe { GetDpiForWindow(dpi_target) }.max(96) as i32;
-        self.update_indicator_font(dpi);
         let width = (if preview {
             560
         } else if text.lines().any(|line| line.width() > 26) {
@@ -1581,42 +1617,32 @@ impl App {
         }) * dpi
             / 96;
         let width = width.min(work.right - work.left);
-        let border_x = unsafe { GetSystemMetricsForDpi(SM_CXBORDER, dpi as u32) };
-        let border_y = unsafe { GetSystemMetricsForDpi(SM_CYBORDER, dpi as u32) };
         let rendered;
+        let mut italic = 0;
         let (text, height) = if preview {
-            let content_width =
-                (width - 2 * (border_x + scale_preview(PREVIEW_SIDE_PADDING, dpi))).max(1);
-            let (wrapped, line_height) =
-                if matches!(badge, Some(PreviewBadge::Dismiss | PreviewBadge::MoveDone))
-                    && let Some((title, instructions)) = text.split_once('\n')
-                {
-                    let (title, line_height) = self.fit_preview(title, content_width, dpi);
-                    let wrapped = if badge == Some(PreviewBadge::MoveDone) {
-                        let instructions = instructions
-                            .lines()
-                            .map(|line| self.fit_preview(line, content_width, dpi).0)
-                            .collect::<Vec<_>>()
-                            .join("\r\n");
-                        let remaining = PREVIEW_LINES.saturating_sub(title.lines().count());
-                        let skip = instructions.lines().count().saturating_sub(remaining);
-                        title
-                            .lines()
-                            .chain(instructions.lines().skip(skip))
-                            .collect::<Vec<_>>()
-                            .join("\r\n")
-                    } else {
-                        let (instructions, _) = self.fit_preview(instructions, content_width, dpi);
-                        format!("{title}\r\n{instructions}")
-                    };
-                    (wrapped, line_height)
-                } else {
-                    self.fit_preview(text, content_width, dpi)
-                };
-            rendered = wrapped;
-            let rows = rendered.lines().count().max(1) as i32;
-            let height = preview_text_height(rows, line_height, dpi)
-                + 2 * (border_y + scale_preview(PREVIEW_VERTICAL_PADDING, dpi));
+            let content_width = (width - 2 * scale_preview(1 + PREVIEW_SIDE_PADDING, dpi)).max(1);
+            // Startup keeps the title in the window text for accessibility.
+            let (title, body) = if state == BarState::StartupTip {
+                let (title, body) = text.split_once('\n').unwrap_or(("", text));
+                (Some(title), body)
+            } else {
+                (None, text)
+            };
+            let mut rows = Vec::new();
+            for (from_dflow, paragraph) in system.paragraphs(body) {
+                let wrapped = self.fit_preview(paragraph, from_dflow, content_width, dpi);
+                for row in wrapped.lines() {
+                    italic |= u16::from(from_dflow) << rows.len().min(15);
+                    rows.push(row.to_owned());
+                }
+            }
+            let wrapped = rows.join("\r\n");
+            let height = bar_height(rows.len().max(1) as i32, dpi);
+            rendered = if let Some(title) = title {
+                format!("{title}\r\n{wrapped}")
+            } else {
+                wrapped
+            };
             (rendered.as_str(), height)
         } else {
             (
@@ -1624,184 +1650,113 @@ impl App {
                 scale_preview(if text.contains('\n') { 68 } else { 36 }, dpi),
             )
         };
-        let left_badge = if self.move_preview {
-            Some(PreviewBadge::MoveReset)
-        } else {
-            self.last_transcript
-                .as_ref()
-                .map(|_| PreviewBadge::CopyLast)
-        };
-        let button_row = self.preview_button_row(shortcut, left_badge, dpi);
-        let (left, top) = place_bar(work, width, height, button_row, self.preview_anchor, dpi);
-        self.set_pill_badge(pill_badge);
+        let (left, top) = place_bar(work, width, height, self.preview_anchor, dpi);
+        set_bar_style(self.pill, state, self.locale, hint, italic);
         unsafe {
             SetWindowLongPtrW(
                 self.pill,
                 GWLP_USERDATA,
                 if preview { dpi } else { -dpi } as isize,
             );
-            SetWindowLongPtrW(
-                self.pill,
-                PILL_WELCOME_SLOT,
-                if badge == Some(PreviewBadge::Dismiss) {
-                    welcome_prefix(self.locale).encode_utf16().count() as isize
-                } else {
-                    0
-                },
-            );
         }
-        set_preview_text(self.pill, &wide(text));
+        if set_preview_text(self.pill, &wide(text)) {
+            unsafe { InvalidateRect(self.pill, null(), 0) };
+        }
         place_preview_window(self.pill, left, top, width, height);
-        self.show_preview_shortcut(shortcut, left + width, top, dpi);
-        if !self.copy_shortcut.is_null() {
-            if let Some(badge) = left_badge {
-                let ready =
-                    (badge == PreviewBadge::CopyLast && self.completed_preview.is_some()) as isize;
-                unsafe {
-                    if SetWindowLongPtrW(self.copy_shortcut, SHORTCUT_COPY_READY_SLOT, ready)
-                        != ready
-                    {
-                        InvalidateRect(self.copy_shortcut, null(), 0);
-                    }
-                }
-                self.position_preview_shortcut(self.copy_shortcut, badge, left, top, dpi);
-            } else {
-                self.hide_preview_shortcut(self.copy_shortcut);
-            }
-        }
-        if self.can_restore() && !self.restore_shortcut.is_null() {
-            let gap = scale_preview(SHORTCUT_GAP, dpi);
-            let copy = left_badge
-                .filter(|_| !self.copy_shortcut.is_null())
-                .map_or(0, |badge| self.shortcut_width(badge, dpi) + gap);
-            let needed = self.shortcut_width(PreviewBadge::Restore, dpi)
-                + shortcut.map_or(0, |badge| self.shortcut_width(badge, dpi) + gap);
-            let offset = if copy + needed <= width {
-                copy
-            } else {
-                // A long shortcut leaves no room for three. The tray menu can
-                // still copy the last transcript.
-                self.hide_preview_shortcut(self.copy_shortcut);
-                0
-            };
-            self.position_preview_shortcut(
-                self.restore_shortcut,
-                PreviewBadge::Restore,
-                left + offset,
-                top,
-                dpi,
-            );
-        } else {
-            self.hide_preview_shortcut(self.restore_shortcut);
-        }
-    }
-
-    fn show_preview_shortcut(&self, badge: Option<PreviewBadge>, right: i32, top: i32, dpi: i32) {
-        if self.preview_shortcut.is_null() {
-            return;
-        }
-        let Some(badge) = badge else {
-            self.hide_preview_shortcut(self.preview_shortcut);
-            return;
+        let bar = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
         };
-        self.position_preview_shortcut(self.preview_shortcut, badge, right, top, dpi);
+        self.layout_bar_buttons(state, badge, bar, dpi);
+        self.update_ruler(state, Instant::now());
     }
 
-    fn preview_button_row(
+    fn layout_bar_buttons(
         &self,
-        right: Option<PreviewBadge>,
-        left: Option<PreviewBadge>,
+        state: BarState,
+        main_badge: Option<PreviewBadge>,
+        bar: RECT,
         dpi: i32,
-    ) -> i32 {
-        [
-            right.filter(|_| !self.preview_shortcut.is_null()),
-            left.filter(|_| !self.copy_shortcut.is_null()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|badge| {
-            let label = badge.label(self.binding.map(|binding| binding.hotkey), self.locale);
-            ShortcutStyle::for_label_characters(label.chars()).height
-        })
-        .max()
-        .map_or(0, |height| {
-            scale_preview(height, dpi) + scale_preview(SHORTCUT_GAP, dpi)
-        })
-    }
-
-    fn shortcut_width(&self, badge: PreviewBadge, dpi: i32) -> i32 {
+    ) {
         let hotkey = self.binding.map(|binding| binding.hotkey);
-        let label = wide(&badge.label(hotkey, self.locale));
-        let label = &label[..label.len() - 1];
-        let style = ShortcutStyle::for_label(label);
-        let mut width = scale_preview(130, dpi);
-        unsafe {
-            let dc = GetDC(self.pill);
-            if !dc.is_null() {
-                let font = style.font(dpi);
-                if !font.is_null() {
-                    let previous = SelectObject(dc, font);
-                    let tracking = style.tracking(dpi);
-                    let previous_tracking = SetTextCharacterExtra(dc, tracking);
-                    width = shortcut_text_width(dc, label, tracking);
-                    SetTextCharacterExtra(dc, previous_tracking);
-                    SelectObject(dc, previous);
-                    DeleteObject(font);
-                }
-                ReleaseDC(self.pill, dc);
+        let side_badge = if state == BarState::MovePreview {
+            Some(PreviewBadge::MoveReset)
+        } else if state != BarState::Notice && self.last_transcript.is_some() {
+            Some(PreviewBadge::CopyLast)
+        } else {
+            None
+        };
+        let restore_badge = self.can_restore().then_some(PreviewBadge::Restore);
+        let dc = unsafe { GetDC(self.pill) };
+        if dc.is_null() {
+            return;
+        }
+        let [main_width, side_width, restore_width] =
+            [main_badge, side_badge, restore_badge].map(|badge| {
+                badge.map_or(0, |badge| {
+                    measure_button(dc, badge, &badge.label(hotkey, self.locale), dpi)
+                })
+            });
+        let restore_offset = state_cell_width(dc, state, self.locale, dpi);
+        unsafe { ReleaseDC(self.pill, dc) };
+        let edge = scale_preview(1, dpi);
+        let head = bar.top + edge;
+        let foot = bar.bottom - edge - scale_preview(STRIP_HEIGHT, dpi);
+        let right = bar.right - edge;
+        let restore_left = bar.left + edge + restore_offset;
+        // The state and the side buttons share the top strip. The main button
+        // sits in the bottom strip, after the voice marks.
+        for (hwnd, badge, position) in [
+            (
+                self.preview_shortcut,
+                main_badge,
+                (right - main_width, foot, main_width),
+            ),
+            (
+                self.copy_shortcut,
+                side_badge,
+                (right - side_width, head, side_width),
+            ),
+            (
+                self.restore_shortcut,
+                restore_badge,
+                (restore_left, head, restore_width),
+            ),
+        ] {
+            if hwnd.is_null() {
+                continue;
+            }
+            if let Some(badge) = badge {
+                self.position_preview_shortcut(hwnd, badge, position, dpi);
+            } else {
+                self.hide_preview_shortcut(hwnd);
             }
         }
-        let padding = if matches!(badge, PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss) {
-            42.max(style.padding)
-        } else {
-            style.padding
-        };
-        (width + scale_preview(padding, dpi)).max(scale_preview(SHORTCUT_MIN_WIDTH, dpi))
     }
 
     fn position_preview_shortcut(
         &self,
         hwnd: HWND,
         badge: PreviewBadge,
-        anchor: i32,
-        top: i32,
+        (left, top, width): (i32, i32, i32),
         dpi: i32,
     ) {
-        let left_button = matches!(
-            badge,
-            PreviewBadge::CopyLast | PreviewBadge::MoveReset | PreviewBadge::Restore
-        );
         let hotkey = self.binding.map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
-        let style = ShortcutStyle::for_label(&label[..label.len() - 1]);
-        let height = scale_preview(style.height, dpi);
+        let height = scale_preview(STRIP_HEIGHT, dpi);
         unsafe {
-            let width = self.shortcut_width(badge, dpi);
             let visible = IsWindowVisible(hwnd) != 0;
             let badge_changed = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != badge as isize;
             if badge_changed || !visible {
-                if badge != PreviewBadge::Holding && GetCapture() == hwnd {
+                if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
-                let progress = if let Some(duration) = PreviewBadge::countdown(badge as isize) {
-                    duration.as_millis() as isize
-                } else if badge.working() {
-                    PROGRESS_CYCLE_MS / 8
-                } else {
-                    0
-                };
-                SetWindowLongPtrW(hwnd, 0, progress);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, badge as isize);
             }
             let label_changed = set_preview_text(hwnd, &label);
-            let left = if left_button { anchor } else { anchor - width };
-            let top = top - height - scale_preview(SHORTCUT_GAP, dpi);
-            let mut current = RECT::default();
-            if visible && GetCapture() == hwnd && GetWindowRect(hwnd, &mut current) != 0 {
-                // Keep a pressed button under the pointer: grow leftward only.
-                let width = width.max(current.right - current.left);
-                place_preview_window(hwnd, current.right - width, current.top, width, height);
-            } else {
+            if !visible || GetCapture() != hwnd {
                 place_preview_window(hwnd, left, top, width, height);
             }
             if badge_changed || label_changed {
@@ -1812,87 +1767,59 @@ impl App {
 
     fn recording_status(&mut self) {
         if let Some(recording) = &self.recording {
-            let badge = if self.hold.is_some() {
-                PreviewBadge::Holding
-            } else {
-                recording.preview_badge()
-            };
-            let pill_badge = if badge == PreviewBadge::Holding {
-                Some(badge)
-            } else if recording.reconnecting && recording.phase == Phase::Recording {
-                Some(PreviewBadge::Reconnecting)
-            } else if recording.listening
-                || recording.phase != Phase::Recording
-                || recording.previewing()
-            {
-                Some(badge)
-            } else {
-                None
-            };
-            self.indicator_with_pill_badge(&recording.status(self.locale), Some(badge), pill_badge);
+            self.show_bar(recording.bar_content(self.locale, self.hold.map(|hold| hold.badge)));
         }
     }
 
-    fn fit_preview(&self, text: &str, width: i32, dpi: i32) -> (String, i32) {
+    fn fit_preview(&self, text: &str, italic: bool, width: i32, dpi: i32) -> String {
         let dc = unsafe { GetDC(self.pill) };
         if dc.is_null() {
-            return (
-                transcript_preview(text, |line| line.width() as i32 * 14 * dpi / 96 <= width),
-                scale_preview(18, dpi),
-            );
+            return transcript_preview(text, |line| line.width() as i32 * 14 * dpi / 96 <= width);
         }
-        let previous = self
-            .pill_font
-            .map(|(_, font)| unsafe { SelectObject(dc, font) });
-        let mut units = Vec::new();
-        let rendered = transcript_preview(text, |line| {
-            units.clear();
-            units.extend(line.encode_utf16());
-            let mut size = SIZE::default();
-            (unsafe {
-                GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size) != 0
-            }) && size.cx <= width
-        });
-        let height = line_height(dc, dpi);
-        unsafe {
-            if let Some(previous) = previous {
-                SelectObject(dc, previous);
-            }
-            ReleaseDC(self.pill, dc);
-        }
-        (rendered, height)
-    }
-
-    fn update_indicator_font(&mut self, dpi: i32) {
-        if self.pill_font.is_some_and(|(current, _)| current == dpi) {
-            return;
-        }
-        let font = create_indicator_font(dpi, 14);
-        if !font.is_null() {
-            unsafe {
-                SetWindowLongPtrW(self.pill, 0, font as isize);
-            }
-            if let Some((_, previous)) = self.pill_font.replace((dpi, font)) {
-                unsafe {
-                    DeleteObject(previous);
-                }
-            }
-        }
+        let font = BarFont::new(
+            dpi,
+            TEXT_SIZE,
+            if italic {
+                Style::Italic
+            } else {
+                Style::Regular
+            },
+        );
+        let rendered = transcript_preview(text, |line| font.width(dc, line) <= width);
+        unsafe { ReleaseDC(self.pill, dc) };
+        rendered
     }
 
     fn notice(&mut self, text: &str) {
-        self.notice_for(text, Duration::from_secs(2));
+        self.notice_for(text, SHORT_NOTICE_TIME);
     }
 
     fn notice_for(&mut self, text: &str, duration: Duration) {
         self.completed_preview = None;
-        self.indicator(text, None);
+        self.indicator(text, BarState::Notice, None);
         self.status_until = Some(Instant::now() + duration);
     }
 
     fn error_notice(&mut self, text: &str) {
+        self.error_notice_for(text, FAILURE_NOTICE_TIME);
+    }
+
+    fn error_notice_for(&mut self, text: &str, duration: Duration) {
         self.completed_preview = None;
-        self.indicator(text, Some(PreviewBadge::ErrorDismiss));
+        self.error_duration = duration;
+        self.status_until = Some(Instant::now() + duration);
+        self.indicator(text, BarState::Error, Some(PreviewBadge::ErrorDismiss));
+    }
+
+    fn dictation_error(&mut self, text: &str) {
+        self.completed_preview = None;
+        self.show_bar(PreviewContent {
+            state: BarState::DictationFailed,
+            hint: false,
+            system: SystemText::All,
+            text: text.to_owned(),
+            badge: Some(PreviewBadge::ErrorDismiss),
+        });
         self.status_until = Some(Instant::now() + FAILURE_NOTICE_TIME);
     }
 
@@ -1935,9 +1862,6 @@ impl Drop for App {
             }
             Shell_NotifyIconW(NIM_DELETE, &self.icon);
             DestroyWindow(self.pill);
-            if let Some((_, font)) = self.pill_font {
-                DeleteObject(font);
-            }
             DestroyWindow(self.hwnd);
         }
     }
@@ -1979,105 +1903,30 @@ mod tests {
             assert_eq!(GetWindow(shortcut, GW_OWNER), parent);
             assert_eq!(GetWindowLongW(shortcut, GWL_STYLE) as u32 & WS_CHILD, 0);
             let width = 320;
-            SetWindowTextW(shortcut, wide("STOP & COPY · CTRL+SHIFT+/").as_ptr());
+            SetWindowTextW(shortcut, wide("Stop & copy\tCtrl+Shift+/").as_ptr());
             SetWindowPos(
                 shortcut,
                 null_mut(),
                 0,
                 0,
                 width,
-                SHORTCUT_HEIGHT,
+                STRIP_HEIGHT,
                 SWP_NOZORDER,
             );
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, width, SHORTCUT_HEIGHT);
+            let bitmap = CreateCompatibleBitmap(screen, width, STRIP_HEIGHT);
             let previous = SelectObject(dc, bitmap);
             SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-            let face = GetSysColor(COLOR_BTNFACE);
-            let background = if high_contrast() {
-                face
-            } else {
-                blend_color(face, GetSysColor(COLOR_BTNTEXT), 1)
-            };
-            // Action labels are centred inside the frame, not pushed to the right edge.
-            let mut action_spans = Vec::new();
-            for badge in [PreviewBadge::Stop, PreviewBadge::Cancel] {
-                SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
-                SetWindowTextW(shortcut, wide(&badge.label(None, Locale::English)).as_ptr());
-                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                let mut ink = (1..width - 1).filter(|&x| {
-                    (1..SHORTCUT_HEIGHT - 3).any(|y| GetPixel(dc, x, y) != background)
-                });
-                let first = ink.next().unwrap();
-                let last = ink.next_back().unwrap();
-                action_spans.push((first, last));
-            }
-            for badge in [PreviewBadge::Transcribing, PreviewBadge::Copying] {
-                SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
-                SetWindowTextW(shortcut, wide(&badge.label(None, Locale::English)).as_ptr());
-                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                let background = GetPixel(dc, 0, 0);
-                let mut ink = (0..width)
-                    .filter(|&x| (0..SHORTCUT_HEIGHT).any(|y| GetPixel(dc, x, y) != background));
-                let first = ink.next().unwrap();
-                let last = ink.next_back().unwrap();
-                assert!((first + last - width).abs() <= 4);
-            }
-            SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::CopyLast as isize);
+            SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::Stop as isize);
+            SetWindowTextW(shortcut, wide("Stop & copy\tCtrl+Shift+/").as_ptr());
             SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-            let copy_accent = if high_contrast() {
-                GetSysColor(COLOR_HIGHLIGHT)
-            } else {
-                PreviewBadge::CopyLast.accent().unwrap()
-            };
-            let y = SHORTCUT_HEIGHT / 2;
-            for dpi in [96, 144] {
-                SetWindowLongPtrW(parent, GWLP_USERDATA, dpi as isize);
-                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                let inset = GetSystemMetricsForDpi(SM_CXBORDER, dpi as u32);
-                let edge = inset + scale_preview(PREVIEW_ACCENT_WIDTH, dpi);
-                assert!((inset..edge).all(|x| GetPixel(dc, x, y) == copy_accent));
-                assert_ne!(GetPixel(dc, edge, y), copy_accent);
-            }
-            SetWindowLongPtrW(shortcut, SHORTCUT_COPY_READY_SLOT, 1);
-            SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-            let ready_accent = GetPixel(dc, GetSystemMetricsForDpi(SM_CXBORDER, 144), y);
-            if high_contrast() {
-                assert_eq!(ready_accent, copy_accent);
-            } else {
-                assert_ne!(ready_accent, copy_accent);
-                assert_ne!(Some(ready_accent), PreviewBadge::Copied.accent());
-                assert_eq!(GetPixel(dc, 20, y), blend_color(face, ready_accent, 2));
-            }
-            SetWindowLongPtrW(shortcut, SHORTCUT_COPY_READY_SLOT, 0);
-            for badge in [
-                PreviewBadge::Transcribing,
-                PreviewBadge::SkipCleanup,
-                PreviewBadge::Copying,
-                PreviewBadge::Holding,
-            ] {
-                SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
-                let accent = if high_contrast() {
-                    GetSysColor(COLOR_HIGHLIGHT)
-                } else {
-                    badge.accent().unwrap()
-                };
-                let y = SHORTCUT_HEIGHT - 2;
-                let halfway = ABORT_HOLD.as_millis() as isize / 2;
-                let (early, late) = if badge.working() {
-                    (PROGRESS_CYCLE_MS / 4, PROGRESS_CYCLE_MS * 3 / 4)
-                } else {
-                    (halfway, halfway * 2)
-                };
-                SetWindowLongPtrW(shortcut, 0, early);
-                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                assert_eq!(GetPixel(dc, width / 4, y), accent);
-                assert_ne!(GetPixel(dc, width * 3 / 4, y), accent);
-                SetWindowLongPtrW(shortcut, 0, late);
-                SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                assert_eq!(GetPixel(dc, width * 3 / 4, y), accent);
-            }
+            let background = GetPixel(dc, 0, 0);
+            let mut ink =
+                (0..width).filter(|&x| (0..STRIP_HEIGHT).any(|y| GetPixel(dc, x, y) != background));
+            let first = ink.next().unwrap();
+            let last = ink.next_back().unwrap();
+            assert!((first + last - width).abs() <= 4);
             SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::Cancel as isize);
             assert_eq!(
                 SendMessageW(shortcut, WM_MOUSEACTIVATE, 0, 0),
@@ -2121,40 +1970,7 @@ mod tests {
                 assert_eq!(message.wParam, action as WPARAM);
                 assert_eq!(message.lParam, shortcut as LPARAM);
             }
-            for (badge, duration) in [
-                (PreviewBadge::Dismiss, LAUNCH_PREVIEW_TIME),
-                (PreviewBadge::Copied, COMPLETED_PREVIEW_TIME),
-            ] {
-                SetWindowLongPtrW(shortcut, GWLP_USERDATA, badge as isize);
-                let accent = if high_contrast() {
-                    GetSysColor(COLOR_HIGHLIGHT)
-                } else {
-                    badge
-                        .accent()
-                        .unwrap_or_else(|| GetSysColor(COLOR_HIGHLIGHT))
-                };
-                let background = if high_contrast() {
-                    GetSysColor(COLOR_BTNFACE)
-                } else {
-                    blend_color(GetSysColor(COLOR_BTNFACE), accent, 3)
-                };
-                let total_ms = duration.as_millis() as isize;
-                let y = SHORTCUT_HEIGHT - 2;
-                for (remaining_ms, expected_right) in [
-                    (total_ms, accent),
-                    (total_ms / 2, background),
-                    (0, background),
-                ] {
-                    SetWindowLongPtrW(shortcut, 0, remaining_ms);
-                    SendMessageW(shortcut, WM_PRINTCLIENT, dc as WPARAM, 0);
-                    assert_eq!(GetPixel(dc, width * 3 / 4, y), expected_right);
-                    assert_eq!(
-                        GetPixel(dc, width / 4, y),
-                        if remaining_ms > 0 { accent } else { background }
-                    );
-                }
-            }
-            SetWindowLongPtrW(shortcut, GWLP_USERDATA, PreviewBadge::Copying as isize);
+            SetWindowLongPtrW(shortcut, GWLP_USERDATA, -1);
             SendMessageW(shortcut, WM_LBUTTONDOWN, 0, 0);
             SendMessageW(shortcut, WM_LBUTTONUP, 0, 10);
             assert_eq!(
@@ -2171,9 +1987,6 @@ mod tests {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(null_mut(), screen);
-            for (first, last) in action_spans {
-                assert!((first + last - width).abs() <= 4);
-            }
 
             let pill = create_pill(parent);
             assert!(!pill.is_null());
@@ -2189,11 +2002,13 @@ mod tests {
                 restore_shortcut: create_preview_shortcut(pill),
                 previous: None,
                 waiting: None,
-                pill_font: None,
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
                 preview_content: None,
+                level_history: LevelHistory::default(),
+                reduce_motion: false,
+                ruler_epoch: Instant::now(),
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
@@ -2206,6 +2021,7 @@ mod tests {
                 recording_id: 0,
                 completed_preview: None,
                 status_until: None,
+                error_duration: FAILURE_NOTICE_TIME,
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
@@ -2220,20 +2036,17 @@ mod tests {
                 GetWindowLongPtrW(shortcut, GWLP_USERDATA),
                 PreviewBadge::Dismiss as isize
             );
-            assert_ne!(GetWindowLongPtrW(pill, PILL_WELCOME_SLOT), 0);
             let mut title = [0; 256];
             let length = GetWindowTextW(pill, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
                 "Welcome to DFlow :O\r\nPress Ctrl+Shift+F2 to dictate. Press again to copy your transcript."
             );
-            assert_eq!(
-                GetWindowLongPtrW(shortcut, 0),
-                LAUNCH_PREVIEW_TIME.as_millis() as isize
-            );
+            let (lit, count) = ruler_lit(pill);
+            assert_eq!(lit, count);
             app.status_until = Some(Instant::now() + Duration::from_secs(2));
             app.tick();
-            assert!((1..=2000).contains(&GetWindowLongPtrW(shortcut, 0)));
+            assert!((1..count / 2).contains(&ruler_lit(pill).0));
             app.activate_preview_shortcut(PreviewBadge::Dismiss as isize);
             assert!(app.status_until.is_none());
             assert_eq!(IsWindowVisible(pill), 0);
@@ -2245,14 +2058,13 @@ mod tests {
             assert_eq!(IsWindowVisible(shortcut), 0);
 
             app.error_notice("Connection failed.");
-            assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::ErrorDismiss as isize + 1
-            );
-            assert_eq!(
-                GetWindowLongPtrW(shortcut, 0),
-                FAILURE_NOTICE_TIME.as_millis() as isize
-            );
+            assert_eq!(app.preview_content.as_ref().unwrap().state, BarState::Error);
+            let (lit, count) = ruler_lit(pill);
+            assert!(lit >= count - 1);
+            app.error_notice_for("Startup failed.", SHORT_NOTICE_TIME);
+            assert!(app.status_until.unwrap() <= Instant::now() + SHORT_NOTICE_TIME);
+            let (lit, count) = ruler_lit(pill);
+            assert!(lit >= count - 1);
             app.activate_preview_shortcut(PreviewBadge::ErrorDismiss as isize);
             assert_eq!(IsWindowVisible(pill), 0);
             assert_eq!(IsWindowVisible(shortcut), 0);
@@ -2287,19 +2099,19 @@ mod tests {
             );
             let initial_body = bounds(pill);
             let initial_copy = bounds(app.copy_shortcut);
-            assert_eq!(GetWindowLongPtrW(pill, PILL_BADGE_SLOT), 0);
+            assert_eq!(
+                app.preview_content.as_ref().unwrap().state,
+                BarState::Starting
+            );
             updates.send(Update::Live).unwrap();
             updates.send(Update::QuietInput(true)).unwrap();
             app.tick();
-            assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::Cancel as isize + 1
-            );
+            assert_eq!(app.preview_content.as_ref().unwrap().state, BarState::Quiet);
             updates.send(Update::Reconnecting(true)).unwrap();
             app.tick();
             assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::Reconnecting as isize + 1
+                app.preview_content.as_ref().unwrap().state,
+                BarState::Reconnecting
             );
             assert_eq!(
                 GetWindowLongPtrW(shortcut, GWLP_USERDATA),
@@ -2307,25 +2119,25 @@ mod tests {
             );
             app.begin_hold(HoldInput::Button, Instant::now());
             assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::Holding as isize + 1
+                app.preview_content.as_ref().unwrap().state,
+                BarState::Holding
             );
             assert_eq!(
                 GetWindowLongPtrW(shortcut, GWLP_USERDATA),
-                PreviewBadge::Holding as isize
+                PreviewBadge::Cancel as isize
             );
             app.hold = None;
             app.recording_status();
             assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::Reconnecting as isize + 1
+                app.preview_content.as_ref().unwrap().state,
+                BarState::Reconnecting
             );
             updates.send(Update::Reconnecting(false)).unwrap();
             updates.send(Update::QuietInput(false)).unwrap();
             app.tick();
             assert_eq!(
-                GetWindowLongPtrW(pill, PILL_BADGE_SLOT),
-                PreviewBadge::Cancel as isize + 1
+                app.preview_content.as_ref().unwrap().state,
+                BarState::ListeningEarly
             );
             assert_eq!(bounds(pill), initial_body);
             for transcript in ["First words.", "The current transcript."] {
@@ -2337,30 +2149,19 @@ mod tests {
             let (mut copy, mut stop) = (RECT::default(), RECT::default());
             assert_ne!(GetWindowRect(app.copy_shortcut, &mut copy), 0);
             assert_ne!(GetWindowRect(shortcut, &mut stop), 0);
-            let dpi = GetWindowLongPtrW(pill, GWLP_USERDATA) as i32;
             let (preview_left, preview_top, preview_right, _) = initial_body;
-            assert_eq!((copy.left, stop.right), (preview_left, preview_right));
-            assert_eq!((copy.top, copy.bottom), (stop.top, stop.bottom));
-            assert_eq!(preview_top - copy.bottom, scale_preview(SHORTCUT_GAP, dpi));
-            assert!(copy.right < stop.left);
+            assert!(copy.left > preview_left && stop.right < preview_right);
+            assert!(copy.top > preview_top && copy.bottom < stop.top);
             assert_eq!(IsWindowVisible(app.copy_shortcut), 1);
             for update in [Update::Finishing, Update::Cleaning] {
                 updates.send(update).unwrap();
                 app.tick();
-                assert_eq!(
-                    GetWindowLongPtrW(app.copy_shortcut, SHORTCUT_COPY_READY_SLOT),
-                    0
-                );
             }
             updates
                 .send(Update::Cleaned("Cleaned transcript.".into()))
                 .unwrap();
             app.tick();
-            assert_eq!(app.completed_preview, Some(PreviewBadge::Copying));
-            assert_eq!(
-                GetWindowLongPtrW(app.copy_shortcut, SHORTCUT_COPY_READY_SLOT),
-                1
-            );
+            assert_eq!(app.completed_preview, Some(BarState::Copying));
             assert_eq!(
                 GetWindowLongPtrW(app.copy_shortcut, GWLP_USERDATA),
                 PreviewBadge::CopyLast as isize
@@ -2369,15 +2170,11 @@ mod tests {
                 feedback.send(ClipboardFeedback::Copied(1)).unwrap();
             }
             app.tick();
-            assert_eq!(app.completed_preview, Some(PreviewBadge::Copied));
+            assert_eq!(app.completed_preview, Some(BarState::Copied));
             let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "COPIED ×"
-            );
-            assert_eq!(
-                GetWindowLongPtrW(app.copy_shortcut, SHORTCUT_COPY_READY_SLOT),
-                1
+                "Dismiss"
             );
             let previous_id = app.recording_id;
             app.path = tempfile::tempdir()
@@ -2392,54 +2189,10 @@ mod tests {
             app.cancel_recording("test");
             app.hide();
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
-            app.indicator("Listening…", Some(PreviewBadge::Listening));
-            assert_eq!(
-                GetWindowLongPtrW(app.copy_shortcut, SHORTCUT_COPY_READY_SLOT),
-                0
-            );
-            app.hide();
 
-            let mut area = RECT::default();
-            app.show_preview_shortcut(Some(PreviewBadge::Stop), 560, 100, 96);
-            assert_ne!(GetWindowRect(shortcut, &mut area), 0);
-            for badge in [
-                PreviewBadge::Stop,
-                PreviewBadge::Transcribing,
-                PreviewBadge::Copying,
-                PreviewBadge::Copied,
-            ] {
-                app.show_preview_shortcut(Some(badge), 560, 100, 96);
-                let mut updated = RECT::default();
-                assert_ne!(GetWindowRect(shortcut, &mut updated), 0);
-                assert_eq!(updated.right, area.right);
-                assert_eq!(updated.top, area.top);
-                assert_eq!(updated.bottom - updated.top, area.bottom - area.top);
-
-                let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
-                assert!(length > 0);
-                let label = &title[..length as usize];
-                let style = ShortcutStyle::for_label(label);
-                let font = style.font(96);
-                assert!(!font.is_null());
-                let dc = GetDC(shortcut);
-                assert!(!dc.is_null());
-                let previous = SelectObject(dc, font);
-                let tracking = style.tracking(96);
-                let previous_tracking = SetTextCharacterExtra(dc, tracking);
-                let label_width = shortcut_text_width(dc, label, tracking);
-                SetTextCharacterExtra(dc, previous_tracking);
-                SelectObject(dc, previous);
-                DeleteObject(font);
-                ReleaseDC(shortcut, dc);
-                assert!(label_width > 0 && label_width <= updated.right - updated.left);
-            }
-            for badge in [PreviewBadge::Transcribing, PreviewBadge::Copying] {
-                app.indicator("A short transcript.", Some(badge));
-                assert_eq!(GetWindowLongPtrW(shortcut, GWLP_USERDATA), badge as isize);
-                assert_eq!(GetWindowLongPtrW(pill, PILL_WELCOME_SLOT), 0);
-                let long_text = "This longer transcript should wrap in the preview. ".repeat(20);
-                app.indicator(&long_text, Some(badge));
-                assert_eq!(GetWindowLongPtrW(shortcut, GWLP_USERDATA), badge as isize);
+            for state in [BarState::Transcribing, BarState::Copying] {
+                app.indicator("A short transcript.", state, None);
+                assert_eq!(IsWindowVisible(shortcut), 0);
             }
 
             app.locale = Locale::SimplifiedChinese;
@@ -2449,19 +2202,22 @@ mod tests {
                 String::from_utf16_lossy(&title[..length as usize]),
                 "欢迎使用 DFlow :O\r\n按 Ctrl+Shift+F2 开始听写，再按一次停止并复制"
             );
-            assert_eq!(
-                GetWindowLongPtrW(pill, PILL_WELCOME_SLOT),
-                "欢迎使用 ".encode_utf16().count() as isize
-            );
             let mut widths = Vec::new();
             for dpi in [96, 144] {
-                app.show_preview_shortcut(Some(PreviewBadge::Stop), 560, 100, dpi);
+                SetWindowLongPtrW(pill, GWLP_USERDATA, dpi as isize);
+                let bar = RECT {
+                    left: 0,
+                    top: 100,
+                    right: scale_preview(560, dpi),
+                    bottom: 100 + bar_height(1, dpi),
+                };
+                app.layout_bar_buttons(BarState::Listening, Some(PreviewBadge::Stop), bar, dpi);
                 let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
                 assert_eq!(
                     String::from_utf16_lossy(&title[..length as usize]),
-                    "停止并复制 · CTRL+SHIFT+F2"
+                    "停止并复制\tCtrl+Shift+F2"
                 );
-                assert_ne!(GetWindowRect(shortcut, &mut area), 0);
+                let area = window_bounds(shortcut).unwrap();
                 widths.push(area.right - area.left);
             }
             assert!(widths[0] > 0 && widths[1] > widths[0]);
@@ -2472,7 +2228,11 @@ mod tests {
     fn dragging_the_preview_moves_both_buttons_and_saves_only_on_release() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
-        app.indicator("Completed transcript.", Some(PreviewBadge::Copied));
+        app.indicator(
+            "Completed transcript.",
+            BarState::Copied,
+            Some(PreviewBadge::Copied),
+        );
         let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
         let bounds = || windows.map(|window| window_bounds(window).unwrap());
         let before = bounds();
@@ -2543,11 +2303,13 @@ mod tests {
             restore_shortcut: create_preview_shortcut(pill),
             previous: None,
             waiting: None,
-            pill_font: None,
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
             preview_content: None,
+            level_history: LevelHistory::default(),
+            reduce_motion: false,
+            ruler_epoch: Instant::now(),
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.join("config/dflow.toml"),
@@ -2560,6 +2322,7 @@ mod tests {
             recording_id: 1,
             completed_preview: None,
             status_until: None,
+            error_duration: FAILURE_NOTICE_TIME,
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
@@ -2569,13 +2332,133 @@ mod tests {
     }
 
     #[test]
+    fn same_height_transcript_updates_repaint_the_bar() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
+        let (session, updates) = Session::test_channel();
+        app.recording = Some(Recording {
+            session,
+            started_at: Instant::now(),
+            can_stop: true,
+            listening: true,
+            quiet: false,
+            reconnecting: false,
+            phase: Phase::Recording,
+            end_period: false,
+            cleanup: false,
+            cleanup_error: None,
+            transcript: "First words".into(),
+            restored: false,
+        });
+        app.recording_status();
+        let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let bounds = edges(window_bounds(app.pill).unwrap());
+        unsafe {
+            UpdateWindow(app.pill);
+            assert_eq!(GetUpdateRect(app.pill, null_mut(), 0), 0);
+        }
+        for text in ["First words appear", "First words appear while talking"] {
+            updates.send(Update::Transcript(text.into())).unwrap();
+            app.tick();
+            assert_eq!(edges(window_bounds(app.pill).unwrap()), bounds);
+            unsafe {
+                let mut dirty = RECT::default();
+                let mut client = RECT::default();
+                assert_ne!(GetUpdateRect(app.pill, &mut dirty, 0), 0, "{text}");
+                assert_ne!(GetClientRect(app.pill, &mut client), 0);
+                assert_eq!(edges(dirty), edges(client), "{text}");
+                UpdateWindow(app.pill);
+                assert_eq!(GetUpdateRect(app.pill, null_mut(), 0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_button_hold_survives_the_timeout_and_first_words() {
+        for first_words in [false, true] {
+            for long_hold in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
+                let (session, updates) = Session::test_channel();
+                let press = Instant::now() - Duration::from_millis(200);
+                let elapsed_at_press = if first_words { 0 } else { 1150 };
+                app.recording = Some(Recording {
+                    session,
+                    started_at: press - Duration::from_millis(elapsed_at_press),
+                    can_stop: false,
+                    listening: true,
+                    quiet: false,
+                    reconnecting: false,
+                    phase: Phase::Recording,
+                    end_period: false,
+                    cleanup: false,
+                    cleanup_error: None,
+                    transcript: String::new(),
+                    restored: false,
+                });
+                app.recording_status();
+                let button = app.preview_shortcut;
+                unsafe { SendMessageW(button, WM_LBUTTONDOWN, 0, 10) };
+                assert_eq!(unsafe { GetCapture() }, button);
+                app.begin_hold(HoldInput::Button, press);
+                if first_words {
+                    updates
+                        .send(Update::Transcript("First words.".into()))
+                        .unwrap();
+                }
+                app.tick();
+                app.tick();
+                assert!(app.recording.as_ref().unwrap().can_stop);
+                assert_eq!(
+                    unsafe { GetCapture() },
+                    button,
+                    "first words: {first_words}"
+                );
+                assert!(app.hold.is_some());
+                assert_eq!(
+                    app.preview_content.as_ref().unwrap().badge,
+                    Some(PreviewBadge::Cancel)
+                );
+                if long_hold {
+                    app.hold.as_mut().unwrap().started_at = Instant::now() - ABORT_HOLD;
+                }
+                let mut action = MSG::default();
+                unsafe {
+                    SendMessageW(button, WM_LBUTTONUP, 0, 10);
+                    assert_ne!(
+                        PeekMessageW(
+                            &mut action,
+                            app.hwnd,
+                            PREVIEW_ACTION,
+                            PREVIEW_ACTION,
+                            PM_REMOVE
+                        ),
+                        0
+                    );
+                }
+                assert_eq!(action.wParam, PreviewBadge::Cancel as usize);
+                app.activate_preview_shortcut(action.wParam as isize);
+                assert!(app.hold.is_none());
+                if first_words && !long_hold {
+                    assert!(matches!(
+                        app.recording.as_ref().unwrap().phase,
+                        Phase::Transcribing(_)
+                    ));
+                } else {
+                    assert!(app.recording.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn move_preview_shows_localized_sample_and_handles_reset_and_done() {
         for (locale, title, reset, done) in [
             (
                 Locale::English,
                 "Drag this preview anywhere. It will appear here next time.",
-                "RESET POSITION",
-                "DONE",
+                "Reset position",
+                "Done",
             ),
             (
                 Locale::SimplifiedChinese,
@@ -2595,12 +2478,13 @@ mod tests {
             let moved = window_bounds(app.pill).unwrap();
             let left = window_bounds(app.copy_shortcut).unwrap();
             let right = window_bounds(app.preview_shortcut).unwrap();
-            assert_eq!((left.left, right.right), (moved.left, moved.right));
-            assert_eq!(left.top, right.top);
+            assert!(left.left > moved.left && right.right < moved.right);
+            assert!(left.bottom < right.top);
             let work =
                 monitor_work_area(unsafe { MonitorFromWindow(app.pill, MONITOR_DEFAULTTONEAREST) })
                     .unwrap();
-            assert_eq!((moved.left, left.top), (work.left, work.top));
+            assert_eq!((moved.left, moved.top), (work.left, work.top));
+            assert!(left.top > moved.top);
             let text = |hwnd| {
                 let mut units = [0; 256];
                 let count = unsafe { GetWindowTextW(hwnd, units.as_mut_ptr(), units.len() as i32) };
@@ -2656,15 +2540,20 @@ mod tests {
         let (clipboard, writes, _feedback) = Clipboard::test_sink();
         let mut app = preview_test_app(directory.path(), clipboard);
         let windows = [app.pill, app.preview_shortcut, app.copy_shortcut];
-        for (badge, english, chinese) in [
-            (PreviewBadge::Copied, "COPIED ×", "已复制 ×"),
-            (PreviewBadge::CopyFailed, "COPY FAILED ×", "复制失败 ×"),
+        for (state, badge, english, chinese) in [
+            (BarState::Copied, PreviewBadge::Copied, "Dismiss", "关闭"),
+            (
+                BarState::CopyFailed,
+                PreviewBadge::CopyFailed,
+                "Dismiss",
+                "关闭",
+            ),
         ] {
             assert_eq!(badge.label(None, Locale::English), english);
             assert_eq!(badge.label(None, Locale::SimplifiedChinese), chinese);
-            app.completed_preview = Some(badge);
+            app.completed_preview = Some(state);
             app.status_until = Some(Instant::now() + COMPLETED_PREVIEW_TIME);
-            app.indicator("Completed transcript.", Some(badge));
+            app.indicator("Completed transcript.", state, Some(badge));
             assert!(
                 windows
                     .iter()
@@ -2672,7 +2561,7 @@ mod tests {
             );
 
             app.activate_preview_shortcut(PreviewBadge::Dismiss as isize);
-            assert_eq!(app.completed_preview, Some(badge));
+            assert_eq!(app.completed_preview, Some(state));
             app.activate_preview_shortcut(badge as isize);
             assert!(app.completed_preview.is_none());
             assert!(app.status_until.is_none());
@@ -2717,7 +2606,7 @@ mod tests {
             app.tick();
             assert_eq!(
                 app.recording.as_ref().unwrap().preview_badge(),
-                PreviewBadge::HoldCancel
+                Some(PreviewBadge::HoldCancel)
             );
 
             send.send(Update::Transcript("Partial text".into()))
@@ -2725,7 +2614,7 @@ mod tests {
             app.tick();
             app.activate_preview_shortcut(PreviewBadge::HoldCancel as isize);
             let recording = app.recording.as_mut().unwrap();
-            assert_eq!(recording.preview_badge(), PreviewBadge::Transcribing);
+            assert_eq!(recording.preview_badge(), None);
             recording.phase = Phase::Transcribing(last);
             send.send(Update::Transcript("Partial text".into()))
                 .unwrap();
@@ -2797,6 +2686,7 @@ mod tests {
             assert!(app.recording.is_none());
             assert!(app.previous.is_some());
 
+            app.last_transcript = Some("Previous result".into());
             for hotkey in ["Ctrl+Shift+/", "Ctrl+Shift+Alt+Win+Space"] {
                 app.binding = Some(Binding {
                     id: 1,
@@ -2806,14 +2696,21 @@ mod tests {
                 app.hide();
                 let _send = start(&mut app, Phase::Recording);
                 assert!(visible(app.restore_shortcut));
+                let bar = window_bounds(app.pill).unwrap();
                 let restore = window_bounds(app.restore_shortcut).unwrap();
                 let stop = window_bounds(app.preview_shortcut).unwrap();
-                assert!(restore.right < stop.left, "{hotkey}");
-                if hotkey == "Ctrl+Shift+/" {
-                    assert!(visible(app.copy_shortcut));
-                }
-                if visible(app.copy_shortcut) {
-                    assert!(window_bounds(app.copy_shortcut).unwrap().right < restore.left);
+                let copy = window_bounds(app.copy_shortcut).unwrap();
+                let dpi = unsafe { GetWindowLongPtrW(app.pill, GWLP_USERDATA) } as i32;
+                let dc = unsafe { GetDC(app.pill) };
+                let label = state_cell_width(dc, BarState::Listening, locale, dpi);
+                unsafe { ReleaseDC(app.pill, dc) };
+                assert_eq!(bar.left + scale_preview(1, dpi) + label, restore.left);
+                assert!(restore.right < copy.left, "{hotkey}, {locale:?}");
+                assert!(copy.bottom < stop.top, "{hotkey}, {locale:?}");
+                assert!(ruler_lit(app.pill).1 > 20, "{hotkey}, {locale:?}");
+                for button in [restore, copy, stop] {
+                    assert!(button.top > bar.top && button.bottom < bar.bottom);
+                    assert!(button.left > bar.left && button.right < bar.right);
                 }
             }
 
@@ -2869,10 +2766,10 @@ mod tests {
             restored: false,
         };
         assert_eq!(
-            recording.status(Locale::English),
-            "Starting microphone… · Press again to discard"
+            recording.bar_content(Locale::English, None).text,
+            "Press again to discard"
         );
-        assert_eq!(recording.preview_badge(), PreviewBadge::Cancel);
+        assert_eq!(recording.preview_badge(), Some(PreviewBadge::Cancel));
         let early = now + CANCEL_WINDOW - Duration::from_millis(1);
         assert!(!recording.update_cancel_window(early));
         assert!(!recording.finish_requested(early));
@@ -2880,35 +2777,42 @@ mod tests {
         recording.listening = true;
         recording.transcript = "Meet Wednesday.".into();
         assert!(recording.previewing());
-        assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
+        assert_eq!(
+            recording.bar_content(Locale::English, None).text,
+            "Meet Wednesday."
+        );
         assert!(recording.update_cancel_window(early));
         assert!(recording.can_stop);
-        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
+        assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
         assert!(!recording.update_cancel_window(early));
         recording.transcript.clear();
         assert_eq!(
-            recording.status(Locale::English),
-            "Listening… · Waiting for transcript"
+            recording.bar_content(Locale::English, None).text,
+            "Waiting for transcript"
         );
         recording.quiet = true;
         assert_eq!(
-            recording.status(Locale::English),
-            "Listening… · Microphone is quiet"
+            recording.bar_content(Locale::English, None).text,
+            "Microphone is quiet"
         );
-        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
+        assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
         recording.reconnecting = true;
         assert_eq!(
-            recording.status(Locale::English),
-            "Reconnecting… · Recording continues"
+            recording.bar_content(Locale::English, None).text,
+            "Recording continues"
         );
-        assert_eq!(recording.preview_badge(), PreviewBadge::Stop);
+        assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
         recording.transcript = "Meet Wednesday.".into();
-        assert_eq!(recording.status(Locale::English), "Meet Wednesday.");
+        assert_eq!(
+            recording.bar_content(Locale::English, None).text,
+            "Meet Wednesday."
+        );
         assert_eq!(
             recording
                 .preview_badge()
+                .unwrap()
                 .label(Some(Hotkey::default()), Locale::English),
-            "STOP & COPY · CTRL+SHIFT+/"
+            "Stop & copy\tCtrl+Shift+/"
         );
         let (clipboard, writes, feedback) = Clipboard::test_sink();
         let directory = tempfile::tempdir().unwrap();
@@ -2921,11 +2825,13 @@ mod tests {
             restore_shortcut: null_mut(),
             previous: None,
             waiting: None,
-            pill_font: None,
             preview_anchor: None,
             preview_drag: None,
             preview_monitor: None,
             preview_content: None,
+            level_history: LevelHistory::default(),
+            reduce_motion: false,
+            ruler_epoch: Instant::now(),
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
@@ -2938,6 +2844,7 @@ mod tests {
             recording_id: 1,
             completed_preview: None,
             status_until: None,
+            error_duration: FAILURE_NOTICE_TIME,
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
@@ -2952,11 +2859,8 @@ mod tests {
         app.recording.as_mut().unwrap().started_at = press - (early - now);
         app.begin_hold(HoldInput::Button, press);
         assert!(app.recording.as_ref().unwrap().phase == Phase::Recording);
-        app.activate_preview_shortcut(PreviewBadge::Holding as isize);
-        assert_eq!(
-            app.recording.as_ref().unwrap().preview_badge(),
-            PreviewBadge::Transcribing
-        );
+        app.activate_preview_shortcut(PreviewBadge::Stop as isize);
+        assert_eq!(app.recording.as_ref().unwrap().preview_badge(), None);
         send.send(Update::Transcript("Meet Tuesday.".into()))
             .unwrap();
         app.tick();
@@ -2976,29 +2880,30 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .preview_badge()
+                .unwrap()
                 .label(Some(Hotkey::default()), Locale::English),
-            "SKIP CLEANUP · CTRL+SHIFT+/"
+            "Skip cleanup\tCtrl+Shift+/"
         );
         assert_eq!(writes.try_recv().unwrap().text, final_transcript);
         let before_final = Instant::now();
         app.dictation_key_pressed();
         assert_eq!(writes.try_recv().unwrap().text, final_transcript);
         assert_eq!(app.last_transcript.as_deref(), Some(final_transcript));
-        assert_eq!(app.completed_preview, Some(PreviewBadge::Copying));
+        assert_eq!(app.completed_preview, Some(BarState::Copying));
         let deadline = app.status_until.unwrap();
         assert!(deadline >= before_final + COMPLETED_PREVIEW_TIME);
         assert!(deadline <= Instant::now() + COMPLETED_PREVIEW_TIME);
         app.copy_feedback(CopyOrigin::Final(0), ClipboardFeedback::Failed);
         feedback.send(ClipboardFeedback::Copied(29)).unwrap();
         app.tick();
-        assert_eq!(app.completed_preview, Some(PreviewBadge::Copying));
+        assert_eq!(app.completed_preview, Some(BarState::Copying));
         feedback.send(ClipboardFeedback::Copied(29)).unwrap();
         app.tick();
-        assert_eq!(app.completed_preview, Some(PreviewBadge::Copied));
+        assert_eq!(app.completed_preview, Some(BarState::Copied));
         assert!(app.status_until.unwrap() >= deadline);
         assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
         app.copy_feedback(CopyOrigin::Final(1), ClipboardFeedback::Failed);
-        assert_eq!(app.completed_preview, Some(PreviewBadge::CopyFailed));
+        assert_eq!(app.completed_preview, Some(BarState::CopyFailed));
         assert!(app.status_until.unwrap() >= deadline);
         app.status_until = Some(Instant::now());
         app.tick();
@@ -3133,11 +3038,13 @@ mod tests {
                 restore_shortcut: null_mut(),
                 previous: None,
                 waiting: None,
-                pill_font: None,
                 preview_anchor: None,
                 preview_drag: None,
                 preview_monitor: None,
                 preview_content: None,
+                level_history: LevelHistory::default(),
+                reduce_motion: false,
+                ruler_epoch: Instant::now(),
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
@@ -3163,6 +3070,7 @@ mod tests {
                 recording_id: 1,
                 completed_preview: None,
                 status_until: None,
+                error_duration: FAILURE_NOTICE_TIME,
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
@@ -3186,19 +3094,31 @@ mod tests {
             app.tick();
             if matches!(ending, Ending::Finished(Update::Done)) {
                 assert_eq!(
-                    app.recording.as_ref().unwrap().status(app.locale),
+                    app.recording
+                        .as_ref()
+                        .unwrap()
+                        .bar_content(app.locale, None)
+                        .text,
                     transcript
                 );
                 app.toggle(Instant::now());
                 assert_eq!(
-                    app.recording.as_ref().unwrap().status(app.locale),
+                    app.recording
+                        .as_ref()
+                        .unwrap()
+                        .bar_content(app.locale, None)
+                        .text,
                     expected_history.unwrap()
                 );
                 send.send(Update::Transcript("An intermediate revision".into()))
                     .unwrap();
                 app.tick();
                 assert_eq!(
-                    app.recording.as_ref().unwrap().status(app.locale),
+                    app.recording
+                        .as_ref()
+                        .unwrap()
+                        .bar_content(app.locale, None)
+                        .text,
                     if end_period {
                         "An intermediate revision."
                     } else {
@@ -3216,7 +3136,11 @@ mod tests {
                 app.tick();
                 assert_eq!(writes.try_recv().unwrap().text, transcript);
                 assert_eq!(
-                    app.recording.as_ref().unwrap().status(app.locale),
+                    app.recording
+                        .as_ref()
+                        .unwrap()
+                        .bar_content(app.locale, None)
+                        .text,
                     transcript
                 );
             }

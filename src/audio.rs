@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread,
@@ -27,6 +27,7 @@ const RECORDING: u8 = 0;
 const STOPPING: u8 = 1;
 const CANCELLED: u8 = 2;
 const WAV_RATE: u32 = 16_000;
+const LEVEL_STALE_AFTER: Duration = Duration::from_millis(100);
 const QUIET_FOR: Duration = Duration::from_secs(5);
 const MIN_AUDIO_PEAK: f32 = 0.001;
 static REQUEST_SLOT: Mutex<()> = Mutex::new(());
@@ -110,6 +111,7 @@ pub enum Update {
 pub struct Session {
     pub updates: Receiver<Update>,
     state: Arc<AtomicU8>,
+    level: Arc<AtomicU32>,
     log: DictationLog,
     kept: Kept,
 }
@@ -223,6 +225,8 @@ impl Session {
         let (updates, result) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(RECORDING));
         let worker_state = Arc::clone(&state);
+        let level = Arc::new(AtomicU32::new(0));
+        let worker_level = Arc::clone(&level);
         let log = DictationLog::next();
         log.event(format_args!("starting"));
         let kept = Kept::default();
@@ -240,7 +244,15 @@ impl Session {
                         },
                     );
                 }
-                record(settings, &worker_state, &updates, locale, log, &worker_kept)
+                record(
+                    settings,
+                    &worker_state,
+                    &updates,
+                    locale,
+                    log,
+                    &worker_kept,
+                    &worker_level,
+                )
             }) {
                 report_failure(&worker_state, &updates, failure, log);
             }
@@ -248,9 +260,15 @@ impl Session {
         Self {
             updates: result,
             state,
+            level,
             log,
             kept,
         }
+    }
+
+    /// The most recent microphone block's peak amplitude, from 0 to 1.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// Continues an earlier dictation: its text comes first, and its missing
@@ -286,6 +304,7 @@ impl Session {
             Self {
                 updates,
                 state,
+                level: Arc::new(AtomicU32::new(0)),
                 log: DictationLog::next(),
                 kept: Kept::default(),
             },
@@ -309,6 +328,7 @@ fn capture(
     locale: Locale,
     log: DictationLog,
     kept: &Kept,
+    level: &AtomicU32,
 ) -> Result<Option<&'static str>, Failure> {
     if state.load(Ordering::Acquire) != RECORDING {
         return Ok(None);
@@ -379,10 +399,12 @@ fn capture(
         }
         match samples_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(samples) => {
-                check_input(&mut monitor, &samples, updates);
+                check_input(&mut monitor, Instant::now(), &samples, updates, level);
                 pcm.push(samples, |frame| recording.audio(frame));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => check_input(&mut monitor, &[], updates),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                check_input(&mut monitor, Instant::now(), &[], updates, level)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 capture_error =
                     Some(locale.text("Microphone capture was interrupted.", "麦克风录音已中断"));
@@ -391,6 +413,7 @@ fn capture(
         }
     }
     drop(stream);
+    level.store(0, Ordering::Relaxed);
     if state.load(Ordering::Acquire) == CANCELLED {
         return Ok(None);
     }
@@ -425,8 +448,9 @@ fn record(
     locale: Locale,
     log: DictationLog,
     kept: &Kept,
+    level: &AtomicU32,
 ) -> Result<(), Failure> {
-    let capture_error = capture(&settings, state, updates, locale, log, kept)?;
+    let capture_error = capture(&settings, state, updates, locale, log, kept, level)?;
     let whole = kept.held().take();
     let mut draft = Draft { whole, kept };
     send_update(state, updates, Update::Transcript(draft.whole.text()));
@@ -490,6 +514,7 @@ fn complete_recording(
 
 struct InputMonitor {
     last_audible: Instant,
+    last_samples: Instant,
     quiet: bool,
 }
 
@@ -497,12 +522,13 @@ impl InputMonitor {
     fn new(now: Instant) -> Self {
         Self {
             last_audible: now,
+            last_samples: now,
             quiet: false,
         }
     }
 
-    fn observe(&mut self, now: Instant, samples: &[f32]) -> Option<bool> {
-        if samples.iter().any(|sample| sample.abs() >= MIN_AUDIO_PEAK) {
+    fn observe(&mut self, now: Instant, peak: f32) -> Option<bool> {
+        if peak >= MIN_AUDIO_PEAK {
             self.last_audible = now;
         }
         let quiet = now.duration_since(self.last_audible) >= QUIET_FOR;
@@ -514,8 +540,23 @@ impl InputMonitor {
     }
 }
 
-fn check_input(monitor: &mut InputMonitor, samples: &[f32], updates: &Sender<Update>) {
-    if let Some(quiet) = monitor.observe(Instant::now(), samples) {
+fn check_input(
+    monitor: &mut InputMonitor,
+    now: Instant,
+    samples: &[f32],
+    updates: &Sender<Update>,
+    level: &AtomicU32,
+) {
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    if !samples.is_empty() {
+        monitor.last_samples = now;
+        level.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
+    } else if now.duration_since(monitor.last_samples) >= LEVEL_STALE_AFTER {
+        level.store(0, Ordering::Relaxed);
+    }
+    if let Some(quiet) = monitor.observe(now, peak) {
         let _ = updates.send(Update::QuietInput(quiet));
     }
 }
@@ -918,22 +959,93 @@ mod tests {
     }
 
     #[test]
+    fn session_level_tracks_loud_and_silent_blocks() {
+        let (session, updates) = Session::test_channel();
+        let mut monitor = InputMonitor::new(Instant::now());
+        assert_eq!(session.level(), 0.0);
+        check_input(
+            &mut monitor,
+            Instant::now(),
+            &[0.2, -0.8],
+            &updates,
+            &session.level,
+        );
+        assert_eq!(session.level(), 0.8);
+        check_input(
+            &mut monitor,
+            Instant::now(),
+            &[0.0; 16],
+            &updates,
+            &session.level,
+        );
+        assert_eq!(session.level(), 0.0);
+        assert!(session.updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_level_survives_short_gaps_and_expires_after_100_ms() {
+        let (session, updates) = Session::test_channel();
+        let start = Instant::now();
+        let mut monitor = InputMonitor::new(start);
+        for ms in [0, 25, 65, 105] {
+            let now = start + Duration::from_millis(ms);
+            check_input(&mut monitor, now, &[-0.1], &updates, &session.level);
+            check_input(
+                &mut monitor,
+                now + Duration::from_millis(20),
+                &[],
+                &updates,
+                &session.level,
+            );
+            assert_eq!(session.level(), 0.1);
+        }
+        check_input(
+            &mut monitor,
+            start + Duration::from_millis(204),
+            &[],
+            &updates,
+            &session.level,
+        );
+        assert_eq!(session.level(), 0.1);
+        check_input(
+            &mut monitor,
+            start + Duration::from_millis(205),
+            &[],
+            &updates,
+            &session.level,
+        );
+        assert_eq!(session.level(), 0.0);
+        assert!(session.updates.try_recv().is_err());
+        check_input(
+            &mut monitor,
+            start + Duration::from_millis(105) + QUIET_FOR,
+            &[],
+            &updates,
+            &session.level,
+        );
+        assert!(matches!(
+            session.updates.try_recv(),
+            Ok(Update::QuietInput(true))
+        ));
+    }
+
+    #[test]
     fn warns_for_missing_or_low_input_and_clears_on_recovery() {
         let start = Instant::now();
         let mut missing = InputMonitor::new(start);
-        assert_eq!(missing.observe(start + QUIET_FOR, &[]), Some(true));
+        assert_eq!(missing.observe(start + QUIET_FOR, 0.0), Some(true));
         let mut quiet = InputMonitor::new(start);
         assert_eq!(
-            quiet.observe(start + QUIET_FOR - Duration::from_millis(1), &[0.0001]),
+            quiet.observe(start + QUIET_FOR - Duration::from_millis(1), 0.0001),
             None
         );
-        assert_eq!(quiet.observe(start + QUIET_FOR, &[0.0001]), Some(true));
+        assert_eq!(quiet.observe(start + QUIET_FOR, 0.0001), Some(true));
         assert_eq!(
-            quiet.observe(start + QUIET_FOR + Duration::from_millis(20), &[-0.3]),
+            quiet.observe(start + QUIET_FOR + Duration::from_millis(20), 0.3),
             Some(false)
         );
         let mut soft = InputMonitor::new(start);
-        assert_eq!(soft.observe(start + QUIET_FOR, &[0.003]), None);
+        assert_eq!(soft.observe(start + QUIET_FOR, 0.003), None);
     }
 
     #[test]

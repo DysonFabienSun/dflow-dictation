@@ -1,0 +1,432 @@
+//! Smooth text and icons for the bar.
+//!
+//! At 100 % scaling GDI fits each letter to whole pixels, which makes small
+//! text tall and thin. This draws at four times the size and averages down.
+
+use crate::{overlay::scale_preview, tray::wide};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut, slice, sync::OnceLock};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
+
+const SCALE: i32 = 4;
+/// Below 1 makes strokes fuller, which light text on a dark ground needs.
+const STROKE_GAMMA: f32 = 0.6;
+
+/// Paints white on black at four times the size, then blends the coverage in `ink`.
+fn smooth(dc: HDC, area: RECT, gamma: f32, ink: COLORREF, paint: impl FnOnce(HDC)) {
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let bitmap = |scale: i32| {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width * scale,
+                biHeight: -height * scale,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        (bitmap, bits.cast::<u32>())
+    };
+    unsafe {
+        let memory = CreateCompatibleDC(dc);
+        let (large, source) = bitmap(SCALE);
+        let (small, target) = bitmap(1);
+        if !memory.is_null() && !large.is_null() && !small.is_null() {
+            let previous = SelectObject(memory, large);
+            SetBkMode(memory, TRANSPARENT as i32);
+            SetTextColor(memory, 0x00ff_ffff);
+            paint(memory);
+            GdiFlush();
+            let row = (width * SCALE) as usize;
+            let source = slice::from_raw_parts(source, row * (height * SCALE) as usize);
+            let target = slice::from_raw_parts_mut(target, (width * height) as usize);
+            let samples = SCALE as usize;
+            for (index, pixel) in target.iter_mut().enumerate() {
+                let (x, y) = (index % width as usize, index / width as usize);
+                let sum: u32 = (0..samples)
+                    .flat_map(|dy| {
+                        let start = (y * samples + dy) * row + x * samples;
+                        &source[start..start + samples]
+                    })
+                    .map(|value| (value >> 8) & 0xff)
+                    .sum();
+                if sum == 0 {
+                    *pixel = 0;
+                    continue;
+                }
+                let alpha = (sum as f32 / (255 * SCALE * SCALE) as f32).powf(gamma);
+                let channel = |shift: u32| (((ink >> shift) & 0xff) as f32 * alpha).round() as u32;
+                *pixel = (((alpha * 255.0).round() as u32) << 24)
+                    | (channel(0) << 16)
+                    | (channel(8) << 8)
+                    | channel(16);
+            }
+            SelectObject(memory, small);
+            AlphaBlend(
+                dc,
+                area.left,
+                area.top,
+                width,
+                height,
+                memory,
+                0,
+                0,
+                width,
+                height,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+            SelectObject(memory, previous);
+        }
+        DeleteObject(large);
+        DeleteObject(small);
+        DeleteDC(memory);
+    }
+}
+
+fn create_font(height: i32, style: Style, face: &str) -> HFONT {
+    let weight = if style == Style::Bold {
+        FW_BOLD
+    } else {
+        FW_NORMAL
+    };
+    let mut font = LOGFONTW {
+        lfHeight: -height,
+        lfWeight: weight as i32,
+        // Windows slants the Chinese faces, which have no italic of their own.
+        lfItalic: u8::from(style == Style::Italic),
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: ANTIALIASED_QUALITY,
+        ..Default::default()
+    };
+    for (slot, unit) in font.lfFaceName.iter_mut().zip(face.encode_utf16()) {
+        *slot = unit;
+    }
+    unsafe { CreateFontIndirectW(&font) }
+}
+
+/// Noto Sans SC, or Microsoft YaHei UI where Windows does not have it.
+fn chinese_face() -> &'static str {
+    static FACE: OnceLock<&str> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let wanted = "Noto Sans SC";
+        let mut name = [0; 32];
+        let length = unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let font = create_font(16, Style::Regular, wanted);
+            let previous = SelectObject(dc, font);
+            let length = GetTextFaceW(dc, name.len() as i32, name.as_mut_ptr());
+            SelectObject(dc, previous);
+            DeleteObject(font);
+            DeleteDC(dc);
+            length.max(0) as usize
+        };
+        if name[..length] == wide(wanted)[..] {
+            wanted
+        } else {
+            "Microsoft YaHei UI"
+        }
+    })
+}
+
+pub(super) fn is_ideographic(character: char) -> bool {
+    matches!(character, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+/// Splits text into Chinese and other runs. Quotes, ellipses and middle dots
+/// follow the text before them, or the text after them at the start.
+fn runs(text: &str) -> Vec<(bool, &str)> {
+    let mut runs: Vec<(bool, &str)> = Vec::new();
+    let mut start = 0;
+    let mut current = text
+        .chars()
+        .find(|&character| !shared_mark(character))
+        .is_some_and(is_ideographic);
+    for (index, character) in text.char_indices() {
+        let chinese = if shared_mark(character) {
+            current
+        } else {
+            is_ideographic(character)
+        };
+        if chinese != current {
+            if start < index {
+                runs.push((current, &text[start..index]));
+            }
+            (start, current) = (index, chinese);
+        }
+    }
+    if start < text.len() {
+        runs.push((current, &text[start..]));
+    }
+    runs
+}
+
+fn shared_mark(character: char) -> bool {
+    matches!(character, '\u{2018}'..='\u{201D}' | '…' | '·')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Style {
+    Regular,
+    Bold,
+    Italic,
+}
+
+/// Segoe UI with a Chinese face, at four times the size, on one baseline.
+pub(super) struct BarFont {
+    latin: HFONT,
+    chinese: HFONT,
+    /// Enlarged widths of characters already measured, so wrapping a long
+    /// transcript stays fast.
+    widths: RefCell<HashMap<(bool, char), i32>>,
+}
+
+impl BarFont {
+    /// `size` is in tenths of a pixel at 96 dpi.
+    pub(super) fn new(dpi: i32, size: i32, style: Style) -> Self {
+        let height = (size * SCALE * dpi + 480) / 960;
+        Self {
+            latin: create_font(height, style, "Segoe UI"),
+            chinese: create_font(height, style, chinese_face()),
+            widths: RefCell::default(),
+        }
+    }
+
+    /// Calls `each` with every run's text and its left edge, and returns the
+    /// total width. Both are in the enlarged units.
+    fn lay_out(&self, dc: HDC, text: &str, mut each: impl FnMut(&[u16], i32)) -> i32 {
+        let mut left = 0;
+        unsafe {
+            let previous = SelectObject(dc, self.latin);
+            for (chinese, run) in runs(text) {
+                SelectObject(dc, if chinese { self.chinese } else { self.latin });
+                let units: Vec<u16> = run.encode_utf16().collect();
+                each(&units, left);
+                let mut size = SIZE::default();
+                GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+                left += size.cx;
+            }
+            SelectObject(dc, previous);
+        }
+        left
+    }
+
+    pub(super) fn width(&self, dc: HDC, text: &str) -> i32 {
+        // Letters in these ranges always advance by their own width.
+        let plain = |c: char| c < '\u{0300}' || shared_mark(c) || is_ideographic(c);
+        let total = if text.chars().all(plain) {
+            let mut widths = self.widths.borrow_mut();
+            runs(text)
+                .into_iter()
+                .flat_map(|(chinese, run)| run.chars().map(move |c| (chinese, c)))
+                .map(|key| {
+                    *widths.entry(key).or_insert_with(|| {
+                        let font = if key.0 { self.chinese } else { self.latin };
+                        let mut units = [0; 2];
+                        let units = key.1.encode_utf16(&mut units);
+                        let mut size = SIZE::default();
+                        unsafe {
+                            let previous = SelectObject(dc, font);
+                            GetTextExtentPoint32W(
+                                dc,
+                                units.as_ptr(),
+                                units.len() as i32,
+                                &mut size,
+                            );
+                            SelectObject(dc, previous);
+                        }
+                        size.cx
+                    })
+                })
+                .sum()
+        } else {
+            self.lay_out(dc, text, |_, _| {})
+        };
+        (total + SCALE - 1) / SCALE
+    }
+
+    /// Draws one line centred between `top` and `bottom` by the Latin font's
+    /// height, so every script keeps the same baseline.
+    pub(super) fn draw(
+        &self,
+        dc: HDC,
+        text: &str,
+        left: i32,
+        top: i32,
+        bottom: i32,
+        ink: COLORREF,
+    ) {
+        let mut metrics = TEXTMETRICW::default();
+        unsafe {
+            let previous = SelectObject(dc, self.latin);
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, previous);
+        }
+        let above = (bottom - top - metrics.tmHeight / SCALE) / 2;
+        let baseline = above * SCALE + (metrics.tmAscent + SCALE / 2) / SCALE * SCALE;
+        // Room for italic letters that lean past their own width.
+        let lean = (bottom - top) / 5;
+        let area = RECT {
+            left: left - lean,
+            top,
+            right: left + self.width(dc, text) + lean,
+            bottom,
+        };
+        smooth(dc, area, STROKE_GAMMA, ink, |memory| {
+            unsafe { SetTextAlign(memory, TA_BASELINE | TA_LEFT) };
+            self.lay_out(memory, text, |units, x| unsafe {
+                TextOutW(
+                    memory,
+                    x + lean * SCALE,
+                    baseline,
+                    units.as_ptr(),
+                    units.len() as i32,
+                );
+            });
+        });
+    }
+}
+
+impl Drop for BarFont {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.latin);
+            DeleteObject(self.chinese);
+        }
+    }
+}
+
+pub(super) fn disc(dc: HDC, left: i32, top: i32, size: i32, ink: COLORREF) {
+    let area = RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    };
+    smooth(dc, area, 1.0, ink, |memory| unsafe {
+        SelectObject(memory, GetStockObject(WHITE_BRUSH));
+        SelectObject(memory, GetStockObject(NULL_PEN));
+        // Without a pen, GDI leaves out the last row and column.
+        Ellipse(memory, 0, 0, size * SCALE + 1, size * SCALE + 1);
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Glyph {
+    Copy,
+    Restore,
+    Close,
+    Microphone,
+}
+
+impl Glyph {
+    /// Draws a 14 px icon, or 16 px for the microphone. Points are in tenths
+    /// of a pixel.
+    pub(super) fn draw(self, dc: HDC, left: i32, top: i32, dpi: i32, ink: COLORREF) {
+        let size = scale_preview(if self == Self::Microphone { 16 } else { 14 }, dpi);
+        let area = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        let at = |value: i32| (value * SCALE * dpi + 480) / 960;
+        smooth(dc, area, 1.0, ink, |memory| unsafe {
+            let weight = if self == Self::Microphone { 14 } else { 12 };
+            let pen = CreatePen(PS_SOLID, at(weight), 0x00ff_ffff);
+            let previous = SelectObject(memory, pen);
+            SelectObject(memory, GetStockObject(NULL_BRUSH));
+            let line = |points: &[(i32, i32)]| {
+                let points: Vec<_> = points
+                    .iter()
+                    .map(|&(x, y)| POINT { x: at(x), y: at(y) })
+                    .collect();
+                Polyline(memory, points.as_ptr(), points.len() as i32);
+            };
+            // Counter-clockwise from the first point to the second.
+            let arc = |bounds: [i32; 4], from: (i32, i32), to: (i32, i32)| {
+                let [l, t, r, b] = bounds.map(at);
+                Arc(
+                    memory,
+                    l,
+                    t,
+                    r,
+                    b,
+                    at(from.0),
+                    at(from.1),
+                    at(to.0),
+                    at(to.1),
+                );
+            };
+            match self {
+                Self::Copy => {
+                    line(&[(45, 45), (115, 45), (115, 115), (45, 115), (45, 45)]);
+                    line(&[(95, 25), (25, 25), (25, 95)]);
+                }
+                Self::Restore => {
+                    line(&[(25, 25), (25, 65), (65, 65)]);
+                    arc([27, 27, 119, 119], (40, 110), (28, 62));
+                }
+                Self::Close => {
+                    line(&[(35, 35), (105, 105)]);
+                    line(&[(105, 35), (35, 105)]);
+                }
+                Self::Microphone => {
+                    RoundRect(memory, at(55), at(15), at(105), at(95), at(50), at(50));
+                    arc([30, 25, 130, 125], (30, 75), (130, 75));
+                    line(&[(80, 125), (80, 150)]);
+                }
+            }
+            SelectObject(memory, previous);
+            DeleteObject(pen);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_character_widths_match_the_drawn_text() {
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        for (dpi, style) in [
+            (96, Style::Regular),
+            (144, Style::Bold),
+            (96, Style::Italic),
+        ] {
+            let font = BarFont::new(dpi, 144, style);
+            for text in [
+                "AVATAR, fi ffl: Let's move it to 3:30…",
+                "周三 3:30 开会，把“v3.0”发给大家。",
+                "naïve Ünïcode · 테스트 🙂",
+            ] {
+                let drawn = font.lay_out(dc, text, |_, _| {});
+                assert_eq!(font.width(dc, text), (drawn + SCALE - 1) / SCALE, "{text}");
+            }
+        }
+        unsafe { DeleteDC(dc) };
+    }
+
+    #[test]
+    fn splits_mixed_text_and_keeps_shared_marks_with_their_neighbours() {
+        assert_eq!(
+            runs("把 v3.0 发给“大家”…"),
+            [(true, "把"), (false, " v3.0 "), (true, "发给“大家”…"),]
+        );
+        assert_eq!(runs("“听写”"), [(true, "“听写”")]);
+        assert_eq!(runs("Copying…"), [(false, "Copying…")]);
+        assert!(runs("").is_empty());
+    }
+}
