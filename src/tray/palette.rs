@@ -13,6 +13,13 @@ pub(super) const SECOND: COLORREF = rgb(0xDFAE83);
 pub(super) const OK: COLORREF = rgb(0x8FC28C);
 pub(super) const ATTENTION: COLORREF = rgb(0xE8C268);
 pub(super) const DANGER: COLORREF = rgb(0xFF6353);
+pub(super) const FIELD: COLORREF = rgb(0x141010);
+pub(super) const CHECK_LINE: COLORREF = rgb(0x6D5751);
+pub(super) const DISABLED: COLORREF = rgb(0x7A6A64);
+pub(super) const SAVE_HOVER: COLORREF = rgb(0xFFF8F4);
+pub(super) const TITLE: COLORREF = rgb(0x732D29);
+pub(super) const TITLE_LINE: COLORREF = rgb(0x94453F);
+pub(super) const TITLE_TEXT: COLORREF = rgb(0xF3E9E4);
 
 /// GDI stores colours as blue, green, red.
 const fn rgb(value: u32) -> COLORREF {

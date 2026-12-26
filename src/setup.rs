@@ -43,7 +43,8 @@ impl NetworkTarget {
 #[derive(Default)]
 pub struct NetworkCheck {
     pub status: String,
-    worker: Option<Receiver<String>>,
+    pub failed: bool,
+    worker: Option<Receiver<(String, bool)>>,
 }
 
 impl NetworkCheck {
@@ -56,6 +57,7 @@ impl NetworkCheck {
             return;
         }
         proxy.enabled |= matches!(target, NetworkTarget::Proxy);
+        self.failed = false;
         self.status = locale
             .text("Checking chatgpt.com…", "正在检查 chatgpt.com…")
             .into();
@@ -67,11 +69,13 @@ impl NetworkCheck {
             } else {
                 locale.text("Direct", "直连")
             };
+            let mut failed = true;
             let result = match codex::client(&proxy, locale, Duration::from_secs(6)) {
                 Ok(client) => match client.head("https://chatgpt.com/").send() {
                     Ok(response)
                         if response.status().is_success() || response.status().is_redirection() =>
                     {
+                        failed = false;
                         locale
                             .text("chatgpt.com responded.", "chatgpt.com 已响应")
                             .into()
@@ -105,13 +109,14 @@ impl NetworkCheck {
                 status.push_str(if codex::find_codex().is_some() {
                     locale.text("Codex CLI found.", "已找到 Codex CLI")
                 } else {
+                    failed = true;
                     locale.text(
                         "Install Codex CLI and add it to PATH.",
                         "请安装 Codex CLI 并将其加入 PATH",
                     )
                 });
             }
-            let _ = send.send(status);
+            let _ = send.send((status, failed));
         });
     }
 
@@ -119,12 +124,15 @@ impl NetworkCheck {
         let Some(worker) = &self.worker else {
             return false;
         };
-        self.status = match worker.try_recv() {
-            Ok(status) => status,
+        (self.status, self.failed) = match worker.try_recv() {
+            Ok(result) => result,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => locale
-                .text("Connection check ended unexpectedly.", "连接检查意外中断")
-                .into(),
+            Err(TryRecvError::Disconnected) => (
+                locale
+                    .text("Connection check ended unexpectedly.", "连接检查意外中断")
+                    .into(),
+                true,
+            ),
         };
         self.worker = None;
         true
@@ -153,16 +161,19 @@ fn login_hint(locale: Locale) -> &'static str {
 }
 
 enum ResultOfWork {
-    Login(String),
+    Login(Result<String, String>),
     Dictionary(Result<Dictionary, String>, Option<String>),
 }
 
 #[derive(Default)]
 pub struct Setup {
     pub login: String,
+    /// Whether the last sign-in check succeeded, once it has finished.
+    pub signed_in: Option<bool>,
     pub dictionary: Option<Dictionary>,
     pub dictionary_status: String,
     pub test_result: String,
+    pub test_failed: bool,
     test: Option<Session>,
     work: Option<Receiver<ResultOfWork>>,
     test_text: String,
@@ -176,6 +187,14 @@ impl Setup {
 
     pub fn testing(&self) -> bool {
         self.test.is_some()
+    }
+
+    /// The microphone's level during a test.
+    pub fn level(&self) -> Option<f32> {
+        self.test
+            .as_ref()
+            .filter(|_| !self.stopping)
+            .map(Session::level)
     }
 
     pub fn stopping(&self) -> bool {
@@ -195,11 +214,13 @@ impl Setup {
             return;
         }
         self.login = locale.text("Checking sign-in…", "正在检查登录…").into();
+        self.signed_in = None;
         self.worker(move || {
-            ResultOfWork::Login(match codex::login_status(&settings, locale) {
-                Ok(status) => status.into(),
-                Err(error) => format!("{error} {}", login_hint(locale)),
-            })
+            ResultOfWork::Login(
+                codex::login_status(&settings, locale)
+                    .map(Into::into)
+                    .map_err(|error| format!("{error} {}", login_hint(locale))),
+            )
         });
     }
 
@@ -232,6 +253,7 @@ impl Setup {
             self.test_result = locale.text("Finishing test…", "正在完成测试…").into();
         } else if !self.busy() {
             self.test_text.clear();
+            self.test_failed = false;
             self.test = Some(Session::test_dictation(settings, locale));
             self.test_result = locale
                 .text("Starting microphone…", "正在启动麦克风…")
@@ -243,8 +265,9 @@ impl Setup {
         let mut changed = false;
         if let Some(worker) = &self.work {
             match worker.try_recv() {
-                Ok(ResultOfWork::Login(status)) => {
-                    self.login = status;
+                Ok(ResultOfWork::Login(result)) => {
+                    self.signed_in = Some(result.is_ok());
+                    self.login = result.unwrap_or_else(|error| error);
                     self.work = None;
                     changed = true;
                 }
@@ -264,6 +287,7 @@ impl Setup {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     let error = locale.text("Setup task ended unexpectedly.", "设置任务意外中断");
+                    self.signed_in = Some(false);
                     self.login = error.into();
                     self.dictionary_status = error.into();
                     self.work = None;
@@ -321,6 +345,7 @@ impl Setup {
                 Update::Failed(error) => {
                     self.test = None;
                     self.stopping = false;
+                    self.test_failed = true;
                     self.test_result = error;
                 }
                 _ => {}

@@ -31,6 +31,9 @@ pub(super) const PREVIEW_DRAG_START: u32 = WM_APP + 7;
 pub(super) const PREVIEW_DRAG: u32 = WM_APP + 8;
 pub(super) const PREVIEW_DRAG_END: u32 = WM_APP + 9;
 pub(super) const ABORT_HOLD: Duration = Duration::from_millis(750);
+/// How long a press lasts before the bar shows it as a hold. A tap is shorter,
+/// so stopping does not flash the hold.
+pub(super) const HOLD_SHOWN: Duration = Duration::from_millis(200);
 pub(super) const COMPLETED_PREVIEW_TIME: Duration = Duration::from_secs(3);
 pub(super) const FAILURE_NOTICE_TIME: Duration = Duration::from_secs(6);
 pub(super) const LAUNCH_PREVIEW_TIME: Duration = Duration::from_secs(7);
@@ -42,7 +45,6 @@ pub(super) const STRIP_HEIGHT: i32 = 31;
 pub(super) const TEXT_SIZE: i32 = 144;
 pub(super) const LABEL_SIZE: i32 = 120;
 const CELL_PADDING: i32 = 12;
-pub(super) const PROGRESS_CYCLE_MS: u128 = 1100;
 const PILL_STYLE_SLOT: i32 = 0;
 const PILL_RULER_SLOT: i32 = PILL_STYLE_SLOT + size_of::<isize>() as i32;
 const SHORTCUT_HOVER_SLOT: i32 = 0;
@@ -328,18 +330,18 @@ pub(super) fn high_contrast() -> bool {
     }
 }
 
-/// The bar's colours: the palette, or system colours in high contrast.
-struct Colors {
-    ground: COLORREF,
-    raised: COLORREF,
-    line: COLORREF,
-    text: COLORREF,
-    muted: COLORREF,
-    unlit: COLORREF,
+/// The app's colours: the palette, or system colours in high contrast.
+pub(super) struct Colors {
+    pub(super) ground: COLORREF,
+    pub(super) raised: COLORREF,
+    pub(super) line: COLORREF,
+    pub(super) text: COLORREF,
+    pub(super) muted: COLORREF,
+    pub(super) unlit: COLORREF,
 }
 
 impl Colors {
-    fn current(contrast: bool) -> Self {
+    pub(super) fn current(contrast: bool) -> Self {
         if contrast {
             let [face, line, text] = [COLOR_BTNFACE, COLOR_WINDOWFRAME, COLOR_BTNTEXT]
                 .map(|index| unsafe { GetSysColor(index) });
@@ -372,7 +374,7 @@ fn accent(state: BarState, contrast: bool) -> COLORREF {
     }
 }
 
-fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+pub(super) fn fill(dc: HDC, rect: RECT, color: COLORREF) {
     unsafe {
         SetDCBrushColor(dc, color);
         FillRect(dc, &rect, GetStockObject(DC_BRUSH));
@@ -703,10 +705,15 @@ pub(super) fn set_ruler(hwnd: HWND, right: i32, marks: Vec<Mark>) {
     }
 }
 
+/// The marks as drawn now.
+pub(super) fn current_marks(hwnd: HWND) -> Vec<Mark> {
+    window_ruler(hwnd).map_or_else(Vec::new, |ruler| ruler.marks.clone())
+}
+
 #[cfg(test)]
 pub(super) fn ruler_lit(hwnd: HWND) -> (usize, usize) {
     window_ruler(hwnd).map_or((0, 0), |ruler| {
-        let lit = ruler.marks.iter().filter(|mark| mark.lit).count();
+        let lit = ruler.marks.iter().filter(|mark| mark.light == 1.0).count();
         (lit, ruler.marks.len())
     })
 }
@@ -727,35 +734,13 @@ fn draw_ruler(hwnd: HWND, dc: HDC) {
     };
     for (index, mark) in ruler.marks.iter().enumerate() {
         let left = area.left + index as i32 * scale_preview(6, dpi);
-        let height = mark.height * dpi as f32 / 96.0;
-        let height = if contrast { height.round() } else { height };
-        let color = if !mark.lit {
-            colors.unlit
-        } else if mark.restored && !contrast {
+        let color = if mark.restored && !contrast {
             palette::SECOND
         } else {
             accent(state, contrast)
         };
-        let rect = RECT {
-            left,
-            top: area.bottom - height as i32,
-            right: left + scale_preview(2, dpi),
-            bottom: area.bottom,
-        };
-        fill(dc, rect, color);
-        // A partly covered top pixel keeps the motion smooth.
-        let part = (height.fract() * 100.0).round() as u32;
-        if part > 0 {
-            fill(
-                dc,
-                RECT {
-                    top: rect.top - 1,
-                    bottom: rect.top,
-                    ..rect
-                },
-                palette::blend(colors.ground, color, part),
-            );
-        }
+        let color = palette::blend(colors.unlit, color, (mark.light * 100.0).round() as u32);
+        mark.draw(dc, left, area.bottom, dpi, colors.ground, color);
     }
 }
 

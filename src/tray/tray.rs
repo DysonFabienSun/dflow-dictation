@@ -1,7 +1,7 @@
 use crate::{
     overlay::*,
     paint::{BarFont, Style},
-    ruler::{self, LevelHistory},
+    ruler::{self, LevelHistory, Sweep, Transition},
     settings,
 };
 use dflow::{
@@ -15,7 +15,7 @@ use dflow::{
     transcript::end_with_period,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
@@ -130,6 +130,12 @@ struct DictationHold {
     badge: PreviewBadge,
 }
 
+impl DictationHold {
+    fn shown(&self) -> bool {
+        self.started_at.elapsed() >= HOLD_SHOWN
+    }
+}
+
 enum CopyOrigin {
     Manual,
     BeforeCleanup,
@@ -182,7 +188,7 @@ impl Recording {
         })
     }
 
-    fn bar_content(&self, locale: Locale, held_badge: Option<PreviewBadge>) -> PreviewContent {
+    fn bar_content(&self, locale: Locale, hold: Option<DictationHold>) -> PreviewContent {
         let state = match self.phase {
             Phase::Cleaning => BarState::Cleanup,
             Phase::Transcribing(_) => BarState::Transcribing,
@@ -202,9 +208,10 @@ impl Recording {
         } else {
             self.transcript.clone()
         };
-        let badge = held_badge.or_else(|| self.preview_badge());
+        // The pressed button stays as it was until the press ends.
+        let badge = hold.map(|hold| hold.badge).or_else(|| self.preview_badge());
         PreviewContent {
-            state: if held_badge.is_some() {
+            state: if hold.is_some_and(|hold| hold.shown()) {
                 BarState::Holding
             } else {
                 state
@@ -238,7 +245,9 @@ struct App {
     preview_content: Option<PreviewContent>,
     level_history: LevelHistory,
     reduce_motion: bool,
-    ruler_epoch: Instant,
+    /// The light on the marks, while DFlow is working.
+    sweep: Cell<Option<Sweep>>,
+    transition: RefCell<Transition>,
     move_preview: bool,
     icon: NOTIFYICONDATAW,
     path: PathBuf,
@@ -405,7 +414,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         preview_content: None,
         level_history: LevelHistory::default(),
         reduce_motion: config.tray_reduce_motion().unwrap_or(false),
-        ruler_epoch: Instant::now(),
+        sweep: Cell::new(None),
+        transition: RefCell::default(),
         move_preview: false,
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
@@ -938,7 +948,12 @@ impl App {
     fn tick(&mut self) {
         let now = Instant::now();
         self.tick_hold(now);
-        let mut redraw = self.collect_waiting() && self.recording.is_some();
+        let hold_appears = self.hold.is_some_and(|hold| hold.shown())
+            && self
+                .preview_content
+                .as_ref()
+                .is_some_and(|content| content.state != BarState::Holding);
+        let mut redraw = hold_appears || self.collect_waiting() && self.recording.is_some();
         while let Some(recording) = &mut self.recording {
             match recording.session.updates.try_recv() {
                 Ok(Update::RecordingOptions {
@@ -1071,24 +1086,6 @@ impl App {
             .recording
             .as_ref()
             .is_some_and(|recording| recording.restored && recording.phase == Phase::Recording);
-        let progress = if state == BarState::Holding {
-            self.hold.map_or(0.0, |hold| {
-                now.saturating_duration_since(hold.started_at).as_secs_f32()
-                    / ABORT_HOLD.as_secs_f32()
-            })
-        } else if let Some(duration) = state.countdown() {
-            let duration = if state == BarState::Error {
-                self.error_duration
-            } else {
-                duration
-            };
-            self.status_until.map_or(1.0, |until| {
-                until.saturating_duration_since(now).as_secs_f32() / duration.as_secs_f32()
-            })
-        } else {
-            (now.saturating_duration_since(self.ruler_epoch).as_millis() % PROGRESS_CYCLE_MS) as f32
-                / PROGRESS_CYCLE_MS as f32
-        };
         let Some(bar) = window_bounds(self.pill) else {
             return;
         };
@@ -1100,19 +1097,46 @@ impl App {
             .filter(|_| unsafe { IsWindowVisible(button) } != 0)
             .map_or(bar.right - scale_preview(1, dpi), |button| button.left)
             - bar.left;
-        set_ruler(
-            self.pill,
-            right,
-            ruler::marks(
-                mark_count(right, dpi),
-                state,
-                &self.level_history,
-                now,
-                restored,
-                progress.clamp(0.0, 1.0),
-                self.reduce_motion,
-            ),
+        let count = mark_count(right, dpi);
+        let progress = if state == BarState::Holding {
+            self.hold.map_or(0.0, |hold| {
+                let held = now.saturating_duration_since(hold.started_at + HOLD_SHOWN);
+                held.as_secs_f32() / (ABORT_HOLD - HOLD_SHOWN).as_secs_f32()
+            })
+        } else if let Some(duration) = state.countdown() {
+            let duration = if state == BarState::Error {
+                self.error_duration
+            } else {
+                duration
+            };
+            self.status_until.map_or(1.0, |until| {
+                until.saturating_duration_since(now).as_secs_f32() / duration.as_secs_f32()
+            })
+        } else if state.sweeps() {
+            let sweep = self.sweep.get().unwrap_or(Sweep::start(now));
+            let sweep = sweep.advance(now, count);
+            self.sweep.set(Some(sweep));
+            sweep.center()
+        } else {
+            0.0
+        };
+        if !state.sweeps() {
+            self.sweep.set(None);
+        }
+        let mut row = ruler::marks(
+            count,
+            state,
+            &self.level_history,
+            now,
+            restored,
+            progress,
+            self.reduce_motion,
         );
+        if !self.reduce_motion {
+            let shown = || current_marks(self.pill);
+            row = self.transition.borrow_mut().ease(state, now, shown, row);
+        }
+        set_ruler(self.pill, right, row);
     }
 
     fn finish_recording(&mut self, cleaned: Option<String>) {
@@ -1767,7 +1791,7 @@ impl App {
 
     fn recording_status(&mut self) {
         if let Some(recording) = &self.recording {
-            self.show_bar(recording.bar_content(self.locale, self.hold.map(|hold| hold.badge)));
+            self.show_bar(recording.bar_content(self.locale, self.hold));
         }
     }
 
@@ -1829,6 +1853,7 @@ impl App {
         self.completed_preview = None;
         self.preview_monitor = None;
         self.preview_content = None;
+        self.transition.get_mut().reset();
         self.move_preview = false;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
@@ -2008,7 +2033,8 @@ mod tests {
                 preview_content: None,
                 level_history: LevelHistory::default(),
                 reduce_motion: false,
-                ruler_epoch: Instant::now(),
+                sweep: Cell::new(None),
+                transition: RefCell::default(),
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
@@ -2118,6 +2144,13 @@ mod tests {
                 PreviewBadge::Cancel as isize
             );
             app.begin_hold(HoldInput::Button, Instant::now());
+            // A tap to stop is too short to show as a hold.
+            assert_eq!(
+                app.preview_content.as_ref().unwrap().state,
+                BarState::Reconnecting
+            );
+            app.hold.as_mut().unwrap().started_at -= HOLD_SHOWN;
+            app.recording_status();
             assert_eq!(
                 app.preview_content.as_ref().unwrap().state,
                 BarState::Holding
@@ -2309,7 +2342,8 @@ mod tests {
             preview_content: None,
             level_history: LevelHistory::default(),
             reduce_motion: false,
-            ruler_epoch: Instant::now(),
+            sweep: Cell::new(None),
+            transition: RefCell::default(),
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.join("config/dflow.toml"),
@@ -2831,7 +2865,8 @@ mod tests {
             preview_content: None,
             level_history: LevelHistory::default(),
             reduce_motion: false,
-            ruler_epoch: Instant::now(),
+            sweep: Cell::new(None),
+            transition: RefCell::default(),
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
@@ -3044,7 +3079,8 @@ mod tests {
                 preview_content: None,
                 level_history: LevelHistory::default(),
                 reduce_motion: false,
-                ruler_epoch: Instant::now(),
+                sweep: Cell::new(None),
+                transition: RefCell::default(),
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),

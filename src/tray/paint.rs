@@ -327,14 +327,29 @@ pub(super) enum Glyph {
     Copy,
     Restore,
     Close,
+    /// The bar's microphone, 16 px.
     Microphone,
+    /// The 15 px icons of the settings sections.
+    Dictation,
+    Transcript,
+    Connection,
+    General,
+    Tick,
+    Down,
 }
 
 impl Glyph {
-    /// Draws a 14 px icon, or 16 px for the microphone. Points are in tenths
-    /// of a pixel.
+    pub(super) fn size(self) -> i32 {
+        match self {
+            Self::Microphone => 16,
+            Self::Dictation | Self::Transcript | Self::Connection | Self::General => 15,
+            _ => 14,
+        }
+    }
+
+    /// Points are in tenths of a pixel.
     pub(super) fn draw(self, dc: HDC, left: i32, top: i32, dpi: i32, ink: COLORREF) {
-        let size = scale_preview(if self == Self::Microphone { 16 } else { 14 }, dpi);
+        let size = scale_preview(self.size(), dpi);
         let area = RECT {
             left,
             top,
@@ -343,7 +358,11 @@ impl Glyph {
         };
         let at = |value: i32| (value * SCALE * dpi + 480) / 960;
         smooth(dc, area, 1.0, ink, |memory| unsafe {
-            let weight = if self == Self::Microphone { 14 } else { 12 };
+            let weight = match self {
+                Self::Microphone => 14,
+                Self::Tick | Self::Down => 15,
+                _ => 12,
+            };
             let pen = CreatePen(PS_SOLID, at(weight), 0x00ff_ffff);
             let previous = SelectObject(memory, pen);
             SelectObject(memory, GetStockObject(NULL_BRUSH));
@@ -387,6 +406,31 @@ impl Glyph {
                     arc([30, 25, 130, 125], (30, 75), (130, 75));
                     line(&[(80, 125), (80, 150)]);
                 }
+                Self::Dictation => {
+                    RoundRect(memory, at(52), at(14), at(98), at(88), at(46), at(46));
+                    arc([28, 23, 122, 117], (28, 70), (122, 70));
+                    line(&[(75, 117), (75, 140)]);
+                }
+                Self::Transcript => {
+                    line(&[(23, 38), (127, 38)]);
+                    line(&[(23, 75), (127, 75)]);
+                    line(&[(23, 112), (85, 112)]);
+                }
+                Self::Connection => {
+                    Ellipse(memory, at(22), at(22), at(128), at(128));
+                    Ellipse(memory, at(50), at(22), at(100), at(128));
+                    line(&[(22, 75), (128, 75)]);
+                }
+                Self::General => {
+                    line(&[(18, 47), (75, 47)]);
+                    Ellipse(memory, at(75), at(29), at(111), at(65));
+                    line(&[(111, 47), (132, 47)]);
+                    line(&[(18, 103), (39, 103)]);
+                    Ellipse(memory, at(39), at(85), at(75), at(121));
+                    line(&[(75, 103), (132, 103)]);
+                }
+                Self::Tick => line(&[(35, 72), (60, 97), (107, 46)]),
+                Self::Down => line(&[(30, 50), (70, 90), (110, 50)]),
             }
             SelectObject(memory, previous);
             DeleteObject(pen);

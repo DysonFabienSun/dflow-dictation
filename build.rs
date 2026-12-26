@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/dflow.rc");
+    println!("cargo:rerun-if-changed=assets/dflow.manifest");
     println!("cargo:rerun-if-changed=assets/dflow.ico");
     println!("cargo:rerun-if-changed=assets/dflow-tray.ico");
     println!("cargo:rerun-if-changed=assets/dflow-notes.rc");

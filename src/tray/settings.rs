@@ -1,4 +1,10 @@
-use super::tray::{Binding, instance, message, wide};
+use super::{
+    dialog_ui::{self, Column, Dot, Layout, Role, relayout, set_text as set},
+    overlay::BarState,
+    paint::Glyph,
+    ruler::{self, LevelHistory},
+    tray::{Binding, instance, message, wide},
+};
 use dflow::{
     audio,
     config::{Config, ProxySettings, SaveError, Settings, parse_proxy_url},
@@ -12,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::null_mut,
     sync::mpsc,
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM},
@@ -58,6 +65,16 @@ const CLEANUP_DISCLOSURE: i32 = 209;
 const GENERAL_GROUP: i32 = 210;
 const TRANSCRIPT_GROUP: i32 = 211;
 const CONNECTION_GROUP: i32 = 212;
+const LOGIN_STATE: i32 = 213;
+const CONSENT_LABEL: i32 = 214;
+const DICTIONARY_LABEL: i32 = 215;
+/// What the layouts need to know, for `dialog_ui::set_flags`.
+const CLOUD_ON: u32 = 1;
+const SIGNED_IN: u32 = 2;
+const LOGIN_ERROR: u32 = 4;
+const TEST_FAILED: u32 = 8;
+const NETWORK_FAILED: u32 = 16;
+const TIMER_MS: u32 = 30;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "DFlow";
 const LEGACY_RUN_NAME: &str = "DFlow Tray";
@@ -77,6 +94,100 @@ struct Dialog {
     setup: Setup,
     network: NetworkCheck,
     wizard: bool,
+    level: LevelHistory,
+}
+
+fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
+    let on = |flag| layout.flags & flag != 0;
+    let (cloud, signed_in, login_error) = (on(CLOUD_ON), on(SIGNED_IN), on(LOGIN_ERROR));
+    let (test_failed, network_failed) = (on(TEST_FAILED), on(NETWORK_FAILED));
+    let shown = |id| !dialog_ui::text(hwnd, id).is_empty();
+
+    let dot = if cloud { Dot::On } else { Dot::None };
+    layout.section(
+        DICTATION_GROUP,
+        Glyph::Dictation,
+        Some((CONSENT_STATUS, dot)),
+    );
+    layout.labelled(HOTKEY_LABEL, HOTKEY, Role::Shortcut);
+    layout.gap();
+    layout.labelled(DEVICE_LABEL, DEVICE, Role::Combo);
+    layout.voice();
+    layout.gap();
+    layout.label(CONSENT_LABEL);
+    layout.buttons(CONSENT, TEST, false);
+    if shown(TEST_RESULT) {
+        layout.gap();
+        let role = if test_failed {
+            Role::OutputError
+        } else {
+            Role::Output
+        };
+        layout.note(TEST_RESULT, role, Column::Fields);
+    }
+    if !cloud {
+        layout.gap();
+        let role = if login_error { Role::Error } else { Role::Note };
+        layout.note(LOGIN_STATUS, role, Column::Labels);
+    }
+    layout.end_section();
+
+    layout.section(TRANSCRIPT_GROUP, Glyph::Transcript, None);
+    layout.checks(&[END_PERIOD]);
+    layout.gap();
+    layout.checks(&[CLEANUP]);
+    layout.space(3);
+    layout.note(CLEANUP_DISCLOSURE, Role::Note, Column::Indented);
+    layout.space(2);
+    layout.gap();
+    layout.labelled(DICTIONARY_LABEL, DICTIONARY, Role::Button);
+    layout.end_section();
+
+    let status = shown(LOGIN_STATE).then_some((
+        LOGIN_STATE,
+        match (signed_in, login_error) {
+            (_, true) => Dot::Error,
+            (true, _) => Dot::On,
+            _ => Dot::None,
+        },
+    ));
+    layout.section(CONNECTION_GROUP, Glyph::Connection, status);
+    layout.labelled(AUTH_LABEL, AUTH, Role::Edit);
+    if cloud && login_error {
+        layout.space(4);
+        layout.note(LOGIN_STATUS, Role::Error, Column::Fields);
+    }
+    layout.gap();
+    layout.checked_field(PROXY_ON, PROXY_URL);
+    layout.gap();
+    layout.buttons(CHECK_PROXY, CHECK_CHATGPT, true);
+    if shown(NETWORK_STATUS) {
+        layout.gap();
+        let role = if network_failed {
+            Role::Error
+        } else {
+            Role::Note
+        };
+        layout.note(NETWORK_STATUS, role, Column::Labels);
+    }
+    layout.end_section();
+
+    layout.section(GENERAL_GROUP, Glyph::General, None);
+    layout.labelled(LANGUAGE_LABEL, LANGUAGE, Role::Combo);
+    let restart = shown(RESTART_HINT);
+    if restart {
+        layout.space(4);
+        layout.note(RESTART_HINT, Role::Note, Column::Fields);
+    }
+    layout.gap();
+    layout.checks(&[STARTUP, LAUNCH_PREVIEW, REDUCE_MOTION]);
+    layout.end_section();
+    let buttons = [
+        (RESTART_NOW, Role::Footer),
+        (IDCANCEL, Role::Footer),
+        (IDOK, Role::Save),
+    ];
+    layout.footer(&[], &buttons[usize::from(!restart)..]);
 }
 
 /// Shows the settings dialog. Returns true when the user saved and asked to
@@ -108,6 +219,7 @@ pub fn open(
             setup: Setup::default(),
             network: NetworkCheck::default(),
             wizard,
+            level: LevelHistory::default(),
         };
         let result = unsafe {
             DialogBoxParamW(
@@ -149,8 +261,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     state as usize,
                 );
             }
+            dialog_ui::attach(hwnd, arrange_settings);
             let state = unsafe { &mut *state };
             state.populate(hwnd);
+            dialog_ui::show(hwnd);
             1
         }
         WM_TIMER => {
@@ -178,6 +292,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if state.network.poll(state.config.locale) {
                 state.refresh_network(hwnd);
             }
+            state.refresh_level(hwnd);
             1
         }
         WM_COMMAND => match (wp & 0xffff) as i32 {
@@ -197,6 +312,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     (wp & 0xffff) as i32,
                     state.config.locale,
                 );
+                state.arrange(hwnd);
                 1
             }
             CONSENT | TEST | DICTIONARY => {
@@ -238,7 +354,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     _ => unreachable!(),
                 };
                 if let Err(error) = result {
+                    let state = unsafe { &mut *state };
+                    state.setup.test_failed = true;
                     set(hwnd, TEST_RESULT, &error);
+                    state.arrange(hwnd);
                 }
                 1
             }
@@ -306,6 +425,12 @@ impl Dialog {
                 locale.text("Clean up after dictation", "听写后自动 AI 润色"),
             ),
             (CLEANUP_DISCLOSURE, setup::cleanup_disclosure(locale)),
+            (CONSENT_LABEL, locale.text("Cloud dictation", "云端听写")),
+            (
+                DICTIONARY_LABEL,
+                locale.text("Voice dictionary", "听写词典"),
+            ),
+            (dialog_ui::CLOSE, locale.text("Close", "关闭")),
             (
                 DICTIONARY,
                 locale.text("ChatGPT Voice Dictionary…", "ChatGPT 听写词典…"),
@@ -356,8 +481,42 @@ impl Dialog {
         self.check_login();
         self.refresh_setup(hwnd);
         unsafe {
-            SetTimer(hwnd, 1, 50, None);
+            SetTimer(hwnd, 1, TIMER_MS, None);
         }
+    }
+
+    /// Passes the state to the layout and runs it.
+    fn arrange(&self, hwnd: HWND) {
+        let failed = self.setup.signed_in == Some(false) || self.config.error.is_some();
+        let flags = [
+            (self.config.settings.cloud_dictation == Some(true), CLOUD_ON),
+            (self.setup.signed_in == Some(true), SIGNED_IN),
+            (failed, LOGIN_ERROR),
+            (self.setup.test_failed, TEST_FAILED),
+            (self.network.failed, NETWORK_FAILED),
+        ];
+        let flags = flags
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .fold(0, |bits, (_, bit)| bits | bit);
+        dialog_ui::set_flags(hwnd, flags);
+        relayout(hwnd);
+    }
+
+    /// Moves the voice marks during a test. The microphone is off otherwise.
+    fn refresh_level(&mut self, hwnd: HWND) {
+        let now = Instant::now();
+        let state = if let Some(level) = self.setup.level() {
+            self.level.push(now, level);
+            BarState::Listening
+        } else {
+            self.level = LevelHistory::default();
+            BarState::Starting
+        };
+        let still = self.config.tray_reduce_motion().unwrap_or(false);
+        let count = dialog_ui::mark_count(hwnd);
+        let marks = ruler::marks(count, state, &self.level, now, false, 0.0, still);
+        dialog_ui::set_marks(hwnd, marks);
     }
 
     fn check_login(&mut self) {
@@ -370,14 +529,12 @@ impl Dialog {
     fn refresh_network(&self, hwnd: HWND) {
         let locale = self.config.locale;
         let hint = if self.config.settings.cloud_dictation == Some(true) {
-            locale.text(
-                "Check the connection to chatgpt.com and whether Codex CLI is on PATH.",
-                "检查与 chatgpt.com 的连接，以及 PATH 中能否找到 Codex CLI",
-            )
+            ""
         } else {
             setup::availability_hint(locale)
         };
         render_network(hwnd, &self.network, hint);
+        self.arrange(hwnd);
     }
 
     fn refresh_setup(&self, hwnd: HWND) {
@@ -387,18 +544,18 @@ impl Dialog {
             hwnd,
             CONSENT,
             if enabled {
-                locale.text("Disable cloud dictation", "关闭云端听写")
+                locale.text("Disable", "关闭")
             } else {
-                locale.text("Enable cloud dictation", "启用云端听写")
+                locale.text("Enable", "启用")
             },
         );
         set(
             hwnd,
             CONSENT_STATUS,
             if enabled {
-                locale.text("On · chatgpt.com", "云端听写已启用")
+                locale.text("Cloud dictation on", "云端听写已启用")
             } else {
-                locale.text("Off · chatgpt.com", "云端听写未启用")
+                locale.text("Cloud dictation off", "云端听写未启用")
             },
         );
         set(
@@ -410,6 +567,16 @@ impl Dialog {
                 &self.setup.login
             } else {
                 setup::consent_text(locale)
+            },
+        );
+        let failed = self.setup.signed_in == Some(false) || self.config.error.is_some();
+        set(
+            hwnd,
+            LOGIN_STATE,
+            match (enabled, failed) {
+                (false, _) => "",
+                (true, true) => locale.text("Not signed in", "未登录"),
+                (true, false) => self.setup.login.trim_end_matches('.'),
             },
         );
         set(
@@ -430,6 +597,7 @@ impl Dialog {
         enable(hwnd, DICTIONARY, enabled && !self.setup.busy());
         enable(hwnd, CLEANUP, enabled);
         enable(hwnd, IDOK, !self.setup.testing());
+        self.arrange(hwnd);
     }
 
     fn save_consent(
@@ -550,6 +718,7 @@ impl Dialog {
                 if changed { SW_SHOW } else { SW_HIDE },
             );
         }
+        relayout(hwnd);
     }
 
     fn capturing(&self) -> bool {
@@ -754,6 +923,30 @@ struct ConsentDialog {
     network: NetworkCheck,
 }
 
+fn arrange_consent(_: HWND, layout: &mut Layout) {
+    let failed = layout.flags & NETWORK_FAILED != 0;
+    layout.section(DICTATION_GROUP, Glyph::Dictation, None);
+    layout.note(201, Role::Note, Column::Labels);
+    layout.end_section();
+    layout.section(CONNECTION_GROUP, Glyph::Connection, None);
+    layout.checked_field(PROXY_ON, PROXY_URL);
+    layout.gap();
+    layout.buttons(CHECK_PROXY, CHECK_CHATGPT, true);
+    layout.gap();
+    let role = if failed { Role::Error } else { Role::Note };
+    if !layout.note(NETWORK_STATUS, role, Column::Labels) {
+        layout.note(202, Role::Note, Column::Labels);
+    }
+    layout.end_section();
+    layout.footer(&[], &[(IDNO, Role::Footer), (IDYES, Role::Footer)]);
+}
+
+fn arrange_network(hwnd: HWND, network: &NetworkCheck) {
+    let flags = if network.failed { NETWORK_FAILED } else { 0 };
+    dialog_ui::set_flags(hwnd, flags);
+    relayout(hwnd);
+}
+
 pub fn ask_consent(
     owner: HWND,
     proxy: ProxySettings,
@@ -792,12 +985,20 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     let locale = state.locale;
     match msg {
         WM_INITDIALOG => {
+            dialog_ui::attach(hwnd, arrange_consent);
             unsafe {
                 SetWindowTextW(
                     hwnd,
                     wide(locale.text("Dictation setup", "听写设置")).as_ptr(),
                 )
             };
+            set(hwnd, DICTATION_GROUP, locale.text("Dictation", "听写"));
+            set(
+                hwnd,
+                CONNECTION_GROUP,
+                locale.text("Connection", "网络与登录"),
+            );
+            set(hwnd, dialog_ui::CLOSE, locale.text("Close", "关闭"));
             set(hwnd, 201, setup::consent_text(locale));
             set(hwnd, 202, setup::availability_hint(locale));
             set(
@@ -818,6 +1019,7 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 IDNO,
                 locale.text("Continue without dictation", "继续使用，暂不启用听写"),
             );
+            dialog_ui::show(hwnd);
             unsafe {
                 SetFocus(GetDlgItem(hwnd, IDNO));
                 SetTimer(hwnd, 1, 50, None);
@@ -827,12 +1029,14 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_TIMER => {
             if state.network.poll(locale) {
                 render_network(hwnd, &state.network, "");
+                arrange_network(hwnd, &state.network);
             }
             1
         }
         WM_COMMAND => match (wp & 0xffff) as i32 {
             CHECK_PROXY | CHECK_CHATGPT => {
                 start_check(hwnd, &mut state.network, (wp & 0xffff) as i32, locale);
+                arrange_network(hwnd, &state.network);
                 1
             }
             id @ (IDYES | IDNO) => {
@@ -840,6 +1044,8 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     Ok(proxy) => state.proxy = proxy,
                     Err(error) if id == IDYES => {
                         set(hwnd, NETWORK_STATUS, &error);
+                        state.network.failed = true;
+                        arrange_network(hwnd, &state.network);
                         return 1;
                     }
                     Err(_) => {}
@@ -885,7 +1091,10 @@ fn start_check(hwnd: HWND, check: &mut NetworkCheck, command: i32, locale: Local
             check.start(proxy, target, locale);
             render_network(hwnd, check, "");
         }
-        Err(error) => set(hwnd, NETWORK_STATUS, &error),
+        Err(error) => {
+            check.failed = true;
+            set(hwnd, NETWORK_STATUS, &error);
+        }
     }
 }
 
@@ -913,6 +1122,19 @@ const ADD: i32 = 103;
 const REMOVE: i32 = 104;
 const RELOAD: i32 = 105;
 const DICTIONARY_STATUS: i32 = 202;
+
+fn arrange_dictionary(_: HWND, layout: &mut Layout) {
+    layout.space(12);
+    layout.note(201, Role::Note, Column::Labels);
+    layout.gap();
+    layout.list(WORDS, 194);
+    layout.gap();
+    layout.edit_and_button(WORD, ADD);
+    layout.gap();
+    layout.note(DICTIONARY_STATUS, Role::Note, Column::Labels);
+    layout.end_section();
+    layout.footer(&[REMOVE, RELOAD], &[(IDCANCEL, Role::Footer)]);
+}
 
 fn open_dictionary(
     owner: HWND,
@@ -954,6 +1176,8 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     match msg {
         WM_INITDIALOG => {
             let locale = state.locale;
+            dialog_ui::attach(hwnd, arrange_dictionary);
+            set(hwnd, dialog_ui::CLOSE, locale.text("Close", "关闭"));
             unsafe {
                 SetWindowTextW(
                     hwnd,
@@ -967,6 +1191,7 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             set(hwnd, RELOAD, locale.text("Reload", "重新加载"));
             set(hwnd, IDCANCEL, locale.text("Close", "关闭"));
             state.request(hwnd, None);
+            dialog_ui::show(hwnd);
             1
         }
         WM_TIMER => {
@@ -1049,6 +1274,7 @@ impl DictionaryDialog {
         enable(hwnd, ADD, ready);
         enable(hwnd, REMOVE, ready);
         enable(hwnd, RELOAD, !self.setup.busy());
+        relayout(hwnd);
     }
 }
 
@@ -1129,11 +1355,6 @@ fn add_combo_item(hwnd: HWND, id: i32, label: &str) {
     unsafe { SendDlgItemMessageW(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM) };
 }
 
-fn set(hwnd: HWND, id: i32, text: &str) {
-    unsafe {
-        SetDlgItemTextW(hwnd, id, wide(text).as_ptr());
-    }
-}
 fn get(hwnd: HWND, id: i32) -> String {
     let mut data = vec![0; 32768];
     let len = unsafe { GetDlgItemTextW(hwnd, id, data.as_mut_ptr(), data.len() as i32) };
@@ -1294,6 +1515,7 @@ mod tests {
             setup: Setup::default(),
             network: NetworkCheck::default(),
             wizard: false,
+            level: LevelHistory::default(),
         };
         dialog.config.settings.device = Some("saved".into());
         let hwnd =
@@ -1312,44 +1534,6 @@ mod tests {
         );
         assert_eq!(dialog.selected_device(hwnd), Some(&None));
         unsafe { DestroyWindow(hwnd) };
-    }
-
-    fn assert_general_row_fits(hwnd: HWND) {
-        use windows_sys::Win32::{
-            Foundation::{RECT, SIZE},
-            Graphics::Gdi::*,
-        };
-        unsafe {
-            let bounds = |id| {
-                let control = GetDlgItem(hwnd, id);
-                let mut rect = RECT::default();
-                assert_ne!(GetWindowRect(control, &mut rect), 0);
-                rect
-            };
-            let group = bounds(GENERAL_GROUP);
-            let mut right = group.left;
-            let top = bounds(STARTUP).top;
-            for id in [STARTUP, LAUNCH_PREVIEW, REDUCE_MOTION] {
-                let control = GetDlgItem(hwnd, id);
-                let rect = bounds(id);
-                assert!(rect.left > right && rect.right < group.right);
-                assert_eq!(rect.top, top);
-                let dc = GetDC(control);
-                let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
-                let previous = SelectObject(dc, font);
-                let units = wide(&get(hwnd, id));
-                let mut size = SIZE::default();
-                assert_ne!(
-                    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32 - 1, &mut size),
-                    0
-                );
-                SelectObject(dc, previous);
-                ReleaseDC(control, dc);
-                assert!(size.cx + GetSystemMetrics(SM_CXMENUCHECK) + 4 <= rect.right - rect.left);
-                assert!(size.cy <= rect.bottom - rect.top);
-                right = rect.right;
-            }
-        }
     }
 
     #[test]
@@ -1374,18 +1558,21 @@ mod tests {
             setup: Setup::default(),
             network: NetworkCheck::default(),
             wizard: false,
+            level: LevelHistory::default(),
         };
         let hwnd =
             unsafe { CreateDialogParamW(instance(), 100usize as *const u16, null_mut(), None, 0) };
         assert!(!hwnd.is_null());
+        dialog_ui::attach(hwnd, arrange_settings);
         dialog.populate(hwnd);
+        dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "界面语言");
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
         assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动时显示提示");
         assert_eq!(get(hwnd, REDUCE_MOTION), "减少动态效果");
         assert!(!checked(hwnd, REDUCE_MOTION));
-        assert_general_row_fits(hwnd);
+        dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "在听写结果末尾添加句号");
         assert!(!checked(hwnd, END_PERIOD));
         assert_ne!(
@@ -1439,7 +1626,7 @@ mod tests {
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
         assert_eq!(get(hwnd, REDUCE_MOTION), "Reduce motion");
         assert!(checked(hwnd, REDUCE_MOTION));
-        assert_general_row_fits(hwnd);
+        dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
         assert!(checked(hwnd, END_PERIOD));
         unsafe { DestroyWindow(hwnd) };
