@@ -59,17 +59,19 @@ In the tray app's **Settings** or **Dictation setup** in DFlow Notes, check the 
 
 Before enabling dictation, use **Check ChatGPT availability** to check the connection to `chatgpt.com` and whether DFlow can find Codex CLI. **Check proxy** tests the entered address even when the proxy is off. Use **Test dictation** after enabling to verify account access.
 
-If the connection drops during dictation, DFlow keeps recording. Text updates resume after reconnection, and DFlow transcribes the audio that still needs recovery when you stop.
+If the connection drops during dictation, DFlow keeps recording. Text updates resume after reconnection, and DFlow transcribes the audio that still needs recovery when you stop. If a dictation ends early anyway, you can restore it and keep talking.
 
 ### DFlow (`dflow.exe`)
 
 1. Launch `dflow.exe`. With dictation enabled, the tray app shows a seven-second shortcut guide. Select **DISMISS** to close it early, or turn off **Show startup tip** in **Settings**. Use the tray icon to open **Settings** or choose **Copy last transcript**.
 2. Press **Ctrl+Shift+/** to start dictation. The default shortcut uses the slash/question-mark key on a US keyboard. The live preview appears as soon as words are ready and grows to fit up to three lines.
-3. Tap the shortcut again within 1.25 seconds, before any words appear, to discard the recording. Once words appear or 1.25 seconds have elapsed, the preview button switches from **CANCEL** to **STOP & COPY**, and tapping the shortcut stops and copies the full transcript when it’s ready. After you stop, the button shows **TRANSCRIBING…** while the transcript finishes. If the text stays unchanged for 5 seconds while transcribing, click **CANCEL** or press the shortcut to cancel. DFlow saves any preview text to history without changing the clipboard. Click **COPIED ×** to close the preview immediately. To discard an active recording, hold the shortcut or the top-right preview button for 750 ms. The orange bar shows how long you’ve held it.
+3. Tap the shortcut again within 1.25 seconds, before any words appear, to discard the recording. Once words appear or 1.25 seconds have elapsed, the preview button switches from **CANCEL** to **STOP & COPY**, and tapping the shortcut stops and copies the full transcript when it’s ready. After you stop, the button shows **TRANSCRIBING…** while the transcript finishes. If the text stays unchanged for 5 seconds while transcribing, hold the shortcut or the **HOLD TO CANCEL** button for 750 ms to give up on it. DFlow saves any preview text to history without changing the clipboard. Click **COPIED ×** to close the preview immediately. To discard an active recording, hold the shortcut or the top-right preview button for 750 ms. The orange bar shows how long you’ve held it.
 
 Paste the transcript into any app with **Ctrl+V**. To start another recording while **COPIED ×** is visible, press the dictation shortcut. Click **COPY LAST TRANSCRIPT** above the preview or choose **Copy last transcript** in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, click the shortcut button and press a new combination to change it, or press **Esc** to keep the current one. You can also enable **Start with Windows** there.
 
 DFlow saves completed transcripts as Markdown files in `history/` beside `config/`. If dictation fails after producing some text, DFlow copies and saves that partial transcript. Cancelling a recording saves any text already shown in the preview to history.
+
+If a dictation ends before it’s complete, start another within an hour and click **RESTORE PREVIOUS** above the preview. Its text goes in front of what you say next. When you stop, DFlow transcribes its missing audio and copies everything as one transcript. To retry without adding anything, restore it and stop. This also works after you give up on a slow transcription. DFlow keeps the audio in memory only, so exiting or restarting discards it.
 
 Drag the preview to move it, or choose **Move preview** from the tray menu to place it using a sample with a **RESET POSITION** button that restores the default.
 
@@ -81,7 +83,7 @@ Run `.\dflow-notes.exe` from any shell in Windows Terminal, or double-click it w
 
 Drag to select text. Scroll with the wheel or drag to the top or bottom edge to extend a selection. `/copy` copies the whole note. **Ctrl+C** copies the selection, or the whole note if there’s no selection.
 
-Press **Esc** or **Ctrl+/** to open commands. **Ctrl+A** saves a Markdown snapshot and selects all. `/clear` saves a snapshot before clearing the note. `/history` opens the timestamped snapshots in File Explorer.
+Press **Esc** or **Ctrl+/** to open commands. **Ctrl+A** saves a Markdown snapshot and selects all. `/clear` saves a snapshot before clearing the note. `/history` opens the timestamped snapshots in File Explorer. After an interrupted dictation, `/restore` continues it in place.
 
 DFlow Notes underlines the latest dictation, paste, or text supplied by an agent. The first **/** you type while a new underline is active opens commands like **Ctrl+/**. Use `/lower` (short for `/lowercase`) on that text or select text yourself to lower it instead. Selecting text or changing the note clears the previous underline. Words with consecutive uppercase letters, such as NASA and OpenAI, keep their original case.
 
@@ -96,6 +98,8 @@ Use **Interface language** in either app’s settings to follow the system langu
 - **`/device`** chooses a microphone. DFlow uses the current Windows default unless you select a specific device.
 - **`/provider`** shows whether DFlow can find your Codex login. Set an auth-file path there if needed. Automatic discovery uses `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, or `%USERPROFILE%\.codex\auth.json` otherwise.
 - **`/proxy`** configures an optional proxy for dictation. It starts disabled with a saved address of `http://127.0.0.1:10808`. Use `/proxyon` or `/proxyoff` to switch for the next dictation. Supported URLs use `http://`, `https://`, or `socks5://` with a host and optional port.
+
+If something goes wrong, check `logs/dflow.log` or `logs/dflow-notes.log` beside `config/`. The logs record connections, reconnections and how each dictation ended. They never contain transcripts, note text, login details or proxy addresses. Each log is limited to 512 KB plus one older file.
 
 The push-to-talk threshold defaults to one second. To shorten it, set `hold_delay_ms = 250` under `[audio]` in the config file and restart DFlow Notes.
 
