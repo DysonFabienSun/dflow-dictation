@@ -2,10 +2,11 @@ use crate::transcript::{clean_text, needs_space};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub(super) const SAMPLE_RATE: u32 = 24_000;
 pub(super) const FRAME_SAMPLES: usize = 1024;
-pub(super) use recording::{Recording, RecordingUpdate, ResultOfRecording};
+pub(super) use recording::{Recording, RecordingUpdate};
 
 fn start(session_id: &str, segment: usize) -> Value {
     json!({
@@ -88,18 +89,52 @@ impl Event {
     }
 }
 
-#[derive(Default)]
+/// What a dictation still holds: its text so far and the audio of the streams
+/// that have no final text yet. Clones share the audio.
+#[derive(Clone, Default)]
+pub struct Unfinished {
+    pub(super) transcript: StreamTranscript,
+    pub(super) audio: Vec<(usize, Arc<Vec<i16>>)>,
+}
+
+impl Unfinished {
+    pub(super) fn text(&self) -> String {
+        self.transcript.text()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.text().trim().is_empty()
+            && self
+                .audio
+                .iter()
+                .all(|(_, audio)| audio.iter().all(|&sample| sample == 0))
+    }
+
+    /// Continues this dictation with a later one.
+    pub(super) fn append(&mut self, later: Self) {
+        let offset = self.transcript.segments.len();
+        self.transcript.segments.extend(later.transcript.segments);
+        self.audio.extend(
+            later
+                .audio
+                .into_iter()
+                .map(|(index, audio)| (index + offset, audio)),
+        );
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct StreamTranscript {
     segments: Vec<SegmentText>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SegmentText {
     utterances: Vec<(String, Utterance)>,
     recovered: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Utterance {
     partial: Option<(u64, String)>,
     final_text: Option<(u64, String)>,
@@ -190,7 +225,7 @@ impl StreamTranscript {
     }
 }
 
-fn join(full: &mut String, part: &str) {
+pub(super) fn join(full: &mut String, part: &str) {
     let part = part.trim();
     if needs_space(full.chars().next_back(), part.chars().next()) {
         full.push(' ');

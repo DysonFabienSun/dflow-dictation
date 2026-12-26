@@ -1,9 +1,10 @@
+pub use crate::stream::Unfinished;
 use crate::{
     codex::{Codex, Transcriber, TranscriptionError, login_status},
     config::{Config, Settings},
     locale::Locale,
     log::DictationLog,
-    stream::{FRAME_SAMPLES, Recording, RecordingUpdate, ResultOfRecording, SAMPLE_RATE},
+    stream::{FRAME_SAMPLES, Recording, RecordingUpdate, SAMPLE_RATE, join},
     transcript::clean_text,
 };
 use cpal::{
@@ -14,7 +15,7 @@ use std::{
     io::Cursor,
     path::PathBuf,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
@@ -110,6 +111,76 @@ pub struct Session {
     pub updates: Receiver<Update>,
     state: Arc<AtomicU8>,
     log: DictationLog,
+    kept: Kept,
+}
+
+/// Where a session leaves its recording. Every ending except success keeps it,
+/// so an ending nobody foresaw cannot lose the dictation. It stays in memory.
+#[derive(Clone, Default)]
+pub struct Kept(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    previous: Option<Unfinished>,
+    current: Unfinished,
+    /// Text of the current recording as last shown.
+    live: String,
+    announce: bool,
+}
+
+impl Held {
+    fn shown(&self) -> String {
+        let mut text = self
+            .previous
+            .as_ref()
+            .map_or_else(String::new, |p| p.text());
+        join(&mut text, &self.live);
+        text
+    }
+
+    fn take(&mut self) -> Unfinished {
+        let mut whole = self.previous.take().unwrap_or_default();
+        whole.append(std::mem::take(&mut self.current));
+        whole
+    }
+}
+
+impl Kept {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes what an ended session left, including any dictation restored into
+    /// it. A cancelled session can take a moment to leave its recording.
+    pub fn take(&self) -> Option<Unfinished> {
+        let mut held = self.held();
+        (!held.current.is_empty()).then(|| held.take())
+    }
+
+    #[doc(hidden)]
+    pub fn test_leave(&self, text: &str) {
+        let mut unfinished = Unfinished::default();
+        let segment = unfinished.transcript.begin_segment();
+        unfinished.transcript.recover(segment, text.into());
+        self.held().current = unfinished;
+    }
+
+    #[doc(hidden)]
+    pub fn test_shown(&self) -> String {
+        self.held().shown()
+    }
+}
+
+/// The recording being completed. Dropping it returns it to `kept`.
+struct Draft<'a> {
+    whole: Unfinished,
+    kept: &'a Kept,
+}
+
+impl Drop for Draft<'_> {
+    fn drop(&mut self) {
+        self.kept.held().current = std::mem::take(&mut self.whole);
+    }
 }
 
 struct Failure {
@@ -154,6 +225,8 @@ impl Session {
         let worker_state = Arc::clone(&state);
         let log = DictationLog::next();
         log.event(format_args!("starting"));
+        let kept = Kept::default();
+        let worker_kept = kept.clone();
         thread::spawn(move || {
             let settings = settings().map_err(Failure::at("settings"));
             if let Err(failure) = settings.and_then(|settings| {
@@ -167,7 +240,7 @@ impl Session {
                         },
                     );
                 }
-                record(settings, &worker_state, &updates, locale, log)
+                record(settings, &worker_state, &updates, locale, log, &worker_kept)
             }) {
                 report_failure(&worker_state, &updates, failure, log);
             }
@@ -176,7 +249,21 @@ impl Session {
             updates: result,
             state,
             log,
+            kept,
         }
+    }
+
+    /// Continues an earlier dictation: its text comes first, and its missing
+    /// audio is transcribed with this recording's when it stops.
+    pub fn restore(&self, previous: Unfinished) {
+        self.log.event(format_args!("previous dictation restored"));
+        let mut held = self.kept.held();
+        held.previous = Some(previous);
+        held.announce = true;
+    }
+
+    pub fn kept(&self) -> Kept {
+        self.kept.clone()
     }
 
     /// Records why the user ended this session before dropping it.
@@ -200,6 +287,7 @@ impl Session {
                 updates,
                 state,
                 log: DictationLog::next(),
+                kept: Kept::default(),
             },
             send,
         )
@@ -212,18 +300,20 @@ impl Drop for Session {
     }
 }
 
-fn record(
-    settings: Settings,
+/// Records until stopped and leaves the recording in `kept`. Returns the error
+/// if the microphone stopped early.
+fn capture(
+    settings: &Settings,
     state: &Arc<AtomicU8>,
     updates: &Sender<Update>,
     locale: Locale,
     log: DictationLog,
-) -> Result<(), Failure> {
+    kept: &Kept,
+) -> Result<Option<&'static str>, Failure> {
     if state.load(Ordering::Acquire) != RECORDING {
-        send_update(state, updates, Update::Done);
-        return Ok(());
+        return Ok(None);
     }
-    login_status(&settings, locale).map_err(Failure::at("login"))?;
+    login_status(settings, locale).map_err(Failure::at("login"))?;
     let (samples_tx, samples_rx) = mpsc::sync_channel(48);
     let stream_failed = Arc::new(AtomicBool::new(false));
     let failed = Arc::clone(&stream_failed);
@@ -234,8 +324,7 @@ fn record(
     .map_err(Failure::at("opening the microphone"))?;
 
     if state.load(Ordering::Acquire) != RECORDING {
-        send_update(state, updates, Update::Done);
-        return Ok(());
+        return Ok(None);
     }
     stream
         .play()
@@ -251,23 +340,38 @@ fn record(
     let capture_state = Arc::clone(state);
     let update_state = Arc::clone(state);
     let stream_updates = updates.clone();
+    let live_kept = kept.clone();
+    let worker_kept = kept.clone();
     let recording = Recording::start(
         settings.clone(),
         locale,
         log,
         move || capture_state.load(Ordering::Acquire) == CANCELLED,
         move |update| {
+            // Send while holding the lock so a restore cannot be overtaken by
+            // older text.
+            let mut held = live_kept.held();
             let update = match update {
-                RecordingUpdate::Transcript(text) => Update::Transcript(text),
+                RecordingUpdate::Transcript(text) => {
+                    held.live = text;
+                    Update::Transcript(held.shown())
+                }
                 RecordingUpdate::Reconnecting(active) => Update::Reconnecting(active),
             };
             send_update(&update_state, &stream_updates, update);
         },
+        move |unfinished| worker_kept.held().current = unfinished,
     );
     let mut pcm = PcmFrames::new(sample_rate);
     let mut monitor = InputMonitor::new(Instant::now());
     let mut capture_error = None;
     while state.load(Ordering::Acquire) == RECORDING && !recording.is_finished() {
+        {
+            let mut held = kept.held();
+            if std::mem::take(&mut held.announce) {
+                send_update(state, updates, Update::Transcript(held.shown()));
+            }
+        }
         if stream_failed.load(Ordering::Acquire) {
             capture_error =
                 Some(locale.text("Microphone capture was interrupted.", "麦克风录音已中断"));
@@ -288,7 +392,7 @@ fn record(
     }
     drop(stream);
     if state.load(Ordering::Acquire) == CANCELLED {
-        return Ok(());
+        return Ok(None);
     }
     if !recording.is_finished() {
         send_update(state, updates, Update::Finishing);
@@ -298,7 +402,7 @@ fn record(
         pcm.finish(|frame| recording.audio(frame));
         recording.stop();
     }
-    let Some(mut result) = recording.join().map_err(|_| {
+    let error = recording.join().map_err(|_| {
         Failure::at("transcription worker")(
             locale
                 .text(
@@ -307,19 +411,31 @@ fn record(
                 )
                 .into(),
         )
-    })?
-    else {
-        return Ok(());
-    };
-    if let Some(error) = result.error.take() {
+    })?;
+    if let Some(error) = error {
         return Err(Failure::at("connection rejected")(error));
     }
-    if !result.failed.is_empty() && state.load(Ordering::Acquire) != CANCELLED {
+    Ok(capture_error)
+}
+
+fn record(
+    settings: Settings,
+    state: &Arc<AtomicU8>,
+    updates: &Sender<Update>,
+    locale: Locale,
+    log: DictationLog,
+    kept: &Kept,
+) -> Result<(), Failure> {
+    let capture_error = capture(&settings, state, updates, locale, log, kept)?;
+    let whole = kept.held().take();
+    let mut draft = Draft { whole, kept };
+    send_update(state, updates, Update::Transcript(draft.whole.text()));
+    if !draft.whole.audio.is_empty() && state.load(Ordering::Acquire) != CANCELLED {
         let mut provider = Codex::new(settings.clone(), locale)
             .map_err(Failure::at("preparing audio recovery"))?;
         recover(
             &mut provider,
-            &mut result,
+            &mut draft.whole,
             state,
             updates,
             locale,
@@ -332,16 +448,12 @@ fn record(
         return Err(Failure::at("microphone interrupted")(error.into()));
     }
     if state.load(Ordering::Acquire) != CANCELLED {
-        let completed = complete_recording(
-            settings.cleanup,
-            &result.transcript.text(),
-            updates,
-            |raw| {
-                crate::cleanup::run(&settings, locale, raw, || {
-                    state.load(Ordering::Acquire) == CANCELLED
-                })
-            },
-        );
+        let completed = complete_recording(settings.cleanup, &draft.whole.text(), updates, |raw| {
+            crate::cleanup::run(&settings, locale, raw, || {
+                state.load(Ordering::Acquire) == CANCELLED
+            })
+        });
+        draft.whole = Unfinished::default();
         log.event(format_args!(
             "finished{}",
             if matches!(completed, Update::CleanupFailed(_)) {
@@ -417,7 +529,7 @@ fn report_failure(state: &AtomicU8, updates: &Sender<Update>, failure: Failure, 
 
 fn recover(
     provider: &mut impl Transcriber,
-    result: &mut ResultOfRecording,
+    result: &mut Unfinished,
     state: &AtomicU8,
     updates: &Sender<Update>,
     locale: Locale,
@@ -425,19 +537,23 @@ fn recover(
     delays: [Duration; 2],
 ) -> Result<(), String> {
     let mut first_error = None;
-    for (index, audio) in std::mem::take(&mut result.failed) {
+    // Audio leaves the list only once its text has arrived.
+    let mut position = 0;
+    while let Some((index, audio)) = result.audio.get(position) {
+        let index = *index;
         if state.load(Ordering::Acquire) == CANCELLED {
             return Ok(());
         }
         // Silence-only audio has no text to recover. Its absence must not
         // replace a partial the streaming service already delivered.
         if audio.iter().all(|&sample| sample == 0) {
+            result.audio.remove(position);
             continue;
         }
         let mut resampler = BoxResampler::new(SAMPLE_RATE, WAV_RATE);
         let mut samples =
             Vec::with_capacity(audio.len() * WAV_RATE as usize / SAMPLE_RATE as usize + 1);
-        resampler.push(audio.into_iter().map(f64::from), |sample| {
+        resampler.push(audio.iter().copied().map(f64::from), |sample| {
             samples.push(sample as i16)
         });
         resampler.finish(|sample| samples.push(sample as i16));
@@ -452,6 +568,7 @@ fn recover(
                 Ok(Some(text)) => {
                     log.event(format_args!("recovered stream {}", index + 1));
                     result.transcript.recover(index, text);
+                    result.audio.remove(position);
                     send_update(state, updates, Update::Transcript(result.transcript.text()));
                     break;
                 }
@@ -478,6 +595,7 @@ fn recover(
                         }
                     } else {
                         first_error.get_or_insert(error.message);
+                        position += 1;
                         break;
                     }
                 }
@@ -899,7 +1017,7 @@ mod tests {
         }
     }
 
-    fn recovery_result() -> ResultOfRecording {
+    fn recovery_result() -> Unfinished {
         let mut transcript = crate::stream::StreamTranscript::default();
         transcript.begin_segment();
         let failed = transcript.begin_segment();
@@ -907,10 +1025,9 @@ mod tests {
         transcript.recover(0, "Before.".into());
         transcript.recover(failed, "Partial.".into());
         transcript.recover(2, "After.".into());
-        ResultOfRecording {
+        Unfinished {
             transcript,
-            failed: vec![(failed, vec![500; SAMPLE_RATE as usize])],
-            error: None,
+            audio: vec![(failed, Arc::new(vec![500; SAMPLE_RATE as usize]))],
         }
     }
 
@@ -941,6 +1058,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.attempts, 2);
+        assert!(result.audio.is_empty());
         assert!(
             matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Recovered. After.")
         );
@@ -979,12 +1097,55 @@ mod tests {
             DictationLog::next(),
         );
         assert_eq!(provider.attempts, 1);
+        assert_eq!(result.audio.len(), 1);
         assert!(
             matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Partial. After.")
         );
         assert!(
             matches!(received.try_recv(), Ok(Update::Failed(error)) if error.contains("Run codex login"))
         );
+    }
+
+    #[test]
+    fn restored_dictation_comes_first_and_both_gaps_are_recovered_in_place() {
+        let kept = Kept::default();
+        kept.held().previous = Some(recovery_result());
+        kept.held().live = "Now".into();
+        assert_eq!(kept.held().shown(), "Before. Partial. After. Now");
+        assert!(kept.take().is_none());
+
+        kept.held().current = recovery_result();
+        let whole = kept.held().take();
+        let mut draft = Draft { whole, kept: &kept };
+        let mut provider = RecoveryFixture {
+            attempts: 0,
+            replies: [
+                Ok("Old gap.".into()),
+                Err(TranscriptionError::permanent("invalid")),
+            ]
+            .into(),
+        };
+        let (updates, _received) = mpsc::channel();
+        recover(
+            &mut provider,
+            &mut draft.whole,
+            &AtomicU8::new(STOPPING),
+            &updates,
+            Locale::English,
+            DictationLog::next(),
+            [Duration::ZERO; 2],
+        )
+        .unwrap_err();
+        drop(draft);
+
+        let left = kept.take().unwrap();
+        assert_eq!(
+            left.text(),
+            "Before. Old gap. After. Before. Partial. After."
+        );
+        assert_eq!(left.audio.len(), 1);
+        assert_eq!(left.audio[0].0, 4);
+        assert!(kept.take().is_none());
     }
 
     #[test]

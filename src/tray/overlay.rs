@@ -60,11 +60,12 @@ pub(super) enum PreviewBadge {
     MoveDone,
     MoveReset,
     HoldCancel,
+    Restore,
 }
 
 impl PreviewBadge {
     pub(super) fn from_id(id: isize) -> Option<Self> {
-        const BADGES: [PreviewBadge; 16] = [
+        const BADGES: [PreviewBadge; 17] = [
             PreviewBadge::Cancel,
             PreviewBadge::Stop,
             PreviewBadge::SkipCleanup,
@@ -81,6 +82,7 @@ impl PreviewBadge {
             PreviewBadge::MoveDone,
             PreviewBadge::MoveReset,
             PreviewBadge::HoldCancel,
+            PreviewBadge::Restore,
         ];
         BADGES.get(id as usize).copied()
     }
@@ -104,6 +106,7 @@ impl PreviewBadge {
                 | Self::MoveDone
                 | Self::MoveReset
                 | Self::HoldCancel
+                | Self::Restore
         )
     }
 
@@ -118,6 +121,7 @@ impl PreviewBadge {
             Self::Copied => Some(rgb(0, 137, 77)),
             Self::CopyFailed | Self::ErrorDismiss => Some(rgb(184, 70, 24)),
             Self::Holding => Some(rgb(207, 66, 39)),
+            Self::Restore => Some(rgb(126, 69, 211)),
             Self::Reconnecting => Some(rgb(191, 122, 0)),
             Self::Dismiss | Self::MoveDone | Self::MoveReset => None,
         }
@@ -145,6 +149,7 @@ impl PreviewBadge {
             Self::CopyFailed => locale.text("COPY FAILED ×", "复制失败 ×"),
             Self::Listening => locale.text("LISTENING…", "正在录音…"),
             Self::CopyLast => locale.text("COPY LAST TRANSCRIPT", "复制上次听写结果"),
+            Self::Restore => locale.text("RESTORE PREVIOUS", "恢复上次听写"),
             Self::HoldCancel => locale.text("HOLD TO CANCEL", "按住取消"),
             Self::Holding => locale.text("HOLD TO ABORT", "继续按住以取消"),
             Self::Reconnecting => locale.text("RECONNECTING…", "正在重新连接…"),

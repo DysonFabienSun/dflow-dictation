@@ -1,6 +1,6 @@
 use crate::{
     agent::{AgentResult, Command, Error, Reply},
-    audio::{self, InputDevice, Session, Update},
+    audio::{self, InputDevice, Kept, Session, Unfinished, Update},
     clipboard::{Clipboard, ClipboardFeedback},
     config::{Config, ProxySettings, parse_proxy_url},
     editor::{BurstKind, Editor, Movement, note_rows},
@@ -33,6 +33,7 @@ enum Action {
     Copy,
     History,
     Lowercase,
+    Restore,
     Undo,
     Redo,
     Settings,
@@ -258,6 +259,14 @@ struct Dictation {
     gesture: SpaceGesture,
     phase: DictationPhase,
     range: Range<usize>,
+    restored: bool,
+}
+
+/// A dictation that did not finish, and the text it left in the note.
+struct Interrupted<T> {
+    recording: T,
+    range: Range<usize>,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -303,6 +312,9 @@ pub struct App {
     setup: Setup,
     network: NetworkCheck,
     dictation: Option<Dictation>,
+    previous: Option<Interrupted<Unfinished>>,
+    /// A cancelled transcription that has yet to hand over its recording.
+    waiting: Option<Interrupted<Kept>>,
     space_down: bool,
     mouse_drag: Option<Position>,
     drag_scroll_at: Option<Instant>,
@@ -338,6 +350,8 @@ impl App {
             setup: Setup::default(),
             network: NetworkCheck::default(),
             dictation: None,
+            previous: None,
+            waiting: None,
             space_down: false,
             mouse_drag: None,
             drag_scroll_at: None,
@@ -539,6 +553,16 @@ impl App {
         if let Some(dictation) = self.dictation.as_mut() {
             redraw |= dictation.gesture.advance(Instant::now(), delay);
         }
+        if self.dictation.as_ref().is_none_or(|d| !d.restored)
+            && let Some(recording) = self.waiting.as_ref().and_then(|w| w.recording.take())
+            && let Some(waiting) = self.waiting.take()
+        {
+            self.previous = Some(Interrupted {
+                recording,
+                range: waiting.range,
+                revision: waiting.revision,
+            });
+        }
         loop {
             let Some(dictation) = self.dictation.as_mut() else {
                 break;
@@ -579,7 +603,7 @@ impl App {
                     let changed = self.editor.transcript(&mut dictation.range, &text);
                     self.note_changed(changed);
                 }
-                Update::Done => self.end(),
+                Update::Done => self.complete(),
                 Update::Cleaning => {
                     dictation.phase = DictationPhase::Cleaning;
                     break;
@@ -587,15 +611,32 @@ impl App {
                 Update::Cleaned(text) => {
                     let changed = self.editor.transcript(&mut dictation.range, &text);
                     self.note_changed(changed);
-                    self.end();
+                    self.complete();
                 }
                 Update::CleanupFailed(error) => {
                     self.notice = Some(error);
-                    self.end();
+                    self.complete();
                 }
                 Update::Failed(error) => {
+                    let kept = dictation.session.kept().take();
+                    let range = dictation.range.clone();
+                    self.leave_range();
                     self.end();
-                    self.notice = Some(error);
+                    if let Some(recording) = kept {
+                        self.waiting = None;
+                        self.previous = Some(Interrupted {
+                            recording,
+                            range,
+                            revision: self.revision,
+                        });
+                        let hint = locale.text(
+                            "Dictation interrupted · /restore to continue",
+                            "听写中断 · 运行 /restore 继续",
+                        );
+                        self.notice = Some(format!("{hint} · {error}"));
+                    } else {
+                        self.notice = Some(error);
+                    }
                 }
             }
         }
@@ -785,7 +826,7 @@ impl App {
                 }
                 KeyCode::Char('x') => {
                     if self.pending_cut.is_none() && !self.editor.text().is_empty() {
-                        self.end();
+                        self.cancel("Ctrl+X");
                         self.editor.end_burst();
                         self.copy_shortcut(true);
                     }
@@ -796,12 +837,7 @@ impl App {
         }
         if self.dictation.is_some() {
             match key.code {
-                KeyCode::Esc => {
-                    if let Some(dictation) = &self.dictation {
-                        dictation.session.log_cancelled("Esc");
-                    }
-                    self.end();
-                }
+                KeyCode::Esc => self.cancel("Esc"),
                 KeyCode::Char(' ')
                     if control && !self.space_down && key.kind == KeyEventKind::Press =>
                 {
@@ -863,7 +899,11 @@ impl App {
         let changed = match key.code {
             KeyCode::Esc => {
                 self.editor.end_burst();
-                self.panes.push(Pane::Menu(commands(false, self.locale)));
+                self.panes.push(Pane::Menu(commands(
+                    false,
+                    self.previous.is_some(),
+                    self.locale,
+                )));
                 return;
             }
             KeyCode::Char('/')
@@ -904,7 +944,11 @@ impl App {
             KeyCode::Char('/') => {
                 if self.panes.is_empty() {
                     self.editor.end_burst();
-                    self.panes.push(Pane::Menu(commands(true, self.locale)));
+                    self.panes.push(Pane::Menu(commands(
+                        true,
+                        self.previous.is_some(),
+                        self.locale,
+                    )));
                     self.notice = None;
                 } else if matches!(self.panes.last(), Some(Pane::Menu(menu)) if menu.query.is_some())
                 {
@@ -929,16 +973,40 @@ impl App {
     }
 
     fn start(&mut self) {
-        self.follow_caret = true;
-        let pressed = Instant::now();
         let cursor = self.editor.cursor();
+        self.start_at(cursor..cursor, SpaceGesture::Pressing(Instant::now()));
+    }
+
+    /// Starts a dictation that continues the interrupted one. It replaces the
+    /// text the interrupted one left unless the note has changed since.
+    fn restore(&mut self) {
+        let Some(previous) = &self.previous else {
+            return;
+        };
+        let recording = previous.recording.clone();
+        let cursor = self.editor.cursor();
+        let range = if previous.revision == self.revision {
+            previous.range.clone()
+        } else {
+            cursor..cursor
+        };
+        self.start_at(range, SpaceGesture::Toggle);
+        if let Some(dictation) = self.dictation.as_mut() {
+            dictation.session.restore(recording);
+            dictation.restored = true;
+        }
+    }
+
+    fn start_at(&mut self, range: Range<usize>, gesture: SpaceGesture) {
+        self.follow_caret = true;
         self.editor.clear_selection();
         self.editor.begin();
         self.dictation = Some(Dictation {
             session: Session::start_from_config(self.config.path.clone(), self.locale),
-            gesture: SpaceGesture::Pressing(pressed),
+            gesture,
             phase: DictationPhase::Pending,
-            range: cursor..cursor,
+            range,
+            restored: false,
         });
     }
 
@@ -946,6 +1014,45 @@ impl App {
         if let Some(dictation) = self.dictation.as_mut() {
             dictation.session.stop();
             dictation.phase = DictationPhase::Finishing;
+        }
+    }
+
+    fn complete(&mut self) {
+        if self.dictation.as_ref().is_some_and(|d| d.restored) {
+            self.previous = None;
+        }
+        self.end();
+    }
+
+    /// Ends the dictation for the user. A transcription given up on can be
+    /// restored. A recording cancelled while live is discarded.
+    fn cancel(&mut self, how: &'static str) {
+        if let Some(dictation) = &self.dictation {
+            dictation.session.log_cancelled(how);
+            match dictation.phase {
+                DictationPhase::Cleaning => return self.complete(),
+                DictationPhase::Finishing => {
+                    self.waiting = Some(Interrupted {
+                        recording: dictation.session.kept(),
+                        range: dictation.range.clone(),
+                        revision: self.revision,
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.leave_range();
+        self.end();
+    }
+
+    /// A restored dictation that stops early has replaced the earlier text, so
+    /// the next restore must replace what is there now.
+    fn leave_range(&mut self) {
+        if let (Some(dictation), Some(previous)) = (&self.dictation, &mut self.previous)
+            && dictation.restored
+        {
+            previous.range = dictation.range.clone();
+            previous.revision = self.revision;
         }
     }
 
@@ -1214,6 +1321,10 @@ impl App {
                 if self.history.open().is_err() {
                     self.history_result(Operation::Open, false);
                 }
+            }
+            Action::Restore => {
+                self.notice = None;
+                self.restore();
             }
             Action::Lowercase => {
                 let changed = self.editor.lowercase();
@@ -1954,8 +2065,8 @@ impl App {
     }
 }
 
-fn commands(slash_prompt: bool, locale: Locale) -> Menu {
-    Menu {
+fn commands(slash_prompt: bool, restore: bool, locale: Locale) -> Menu {
+    let mut menu = Menu {
         kind: MenuKind::Commands,
         title: locale.text("Commands", "命令列表"),
         context: Vec::new(),
@@ -2053,7 +2164,18 @@ fn commands(slash_prompt: bool, locale: Locale) -> Menu {
                 Action::Undo,
             ),
         ],
+    };
+    if restore {
+        menu.rows.insert(
+            0,
+            Row::new(
+                "/restore",
+                locale.text("Continue the interrupted dictation", "继续中断的听写"),
+                Action::Restore,
+            ),
+        );
     }
+    menu
 }
 
 #[cfg(test)]
@@ -2680,6 +2802,7 @@ mod tests {
                 reconnecting: false,
             },
             range: cursor..cursor,
+            restored: false,
         });
 
         let (edit, changed) = app.agent_command(Command::Edit {
@@ -2720,6 +2843,62 @@ mod tests {
     }
 
     #[test]
+    fn restore_replaces_the_interrupted_span_and_undoes_in_one_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
+        app.editor = Editor::from_note("Left right".into(), 5);
+        let connect = |app: &mut App| {
+            let (session, send) = Session::test_channel();
+            let dictation = app.dictation.as_mut().unwrap();
+            if dictation.restored {
+                session.restore(app.previous.as_ref().unwrap().recording.clone());
+                assert_eq!(session.kept().test_shown(), "partial");
+            }
+            dictation.session = session;
+            send
+        };
+        assert_eq!(commands(true, false, app.locale).rows[0].name, "/clear");
+
+        app.start();
+        let send = connect(&mut app);
+        send.send(Update::Transcript("partial".into())).unwrap();
+        app.tick();
+        assert_eq!(app.editor.text(), "Left partial right");
+        app.dictation
+            .as_ref()
+            .unwrap()
+            .session
+            .kept()
+            .test_leave("partial");
+        drop(send);
+        app.tick();
+        assert!(app.status().0.contains("/restore"));
+        assert_eq!(
+            commands(true, app.previous.is_some(), app.locale).rows[0].name,
+            "/restore"
+        );
+
+        // Cancelling the restored recording leaves it available.
+        app.perform(Action::Restore);
+        let send = connect(&mut app);
+        send.send(Update::Transcript("partial and".into())).unwrap();
+        app.tick();
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "Left partial and right");
+
+        app.perform(Action::Restore);
+        let send = connect(&mut app);
+        send.send(Update::Transcript("partial and more".into()))
+            .unwrap();
+        send.send(Update::Done).unwrap();
+        app.tick();
+        assert_eq!(app.editor.text(), "Left partial and more right");
+        assert!(app.previous.is_none());
+        assert!(app.editor.undo());
+        assert_eq!(app.editor.text(), "Left partial and right");
+    }
+
+    #[test]
     fn dictation_footer_tracks_starting_quiet_reconnecting_and_finishing() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
@@ -2729,6 +2908,7 @@ mod tests {
             gesture: SpaceGesture::Toggle,
             phase: DictationPhase::Pending,
             range: 0..0,
+            restored: false,
         });
         app.locale = Locale::SimplifiedChinese;
         assert_eq!(app.status(), ("正在启动麦克风… · Esc 取消", false));
@@ -2798,6 +2978,7 @@ mod tests {
                 gesture: SpaceGesture::Toggle,
                 phase: DictationPhase::Finishing,
                 range: 5..5,
+                restored: false,
             });
             send.send(Update::Transcript("raw".into())).unwrap();
             send.send(Update::Cleaning).unwrap();

@@ -1,6 +1,6 @@
 use crate::{overlay::*, settings};
 use dflow::{
-    audio::{Session, Update},
+    audio::{Kept, Session, Unfinished, Update},
     clipboard::{Clipboard, ClipboardFeedback},
     config::Config,
     history::{History, Operation},
@@ -42,6 +42,8 @@ const RESTART_APP: u32 = WM_APP + 6;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const TRANSCRIPTION_STALL: Duration = Duration::from_secs(5);
 const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
+/// How long an interrupted dictation can still be restored.
+const RESTORE_WINDOW: Duration = Duration::from_secs(60 * 60);
 const TICK_MS: u32 = 30;
 const TIMER: usize = 1;
 const SETTINGS: u32 = 1;
@@ -106,6 +108,7 @@ struct Recording {
     cleanup: bool,
     cleanup_error: Option<String>,
     transcript: String,
+    restored: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +149,10 @@ impl Recording {
     }
 
     fn finish_requested(&mut self, now: Instant) -> bool {
-        if !self.previewing() && now.saturating_duration_since(self.started_at) < CANCEL_WINDOW {
+        if !self.previewing()
+            && !self.restored
+            && now.saturating_duration_since(self.started_at) < CANCEL_WINDOW
+        {
             return false;
         }
         self.can_stop = true;
@@ -181,6 +187,14 @@ impl Recording {
                 .text(
                     "Reconnecting… · Recording continues",
                     "正在重新连接… · 录音仍在继续",
+                )
+                .into();
+        }
+        if self.restored && self.phase == Phase::Recording {
+            return locale
+                .text(
+                    "Previous recording restored · Keep talking or stop",
+                    "已恢复上次录音 · 可继续说话或停止",
                 )
                 .into();
         }
@@ -220,6 +234,11 @@ struct App {
     pill: HWND,
     preview_shortcut: HWND,
     copy_shortcut: HWND,
+    restore_shortcut: HWND,
+    /// The last dictation that did not finish, and when it ended.
+    previous: Option<(Unfinished, Instant)>,
+    /// A cancelled transcription that has yet to hand over its recording.
+    waiting: Option<Kept>,
     pill_font: Option<(i32, HFONT)>,
     preview_anchor: Option<(f64, f64)>,
     preview_drag: Option<PreviewDrag>,
@@ -381,6 +400,9 @@ pub fn run(mut config: Config) -> Result<(), String> {
         pill,
         preview_shortcut: create_preview_shortcut(pill),
         copy_shortcut: create_preview_shortcut(pill),
+        restore_shortcut: create_preview_shortcut(pill),
+        previous: None,
+        waiting: None,
         pill_font: None,
         preview_anchor: config.tray_preview_anchor(),
         preview_drag: None,
@@ -490,7 +512,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 }
                 PREVIEW_ACTION
                     if msg.lParam as HWND == app.preview_shortcut
-                        || msg.lParam as HWND == app.copy_shortcut =>
+                        || msg.lParam as HWND == app.copy_shortcut
+                        || msg.lParam as HWND == app.restore_shortcut =>
                 {
                     app.activate_preview_shortcut(msg.wParam as isize);
                 }
@@ -716,6 +739,14 @@ impl App {
             }
         } else {
             self.hide();
+            self.collect_waiting();
+            if self
+                .previous
+                .as_ref()
+                .is_some_and(|(_, ended)| ended.elapsed() >= RESTORE_WINDOW)
+            {
+                self.previous = None;
+            }
             self.recording_id += 1;
             self.recording = Some(Recording {
                 session: Session::start_from_config(self.path.clone(), self.locale),
@@ -729,9 +760,44 @@ impl App {
                 cleanup: false,
                 cleanup_error: None,
                 transcript: String::new(),
+                restored: false,
             });
             self.recording_status();
         }
+    }
+
+    /// Whether the current recording can still take in the previous one.
+    fn can_restore(&self) -> bool {
+        self.previous.is_some()
+            && self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.phase == Phase::Recording && !r.restored)
+    }
+
+    fn restore_previous(&mut self) {
+        if !self.can_restore() {
+            return;
+        }
+        // Keep a copy until this recording finishes, in case it fails too.
+        if let (Some(recording), Some((previous, _))) = (&mut self.recording, &self.previous) {
+            recording.session.restore(previous.clone());
+            recording.restored = true;
+            recording.can_stop = true;
+        }
+        self.recording_status();
+    }
+
+    fn collect_waiting(&mut self) -> bool {
+        if self.recording.as_ref().is_some_and(|r| r.restored) {
+            return false;
+        }
+        let Some(previous) = self.waiting.as_ref().and_then(Kept::take) else {
+            return false;
+        };
+        self.waiting = None;
+        self.previous = Some((previous, Instant::now()));
+        true
     }
 
     fn show_launch_preview(&mut self, hotkey: Hotkey) {
@@ -782,6 +848,10 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if action == PreviewBadge::Restore as isize {
+            self.restore_previous();
+            return;
         }
         if action == PreviewBadge::CopyLast as isize {
             self.copy_last_transcript(CopyOrigin::Manual);
@@ -839,6 +909,10 @@ impl App {
         self.hide();
         if let Some(recording) = recording {
             recording.session.log_cancelled(how);
+            // Giving up on a slow transcription is not discarding the recording.
+            if recording.phase.transcribing() {
+                self.waiting = Some(recording.session.kept());
+            }
             self.save_history(&recording.transcript);
         }
     }
@@ -854,7 +928,7 @@ impl App {
     fn tick(&mut self) {
         let now = Instant::now();
         self.tick_hold(now);
-        let mut redraw = false;
+        let mut redraw = self.collect_waiting() && self.recording.is_some();
         while let Some(recording) = &mut self.recording {
             match recording.session.updates.try_recv() {
                 Ok(Update::RecordingOptions {
@@ -959,7 +1033,12 @@ impl App {
             return;
         }
         self.foreground = foreground;
-        for hwnd in [self.pill, self.preview_shortcut, self.copy_shortcut] {
+        for hwnd in [
+            self.pill,
+            self.preview_shortcut,
+            self.copy_shortcut,
+            self.restore_shortcut,
+        ] {
             if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
                 raise_topmost(hwnd);
             }
@@ -1006,6 +1085,9 @@ impl App {
             return;
         };
         self.hold = None;
+        if recording.restored {
+            self.previous = None;
+        }
         drop(recording.session);
         let transcript = cleaned.unwrap_or_else(|| {
             if recording.end_period
@@ -1031,7 +1113,12 @@ impl App {
             |error| format!("{transcript}\n{error}"),
         );
         self.indicator(&preview, self.completed_preview);
-        for hwnd in [self.pill, self.preview_shortcut, self.copy_shortcut] {
+        for hwnd in [
+            self.pill,
+            self.preview_shortcut,
+            self.copy_shortcut,
+            self.restore_shortcut,
+        ] {
             if !hwnd.is_null() {
                 unsafe { UpdateWindow(hwnd) };
             }
@@ -1099,17 +1186,28 @@ impl App {
     fn fail(&mut self, error: &str) {
         self.hold = None;
         self.partial_error = None;
-        if let Some(recording) = self
-            .recording
-            .take()
-            .filter(|recording| !recording.transcript.trim().is_empty())
+        let recording = self.recording.take();
+        if let Some(previous) = recording.as_ref().and_then(|r| r.session.kept().take()) {
+            self.previous = Some((previous, Instant::now()));
+            self.waiting = None;
+        }
+        let restore_hint = if self.previous.is_some() && recording.is_some() {
+            self.locale.text(
+                "You can restore it in your next dictation.",
+                "可在下次听写时恢复",
+            )
+        } else {
+            ""
+        };
+        if let Some(recording) =
+            recording.filter(|recording| !recording.transcript.trim().is_empty())
         {
             let hint = self.locale.text(
                 "Partial transcript copied and saved to history.",
                 "部分听写结果已复制并保存到历史记录",
             );
             self.partial_error = Some(error.into());
-            self.error_notice(&format!("{error}\n{hint}"));
+            self.error_notice(format!("{error}\n{hint}\n{restore_hint}").trim_end());
             let transcript = if recording.end_period {
                 end_with_period(&recording.transcript)
             } else {
@@ -1119,7 +1217,7 @@ impl App {
             self.last_transcript = Some(transcript);
             self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
         } else {
-            self.error_notice(error);
+            self.error_notice(format!("{error}\n{restore_hint}").trim_end());
         }
     }
 
@@ -1361,7 +1459,12 @@ impl App {
         self.preview_anchor = Some(anchor);
         self.preview_monitor = Some(monitor);
 
-        let buttons = [self.preview_shortcut, self.copy_shortcut].map(|hwnd| {
+        let shortcuts = [
+            self.preview_shortcut,
+            self.copy_shortcut,
+            self.restore_shortcut,
+        ];
+        let buttons = shortcuts.map(|hwnd| {
             (unsafe { IsWindowVisible(hwnd) } != 0)
                 .then(|| window_bounds(hwnd))
                 .flatten()
@@ -1376,10 +1479,7 @@ impl App {
         let height = pill.bottom - pill.top;
         let (left, top) = place_bar(work, width, height, button_row, Some(anchor), dpi as i32);
         place_preview_window(self.pill, left, top, width, height);
-        for (hwnd, bounds) in [self.preview_shortcut, self.copy_shortcut]
-            .into_iter()
-            .zip(buttons)
-        {
+        for (hwnd, bounds) in shortcuts.into_iter().zip(buttons) {
             if let Some(bounds) = bounds {
                 place_preview_window(
                     hwnd,
@@ -1569,6 +1669,31 @@ impl App {
                 self.hide_preview_shortcut(self.copy_shortcut);
             }
         }
+        if self.can_restore() && !self.restore_shortcut.is_null() {
+            let gap = scale_preview(SHORTCUT_GAP, dpi);
+            let copy = left_badge
+                .filter(|_| !self.copy_shortcut.is_null())
+                .map_or(0, |badge| self.shortcut_width(badge, dpi) + gap);
+            let needed = self.shortcut_width(PreviewBadge::Restore, dpi)
+                + shortcut.map_or(0, |badge| self.shortcut_width(badge, dpi) + gap);
+            let offset = if copy + needed <= width {
+                copy
+            } else {
+                // A long shortcut leaves no room for three. The tray menu can
+                // still copy the last transcript.
+                self.hide_preview_shortcut(self.copy_shortcut);
+                0
+            };
+            self.position_preview_shortcut(
+                self.restore_shortcut,
+                PreviewBadge::Restore,
+                left + offset,
+                top,
+                dpi,
+            );
+        } else {
+            self.hide_preview_shortcut(self.restore_shortcut);
+        }
     }
 
     fn show_preview_shortcut(&self, badge: Option<PreviewBadge>, right: i32, top: i32, dpi: i32) {
@@ -1604,6 +1729,36 @@ impl App {
         })
     }
 
+    fn shortcut_width(&self, badge: PreviewBadge, dpi: i32) -> i32 {
+        let hotkey = self.binding.map(|binding| binding.hotkey);
+        let label = wide(&badge.label(hotkey, self.locale));
+        let label = &label[..label.len() - 1];
+        let style = ShortcutStyle::for_label(label);
+        let mut width = scale_preview(130, dpi);
+        unsafe {
+            let dc = GetDC(self.pill);
+            if !dc.is_null() {
+                let font = style.font(dpi);
+                if !font.is_null() {
+                    let previous = SelectObject(dc, font);
+                    let tracking = style.tracking(dpi);
+                    let previous_tracking = SetTextCharacterExtra(dc, tracking);
+                    width = shortcut_text_width(dc, label, tracking);
+                    SetTextCharacterExtra(dc, previous_tracking);
+                    SelectObject(dc, previous);
+                    DeleteObject(font);
+                }
+                ReleaseDC(self.pill, dc);
+            }
+        }
+        let padding = if matches!(badge, PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss) {
+            42.max(style.padding)
+        } else {
+            style.padding
+        };
+        (width + scale_preview(padding, dpi)).max(scale_preview(SHORTCUT_MIN_WIDTH, dpi))
+    }
+
     fn position_preview_shortcut(
         &self,
         hwnd: HWND,
@@ -1612,35 +1767,16 @@ impl App {
         top: i32,
         dpi: i32,
     ) {
-        let left_button = matches!(badge, PreviewBadge::CopyLast | PreviewBadge::MoveReset);
+        let left_button = matches!(
+            badge,
+            PreviewBadge::CopyLast | PreviewBadge::MoveReset | PreviewBadge::Restore
+        );
         let hotkey = self.binding.map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
         let style = ShortcutStyle::for_label(&label[..label.len() - 1]);
-        let dismiss = matches!(badge, PreviewBadge::Dismiss | PreviewBadge::ErrorDismiss);
         let height = scale_preview(style.height, dpi);
         unsafe {
-            let mut width = scale_preview(130, dpi);
-            let dc = GetDC(self.pill);
-            if !dc.is_null() {
-                let font = style.font(dpi);
-                if !font.is_null() {
-                    let previous = SelectObject(dc, font);
-                    let tracking = style.tracking(dpi);
-                    let previous_tracking = SetTextCharacterExtra(dc, tracking);
-                    width = shortcut_text_width(dc, &label[..label.len() - 1], tracking);
-                    SetTextCharacterExtra(dc, previous_tracking);
-                    SelectObject(dc, previous);
-                    DeleteObject(font);
-                }
-                ReleaseDC(self.pill, dc);
-            }
-            let padding = if dismiss {
-                42.max(style.padding)
-            } else {
-                style.padding
-            };
-            let width =
-                (width + scale_preview(padding, dpi)).max(scale_preview(SHORTCUT_MIN_WIDTH, dpi));
+            let width = self.shortcut_width(badge, dpi);
             let visible = IsWindowVisible(hwnd) != 0;
             let badge_changed = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != badge as isize;
             if badge_changed || !visible {
@@ -1769,6 +1905,7 @@ impl App {
         self.move_preview = false;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
+        self.hide_preview_shortcut(self.restore_shortcut);
         unsafe {
             if GetCapture() == self.pill && !self.pill.is_null() {
                 ReleaseCapture();
@@ -2049,6 +2186,9 @@ mod tests {
                 pill,
                 preview_shortcut: shortcut,
                 copy_shortcut: create_preview_shortcut(pill),
+                restore_shortcut: create_preview_shortcut(pill),
+                previous: None,
+                waiting: None,
                 pill_font: None,
                 preview_anchor: None,
                 preview_drag: None,
@@ -2132,6 +2272,7 @@ mod tests {
                 cleanup: false,
                 cleanup_error: None,
                 transcript: String::new(),
+                restored: false,
             });
             let bounds = |hwnd| {
                 let mut area = RECT::default();
@@ -2399,6 +2540,9 @@ mod tests {
             pill,
             preview_shortcut: create_preview_shortcut(pill),
             copy_shortcut: create_preview_shortcut(pill),
+            restore_shortcut: create_preview_shortcut(pill),
+            previous: None,
+            waiting: None,
             pill_font: None,
             preview_anchor: None,
             preview_drag: None,
@@ -2565,6 +2709,7 @@ mod tests {
                 cleanup: false,
                 cleanup_error: None,
                 transcript: String::new(),
+                restored: false,
             });
             let recording = app.recording.as_mut().unwrap();
             assert!(!recording.update_cancel_window(last + Duration::from_millis(4999)));
@@ -2611,6 +2756,101 @@ mod tests {
     }
 
     #[test]
+    fn restore_is_offered_until_a_restored_dictation_finishes() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let directory = tempfile::tempdir().unwrap();
+            let (clipboard, _writes, _feedback) = Clipboard::test_sink();
+            let mut app = preview_test_app(directory.path(), clipboard);
+            app.locale = locale;
+            let start = |app: &mut App, phase| {
+                let (session, send) = Session::test_channel();
+                app.recording = Some(Recording {
+                    session,
+                    started_at: Instant::now(),
+                    can_stop: true,
+                    listening: true,
+                    quiet: false,
+                    reconnecting: false,
+                    phase,
+                    end_period: false,
+                    cleanup: false,
+                    cleanup_error: None,
+                    transcript: String::new(),
+                    restored: false,
+                });
+                app.recording_status();
+                send
+            };
+            let visible = |hwnd| unsafe { IsWindowVisible(hwnd) } != 0;
+
+            // An ending with no message at all is still kept.
+            let send = start(&mut app, Phase::Recording);
+            assert!(!visible(app.restore_shortcut));
+            app.recording
+                .as_ref()
+                .unwrap()
+                .session
+                .kept()
+                .test_leave("Old");
+            drop(send);
+            app.tick();
+            assert!(app.recording.is_none());
+            assert!(app.previous.is_some());
+
+            for hotkey in ["Ctrl+Shift+/", "Ctrl+Shift+Alt+Win+Space"] {
+                app.binding = Some(Binding {
+                    id: 1,
+                    hotkey: hotkey.parse().unwrap(),
+                });
+                app.recording = None;
+                app.hide();
+                let _send = start(&mut app, Phase::Recording);
+                assert!(visible(app.restore_shortcut));
+                let restore = window_bounds(app.restore_shortcut).unwrap();
+                let stop = window_bounds(app.preview_shortcut).unwrap();
+                assert!(restore.right < stop.left, "{hotkey}");
+                if hotkey == "Ctrl+Shift+/" {
+                    assert!(visible(app.copy_shortcut));
+                }
+                if visible(app.copy_shortcut) {
+                    assert!(window_bounds(app.copy_shortcut).unwrap().right < restore.left);
+                }
+            }
+
+            app.activate_preview_shortcut(PreviewBadge::Restore as isize);
+            let recording = app.recording.as_mut().unwrap();
+            assert_eq!(recording.session.kept().test_shown(), "Old");
+            recording.started_at = Instant::now();
+            assert!(recording.finish_requested(Instant::now()));
+            app.recording_status();
+            assert!(!visible(app.restore_shortcut));
+
+            // Giving up on the slow transcription keeps it, even when the
+            // worker hands it over later.
+            let kept = app.recording.as_ref().unwrap().session.kept();
+            app.cancel_recording("test");
+            app.previous = None;
+            let _send = start(&mut app, Phase::Recording);
+            assert!(!visible(app.restore_shortcut));
+            kept.test_leave("Late");
+            app.tick();
+            assert!(visible(app.restore_shortcut));
+
+            // Discarding while recording does not touch the previous one.
+            app.cancel_recording("test");
+            assert!(app.previous.is_some());
+            let send = start(&mut app, Phase::Recording);
+            app.activate_preview_shortcut(PreviewBadge::Restore as isize);
+            send.send(Update::Transcript("Late and new".into()))
+                .unwrap();
+            send.send(Update::Done).unwrap();
+            app.tick();
+            assert!(app.previous.is_none());
+            assert_eq!(app.last_transcript.as_deref(), Some("Late and new"));
+        }
+    }
+
+    #[test]
     fn dictation_aborts_early_and_copies_the_final_revision_once() {
         let (session, send) = Session::test_channel();
         let now = Instant::now();
@@ -2626,6 +2866,7 @@ mod tests {
             cleanup: false,
             cleanup_error: None,
             transcript: String::new(),
+            restored: false,
         };
         assert_eq!(
             recording.status(Locale::English),
@@ -2677,6 +2918,9 @@ mod tests {
             pill: null_mut(),
             preview_shortcut: null_mut(),
             copy_shortcut: null_mut(),
+            restore_shortcut: null_mut(),
+            previous: None,
+            waiting: None,
             pill_font: None,
             preview_anchor: None,
             preview_drag: None,
@@ -2775,6 +3019,7 @@ mod tests {
             cleanup: false,
             cleanup_error: None,
             transcript: "This recording will be discarded.".into(),
+            restored: false,
         });
         app.begin_hold(HoldInput::Hotkey(Hotkey::default().key), now);
         app.tick_hold(now + ABORT_HOLD);
@@ -2885,6 +3130,9 @@ mod tests {
                 pill,
                 preview_shortcut: null_mut(),
                 copy_shortcut: null_mut(),
+                restore_shortcut: null_mut(),
+                previous: None,
+                waiting: None,
                 pill_font: None,
                 preview_anchor: None,
                 preview_drag: None,
@@ -2908,6 +3156,7 @@ mod tests {
                     cleanup: false,
                     cleanup_error: None,
                     transcript: String::new(),
+                    restored: false,
                 }),
                 hold: None,
                 last_transcript: None,
