@@ -2,6 +2,21 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v3.2.0"></a>
+
+## v3.2.0
+
+### 新功能
+
+- **设置 → 常规**中会显示当前版本，旁边可点击**检查更新**。有新版本时，点击按钮可打开发布页。如果启用了代理，检查时会使用该代理。
+- DFlow 每天会在后台检查一次更新。有新版本时，启动提示和复制听写结果后的预览条上会出现提示，点击可打开发布页，并隐藏该版本的提示。如需关闭，请取消勾选**自动检查更新**。
+
+### 改进
+
+- 在 Windows 文件属性中可以查看 `dflow.exe` 和 `dflow-notes.exe` 的版本。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v3.1.0...v3.2.0)
+
 <a name="release-v3.1.0"></a>
 
 ## v3.1.0
