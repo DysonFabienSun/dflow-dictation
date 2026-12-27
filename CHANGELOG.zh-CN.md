@@ -2,6 +2,20 @@
 
 [使用指南](README.zh-CN.md) · [GitHub 发布页](https://github.com/DysonFabienSun/dflow-dictation/releases)
 
+<a name="release-v3.1.0"></a>
+
+## v3.1.0
+
+### 改进
+
+- DFlow 的预览条换上录音笔显示屏的外观。红色指示灯随声音发光，声音化作光点从指示灯飞入点阵。不在录音时，指示灯会变暗。
+- 状态旁会显示录音时长，停止录音后仍会保留，直到预览条关闭。
+- 预览条上的状态、听写文字、按钮和快捷键统一了字号和边距，每种颜色只表示一种含义。西文和数字改用 Saira 字体。
+- 设置、听写设置和听写词典窗口采用相同的新外观。测试听写时，会显示与预览条相同的指示灯和点阵。
+- 开启**减少动态效果**后，光点、光晕和冒号闪烁都会关闭。
+
+[查看完整变更](https://github.com/DysonFabienSun/dflow-dictation/compare/v3.0.1...v3.1.0)
+
 <a name="release-v3.0.1"></a>
 
 ## v3.0.1
