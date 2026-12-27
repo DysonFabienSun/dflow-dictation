@@ -1379,10 +1379,10 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
         let pressed = GetCapture() == hwnd;
         let hover = GetWindowLongPtrW(hwnd, SHORTCUT_HOVER_SLOT) != 0;
         let colors = Colors::current(contrast);
-        let main = !matches!(
-            badge,
-            PreviewBadge::CopyLast | PreviewBadge::Restore | PreviewBadge::MoveReset
-        );
+        // Every button is flat, and lights up only under the pointer. The words
+        // of the state's own action are bright, those of an extra one are grey,
+        // and Restore has the colour of the audio it brings back. An icon takes
+        // the colour of its words. Keys only explain, so they are always grey.
         let (background, ink) = if contrast {
             if hover || pressed {
                 (
@@ -1397,13 +1397,12 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
                 match (pressed, hover) {
                     (true, _) => palette::FIELD,
                     (_, true) => palette::HOVER,
-                    _ if main => colors.raised,
                     _ => colors.ground,
                 },
                 match badge {
                     PreviewBadge::Restore => palette::SECOND,
-                    _ if main => colors.text,
-                    _ => colors.muted,
+                    PreviewBadge::CopyLast | PreviewBadge::MoveReset => colors.muted,
+                    _ => colors.text,
                 },
             )
         };
