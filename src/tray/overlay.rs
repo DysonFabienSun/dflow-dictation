@@ -3,7 +3,7 @@
 use crate::{
     paint::{BarFont, Glyph, Style, disc},
     palette,
-    ruler::Mark,
+    ruler::{DOT_PITCH, Mark},
     tray::{instance, wide},
 };
 use dflow::{hotkey::Hotkey, locale::Locale};
@@ -47,6 +47,11 @@ pub(super) const LABEL_SIZE: i32 = 120;
 const CELL_PADDING: i32 = 12;
 const PILL_STYLE_SLOT: i32 = 0;
 const PILL_RULER_SLOT: i32 = PILL_STYLE_SLOT + size_of::<isize>() as i32;
+/// How green the bar is after a copy, from 0 to 100.
+const PILL_PULSE_SLOT: i32 = PILL_RULER_SLOT + size_of::<isize>() as i32;
+/// Icons sit this far right of the middle of their cell. The wider space after
+/// the cell makes a centred icon look too far left.
+pub(super) const ICON_SHIFT: i32 = 1;
 const SHORTCUT_HOVER_SLOT: i32 = 0;
 const ITALIC_SHIFT: i32 = 10;
 
@@ -170,7 +175,6 @@ pub(super) enum BarState {
     Transcribing,
     Stalled,
     Cleanup,
-    Copying,
     Copied,
     CopyFailed,
     DictationFailed,
@@ -180,7 +184,7 @@ pub(super) enum BarState {
 }
 
 impl BarState {
-    const STATES: [Self; 18] = [
+    const STATES: [Self; 17] = [
         Self::Notice,
         Self::Starting,
         Self::ListeningEarly,
@@ -192,7 +196,6 @@ impl BarState {
         Self::Transcribing,
         Self::Stalled,
         Self::Cleanup,
-        Self::Copying,
         Self::Copied,
         Self::CopyFailed,
         Self::DictationFailed,
@@ -212,7 +215,6 @@ impl BarState {
             Self::Holding => locale.text("Hold to abort", "继续按住以取消"),
             Self::Transcribing | Self::Stalled => locale.text("Transcribing…", "正在转写…"),
             Self::Cleanup => locale.text("Cleaning up…", "正在润色…"),
-            Self::Copying => locale.text("Copying…", "正在复制…"),
             Self::Copied => locale.text("Copied", "已复制"),
             Self::CopyFailed => locale.text("Copy failed", "复制失败"),
             Self::DictationFailed => locale.text("Dictation stopped", "听写中断"),
@@ -443,7 +445,7 @@ pub(super) fn create_pill(owner: HWND) -> HWND {
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(pill_proc),
         style: CS_DROPSHADOW,
-        cbWndExtra: PILL_RULER_SLOT + size_of::<isize>() as i32,
+        cbWndExtra: PILL_PULSE_SLOT + size_of::<isize>() as i32,
         hInstance: instance(),
         lpszClassName: class.as_ptr(),
         ..Default::default()
@@ -650,22 +652,22 @@ fn window_ruler<'a>(hwnd: HWND) -> Option<&'a mut Ruler> {
     unsafe { (GetWindowLongPtrW(hwnd, PILL_RULER_SLOT) as *mut Ruler).as_mut() }
 }
 
-/// Width of the microphone cell: the icon with the same space on both sides, so
-/// it is centred to the pixel at every scale.
+/// Width of the microphone cell: the icon with the same space on both sides at
+/// every scale, before `ICON_SHIFT`.
 fn mic_cell(dpi: i32) -> i32 {
     scale_preview(16, dpi) + 2 * scale_preview(6, dpi)
 }
 
 fn mark_area_left(dpi: i32) -> i32 {
     let px = |value| scale_preview(value, dpi);
-    px(1) + mic_cell(dpi) + px(1) + px(13)
+    px(1) + mic_cell(dpi) + px(1) + px(9)
 }
 
 /// How many voice marks fit before the button that starts at `right`.
 pub(super) fn mark_count(right: i32, dpi: i32) -> usize {
     let px = |value| scale_preview(value, dpi);
     let span = right - px(13) - mark_area_left(dpi) - px(2);
-    (span / px(6) + 1).max(1) as usize
+    (span / px(DOT_PITCH) + 1).max(1) as usize
 }
 
 fn ruler_bounds(hwnd: HWND) -> RECT {
@@ -718,6 +720,92 @@ pub(super) fn ruler_lit(hwnd: HWND) -> (usize, usize) {
     })
 }
 
+/// The bar turns green once after a copy: in with a quadratic ease-out, and
+/// straight back out with a quadratic ease-in.
+pub(super) fn copied_pulse(elapsed: Duration) -> f32 {
+    let time = elapsed.as_secs_f32();
+    let rise = (time / 0.1).min(1.0);
+    let fade = ((time - 0.1) / 0.55).clamp(0.0, 1.0);
+    rise * (2.0 - rise) * (1.0 - fade * fade)
+}
+
+pub(super) fn set_pulse(hwnd: HWND, buttons: &[HWND], strength: f32) {
+    let strength = (strength * 100.0).round() as isize;
+    unsafe {
+        if SetWindowLongPtrW(hwnd, PILL_PULSE_SLOT, strength) != strength {
+            for &window in [hwnd].iter().chain(buttons) {
+                if !window.is_null() {
+                    InvalidateRect(window, null(), 0);
+                }
+            }
+        }
+    }
+}
+
+/// Mixes the pulse into a colour of the bar `hwnd`.
+fn pulsed(hwnd: HWND, contrast: bool, color: COLORREF, green: COLORREF) -> COLORREF {
+    let strength = unsafe { GetWindowLongPtrW(hwnd, PILL_PULSE_SLOT) } as u32;
+    if contrast || strength == 0 {
+        color
+    } else {
+        palette::blend(color, green, strength)
+    }
+}
+
+/// Fills from the first colour at the top to the second at the bottom.
+fn slope(dc: HDC, rect: RECT, [top, bottom]: [COLORREF; 2]) {
+    let last = (rect.bottom - rect.top - 1).max(1);
+    for row in rect.top..rect.bottom {
+        let part = ((row - rect.top) * 100 / last) as u32;
+        let line = RECT {
+            top: row,
+            bottom: row + 1,
+            ..rect
+        };
+        fill(dc, line, palette::blend(top, bottom, part));
+    }
+}
+
+/// The window's 1 px rim, brighter towards the top.
+pub(super) fn rim(dc: HDC, area: RECT, edge: i32, contrast: bool) {
+    if contrast {
+        fill(dc, area, Colors::current(true).line);
+        return;
+    }
+    let middle = area.bottom * 45 / 100;
+    let [top, waist, foot] = palette::RIM;
+    slope(
+        dc,
+        RECT {
+            bottom: middle,
+            ..area
+        },
+        [top, waist],
+    );
+    slope(
+        dc,
+        RECT {
+            top: middle,
+            ..area
+        },
+        [waist, foot],
+    );
+    let inside = RECT {
+        left: area.left + edge,
+        top: area.top + edge,
+        right: area.right - edge,
+        bottom: area.bottom - edge,
+    };
+    fill(dc, inside, palette::GROUND);
+}
+
+const WHITE: COLORREF = 0x00ff_ffff;
+
+/// The top strip of the bar `hwnd` over `ground`, with the pulse mixed in.
+fn pulsed_strip(hwnd: HWND, contrast: bool, ground: COLORREF) -> [COLORREF; 2] {
+    palette::COPIED.map(|green| pulsed(hwnd, contrast, ground, green))
+}
+
 fn draw_ruler(hwnd: HWND, dc: HDC) {
     let style = unsafe { GetWindowLongPtrW(hwnd, PILL_STYLE_SLOT) };
     let state = BarState::STATES[(style & 0xff) as usize];
@@ -733,14 +821,13 @@ fn draw_ruler(hwnd: HWND, dc: HDC) {
         return;
     };
     for (index, mark) in ruler.marks.iter().enumerate() {
-        let left = area.left + index as i32 * scale_preview(6, dpi);
+        let left = area.left + index as i32 * scale_preview(DOT_PITCH, dpi);
         let color = if mark.restored && !contrast {
             palette::SECOND
         } else {
             accent(state, contrast)
         };
-        let color = palette::blend(colors.unlit, color, (mark.light * 100.0).round() as u32);
-        mark.draw(dc, left, area.bottom, dpi, colors.ground, color);
+        mark.draw(dc, left, area.bottom, dpi, 4, [colors.unlit, color]);
     }
 }
 
@@ -770,7 +857,7 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
             right: width - edge,
             bottom,
         };
-        fill(dc, area, colors.line);
+        rim(dc, area, edge, contrast);
         let mut text = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
         let length = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) as usize;
         let text = String::from_utf16_lossy(&text[..length]);
@@ -796,16 +883,27 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
         }
         let body_top = edge + strip + edge;
         let foot_top = height - edge - strip;
-        fill(dc, inside(edge, edge + strip), colors.raised);
-        fill(dc, inside(body_top, foot_top - edge), colors.ground);
-        fill(dc, inside(foot_top, height - edge), colors.ground);
+        let pulsed = |color, green| pulsed(hwnd, contrast, color, green);
+        let head = pulsed_strip(hwnd, contrast, colors.ground);
+        slope(dc, inside(edge, edge + strip), head);
+        // The green light falls on behind the text, and is gone near its foot.
+        let reach = (foot_top - edge - body_top) * 9 / 10;
+        fill(dc, inside(body_top, height - edge), colors.ground);
+        slope(
+            dc,
+            inside(body_top, body_top + reach),
+            [head[1], colors.ground],
+        );
+        let head_line = pulsed(colors.line, palette::blend(palette::COPIED[1], WHITE, 8));
+        fill(dc, inside(body_top - edge, body_top), head_line);
+        fill(dc, inside(foot_top - edge, foot_top), colors.line);
 
         disc(
             dc,
             edge + px(CELL_PADDING + 1),
             edge + (strip - px(8)) / 2,
             px(8),
-            accent,
+            pulsed(accent, palette::COPIED_TEXT),
         );
         BarFont::new(dpi, LABEL_SIZE, Style::Bold).draw(
             dc,
@@ -813,7 +911,7 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
             edge + px(LABEL_LEFT),
             edge,
             edge + strip,
-            colors.text,
+            pulsed(colors.text, palette::COPIED_TEXT),
         );
 
         // The window text keeps the startup title for accessibility.
@@ -839,7 +937,6 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
             right: edge + mic_cell(dpi),
             bottom: height - edge,
         };
-        fill(dc, cell, colors.raised);
         fill(
             dc,
             RECT {
@@ -851,7 +948,7 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
         );
         Glyph::Microphone.draw(
             dc,
-            cell.left + px(6),
+            cell.left + px(6 + ICON_SHIFT),
             cell.top + (strip - px(16)) / 2,
             dpi,
             if state.recording() {
@@ -1091,9 +1188,10 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
         } else {
             (
                 match (pressed, hover) {
-                    (true, _) => palette::GROUND,
+                    (true, _) => palette::FIELD,
                     (_, true) => palette::HOVER,
-                    _ => colors.raised,
+                    _ if main => colors.raised,
+                    _ => colors.ground,
                 },
                 match badge {
                     PreviewBadge::Restore => palette::SECOND,
@@ -1103,6 +1201,16 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
             )
         };
         let owner = GetWindow(hwnd, GW_OWNER);
+        // These two sit in the top strip.
+        let top = matches!(badge, PreviewBadge::CopyLast | PreviewBadge::Restore);
+        let (background, ink) = if top {
+            (
+                pulsed_strip(owner, contrast, background),
+                pulsed(owner, contrast, ink, palette::COPIED_TEXT),
+            )
+        } else {
+            ([background; 2], ink)
+        };
         let dpi = (GetWindowLongPtrW(owner, GWLP_USERDATA) as i32).abs();
         let dpi = if dpi == 0 {
             GetDpiForWindow(hwnd).max(96) as i32
@@ -1111,8 +1219,18 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
         };
         let px = |n| scale_preview(n, dpi);
         let edge = px(1);
-        fill(dc, area, colors.line);
-        fill(
+        let line = if top {
+            pulsed(
+                owner,
+                contrast,
+                colors.line,
+                palette::blend(palette::COPIED[0], WHITE, 8),
+            )
+        } else {
+            colors.line
+        };
+        fill(dc, area, line);
+        slope(
             dc,
             RECT {
                 left: edge,
@@ -1156,8 +1274,13 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
                         right: cap.right - edge,
                         bottom: cap.bottom - edge,
                     };
-                    fill(dc, cap, colors.line);
-                    fill(dc, inner, colors.raised);
+                    let line = if contrast {
+                        colors.line
+                    } else {
+                        palette::BUTTON_LINE
+                    };
+                    fill(dc, cap, line);
+                    fill(dc, inner, background[0]);
                     // The same vertical box as the label, so both share one baseline.
                     font.draw(dc, text, left + px(6), 0, area.bottom, colors.muted);
                 }
@@ -1188,7 +1311,6 @@ mod tests {
             (Transcribing, "Transcribing…", "正在转写…", RED),
             (Stalled, "Transcribing…", "正在转写…", RED),
             (Cleanup, "Cleaning up…", "正在润色…", SECOND),
-            (Copying, "Copying…", "正在复制…", RED),
             (Copied, "Copied", "已复制", OK),
             (CopyFailed, "Copy failed", "复制失败", DANGER),
             (DictationFailed, "Dictation stopped", "听写中断", DANGER),
@@ -1276,27 +1398,34 @@ mod tests {
                     SendMessageW(pill, WM_PRINTCLIENT, dc as WPARAM, 0);
                     let (edge, strip) = (px(1), px(STRIP_HEIGHT));
                     let (head, foot) = (edge + strip, height - 2 * edge - strip);
-                    for y in [0, head, foot, height - 1] {
+                    for y in [head, foot] {
                         assert_eq!(GetPixel(dc, width / 2, y), colors.line, "line at {y}");
                     }
+                    if !high_contrast() {
+                        let rim = |y| GetPixel(dc, width / 2, y);
+                        assert_eq!(
+                            (rim(0), rim(height - 1)),
+                            (palette::RIM[0], palette::RIM[2])
+                        );
+                    }
                     for (x, y, color) in [
-                        (width / 2, head / 2, colors.raised),
-                        (width / 2, head + edge, colors.ground),
-                        (edge, height - 2 * edge, colors.raised),
+                        (width / 2, head + 2 * edge, colors.ground),
+                        (width / 2, head / 2, colors.ground),
+                        (edge, height - 2 * edge, colors.ground),
                         (width - 2 * edge, height - 2 * edge, colors.ground),
                     ] {
                         assert_eq!(GetPixel(dc, x, y), color, "({x}, {y})");
                     }
-                    // The microphone has the same space on both sides.
+                    // The microphone sits just right of the middle.
                     let ink: Vec<_> = (edge..edge + mic_cell(dpi))
                         .filter(|&x| {
                             (foot + edge..height - edge)
-                                .any(|y| GetPixel(dc, x, y) != colors.raised)
+                                .any(|y| GetPixel(dc, x, y) != GetPixel(dc, edge, y))
                         })
                         .collect();
                     assert_eq!(
                         ink[0] - edge,
-                        edge + mic_cell(dpi) - 1 - ink[ink.len() - 1],
+                        edge + mic_cell(dpi) - 1 - ink[ink.len() - 1] + 2 * px(ICON_SHIFT),
                         "{dpi} dpi"
                     );
                     for row in 0..rows {
@@ -1315,6 +1444,14 @@ mod tests {
             ReleaseDC(null_mut(), screen);
             DestroyWindow(pill);
         }
+    }
+
+    #[test]
+    fn the_copied_pulse_shows_once_and_ends_before_the_bar_closes() {
+        let at = |ms| copied_pulse(Duration::from_millis(ms));
+        assert_eq!((at(0), at(100)), (0.0, 1.0));
+        assert!(at(250) > at(450) && at(450) > at(600));
+        assert_eq!((at(651), at(2900)), (0.0, 0.0));
     }
 
     #[test]

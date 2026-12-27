@@ -3,10 +3,10 @@
 //! accessibility behaviour.
 
 use crate::{
-    overlay::{Colors, fill, high_contrast, paint_preview_window, scale_preview},
+    overlay::{Colors, ICON_SHIFT, fill, high_contrast, paint_preview_window, rim, scale_preview},
     paint::{BarFont, Glyph, Style, disc, is_ideographic},
     palette,
-    ruler::Mark,
+    ruler::{DOT_PITCH, Mark},
     tray::wide,
 };
 use dflow::hotkey::Hotkey;
@@ -301,8 +301,8 @@ impl Layout {
     /// Room for the voice marks under the microphone.
     pub(super) fn voice(&mut self) {
         let (left, right) = (self.fields(), self.right());
-        let top = self.y + self.px(if self.compact { 3 } else { 5 });
-        let bottom = top + self.px(9);
+        let top = self.y + self.px(if self.compact { 2 } else { 4 });
+        let bottom = top + self.px(10);
         self.marks = Some(Area {
             left,
             top,
@@ -764,7 +764,7 @@ pub(super) fn mark_count(hwnd: HWND) -> usize {
     frame(hwnd)
         .and_then(|frame| {
             let area = frame.marks_area?;
-            let step = scale_preview(6, frame.dpi);
+            let step = scale_preview(DOT_PITCH, frame.dpi);
             Some(((area.right - area.left - scale_preview(2, frame.dpi)) / step + 1) as usize)
         })
         .unwrap_or(0)
@@ -815,7 +815,7 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
     let edge = px(1);
-    fill(dc, area, colors.ground);
+    rim(dc, area, edge, contrast);
     let title = RECT {
         left: edge,
         top: edge,
@@ -832,13 +832,6 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
         title.bottom,
         ink,
     );
-    let foot = RECT {
-        left: edge,
-        top: area.bottom - edge - px(FOOTER_HEIGHT),
-        right: area.right - edge,
-        bottom: area.bottom - edge,
-    };
-    fill(dc, foot, colors.raised);
     for line in &frame.lines {
         fill(dc, line.rect(), colors.line);
     }
@@ -853,24 +846,15 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
     }
     if let Some(marks) = frame.marks_area {
         for (index, mark) in frame.marks.iter().enumerate() {
-            // The bar's marks are up to 16 px high, and these up to 9.
-            let height = 2.5 + (mark.height - 2.5) * 6.5 / 13.5;
-            let color = match (mark.light > 0.0, contrast) {
-                (false, _) => colors.unlit,
-                (true, true) => unsafe { GetSysColor(COLOR_HIGHLIGHT) },
-                (true, false) => palette::RED,
+            let color = if contrast {
+                unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+            } else {
+                palette::RED
             };
-            Mark { height, ..*mark }.draw(
-                dc,
-                marks.left + index as i32 * px(6),
-                marks.bottom,
-                dpi,
-                colors.ground,
-                color,
-            );
+            let left = marks.left + index as i32 * px(DOT_PITCH);
+            mark.draw(dc, left, marks.bottom, dpi, 3, [colors.unlit, color]);
         }
     }
-    outline(dc, area, edge, colors.line);
 }
 
 fn title_colors(contrast: bool) -> (COLORREF, COLORREF) {
@@ -910,6 +894,12 @@ fn error_ink(contrast: bool) -> COLORREF {
     }
 }
 
+/// Width of a section's icon cell: the icon with the same space on both sides
+/// at every scale, before `ICON_SHIFT`.
+fn section_cell(glyph: Glyph, dpi: i32) -> i32 {
+    scale_preview(glyph.size(), dpi) + 2 * scale_preview(7, dpi)
+}
+
 /// Labels, notes and section strips.
 fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
     let px = |value| scale_preview(value, dpi);
@@ -921,8 +911,8 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
     match role {
         Role::Section(glyph) => {
             fill(dc, area, colors.raised);
-            let cell = px(SECTION_HEIGHT);
             let size = px(glyph.size());
+            let cell = section_cell(glyph, dpi);
             fill(
                 dc,
                 RECT {
@@ -932,12 +922,13 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
                 },
                 colors.line,
             );
-            let ink = if contrast { colors.text } else { palette::RED };
-            glyph.draw(dc, (cell - size) / 2, (area.bottom - size) / 2, dpi, ink);
+            let ink = if contrast { colors.text } else { palette::ICON };
+            let left = (cell - size) / 2 + px(ICON_SHIFT);
+            glyph.draw(dc, left, (area.bottom - size) / 2, dpi, ink);
             BarFont::new(dpi, TEXT, Style::Bold).draw(
                 dc,
                 &content,
-                cell + px(1) + px(12),
+                cell + px(1) + px(8),
                 0,
                 area.bottom,
                 colors.text,
@@ -1007,9 +998,10 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         (true, false) => (colors.raised, colors.text),
         (false, _) => (
             match (state.pressed, state.hot) {
-                (true, _) => palette::GROUND,
+                (true, _) => palette::FIELD,
                 (_, true) => palette::HOVER,
-                _ => colors.raised,
+                _ if matches!(role, Role::Footer | Role::Save) => colors.ground,
+                _ => palette::BUTTON,
             },
             colors.text,
         ),
@@ -1068,7 +1060,7 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         Role::Close => {
             let (ground, title_ink) = title_colors(contrast);
             let ground = match (active, contrast) {
-                (true, false) => palette::RED,
+                (true, false) => palette::TITLE_LINE,
                 _ => ground,
             };
             fill(dc, area, ground);
@@ -1155,10 +1147,10 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         Role::Shortcut => draw_shortcut(dc, area, &content, dpi, &state),
         _ => {
             fill(dc, area, raised);
-            let line = if state.focused {
-                colors.text
-            } else {
-                colors.line
+            let line = match (state.focused, contrast) {
+                (true, _) => colors.text,
+                (_, true) => colors.line,
+                _ => palette::BUTTON_LINE,
             };
             outline(dc, area, edge, line);
             centred(&BarFont::new(dpi, TEXT, Style::Regular), ink);
@@ -1200,13 +1192,15 @@ fn draw_shortcut(dc: HDC, area: RECT, content: &str, dpi: i32, state: &ButtonSta
         let ground = if state.hot && !contrast {
             palette::HOVER
         } else {
-            colors.raised
+            colors.ground
         };
         fill(dc, cap, ground);
         let line = if state.focused || (state.hot && !contrast) {
             colors.muted
-        } else {
+        } else if contrast {
             colors.line
+        } else {
+            palette::BUTTON_LINE
         };
         outline(dc, cap, edge, line);
         font.draw(dc, key, left + px(6), 0, area.bottom, colors.muted);
@@ -1644,6 +1638,57 @@ pub(super) fn assert_layout(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_icons_are_centred_in_their_cells() {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 100, 100);
+            let previous = SelectObject(dc, bitmap);
+            for dpi in [96, 120, 144, 168, 192] {
+                for glyph in [
+                    Glyph::Dictation,
+                    Glyph::Transcript,
+                    Glyph::Connection,
+                    Glyph::General,
+                ] {
+                    let cell = section_cell(glyph, dpi);
+                    let area = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 100,
+                    };
+                    fill(dc, area, 0);
+                    let size = scale_preview(glyph.size(), dpi);
+                    glyph.draw(dc, (cell - size) / 2, 10, dpi, 0x00ff_ffff);
+                    let column = |x| (0..100).map(|y| GetPixel(dc, x, y) & 0xff).max().unwrap();
+                    let ink: Vec<_> = (0..cell).map(column).collect();
+                    // A partly lit edge pixel counts as partly empty.
+                    let gap = |ink: &mut dyn Iterator<Item = &u32>| {
+                        let mut empty = 0.0;
+                        for &light in ink {
+                            empty += 1.0 - light as f32 / 255.0;
+                            if light > 0 {
+                                break;
+                            }
+                        }
+                        empty
+                    };
+                    let (left, right) = (gap(&mut ink.iter()), gap(&mut ink.iter().rev()));
+                    assert!(
+                        (left - right).abs() < 0.75,
+                        "{glyph:?} at {dpi} dpi: {left} left, {right} right"
+                    );
+                }
+            }
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
 
     #[test]
     fn wraps_words_and_chinese_without_stranding_punctuation() {

@@ -1,5 +1,5 @@
 use crate::{
-    overlay::{BarState, fill, scale_preview},
+    overlay::{BarState, COMPLETED_PREVIEW_TIME, fill, scale_preview},
     palette,
 };
 use std::{
@@ -14,12 +14,86 @@ use windows_sys::Win32::{
 /// Height of a silent mark, and how much a full level adds.
 const BASE: f32 = 2.5;
 const LEVEL: f32 = 13.5;
-const MARK_AGE: Duration = Duration::from_millis(70);
+const MARK_AGE: Duration = Duration::from_millis(47);
+/// Space from one dot to the next, in 96-dpi pixels, both ways.
+pub(super) const DOT_PITCH: i32 = 4;
 const HISTORY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct LevelHistory {
     samples: VecDeque<(Instant, f32)>,
+    outline: Outline,
+}
+
+/// The loudness of a whole dictation, in at most `LIMIT` steps however long it
+/// gets. Holds levels only, never audio.
+struct Outline {
+    steps: Vec<f32>,
+    /// How many samples make a step, and the ones waiting for the next.
+    width: u32,
+    sum: f32,
+    filled: u32,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            width: 1,
+            sum: 0.0,
+            filled: 0,
+        }
+    }
+}
+
+impl Outline {
+    const LIMIT: usize = 512;
+
+    fn push(&mut self, level: f32) {
+        self.sum += level;
+        self.filled += 1;
+        if self.filled < self.width {
+            return;
+        }
+        self.steps.push(self.sum / self.filled as f32);
+        (self.sum, self.filled) = (0.0, 0);
+        if self.steps.len() == Self::LIMIT {
+            self.steps = self
+                .steps
+                .chunks(2)
+                .map(|pair| pair.iter().sum::<f32>() / pair.len() as f32)
+                .collect();
+            self.width *= 2;
+        }
+    }
+
+    /// The outline in `count` columns, stretched to the full height.
+    fn columns(&self, count: usize) -> Vec<f32> {
+        let steps = self.steps.len();
+        if steps == 0 {
+            return vec![0.0; count];
+        }
+        let columns: Vec<f32> = (0..count)
+            .map(|i| {
+                if steps > count {
+                    let part = &self.steps[i * steps / count..(i + 1) * steps / count];
+                    return part.iter().sum::<f32>() / part.len() as f32;
+                }
+                let place = i as f32 * (steps - 1) as f32 / (count - 1).max(1) as f32;
+                let (from, to) = (place as usize, (place as usize + 1).min(steps - 1));
+                self.steps[from] + (self.steps[to] - self.steps[from]) * place.fract()
+            })
+            .collect();
+        let low = columns.iter().copied().fold(1.0, f32::min);
+        let high = columns.iter().copied().fold(0.0, f32::max);
+        if high - low < 0.05 {
+            return columns;
+        }
+        columns
+            .iter()
+            .map(|level| (level - low) / (high - low))
+            .collect()
+    }
 }
 
 impl LevelHistory {
@@ -33,8 +107,9 @@ impl LevelHistory {
         let tau = if level > current { 0.100 } else { 0.260 };
         let elapsed = time.saturating_duration_since(previous).as_secs_f32();
         let mix = 1.0 - (-elapsed / tau).exp();
-        self.samples
-            .push_back((time, current + (level - current) * mix));
+        let level = current + (level - current) * mix;
+        self.outline.push(level);
+        self.samples.push_back((time, level));
         while self
             .samples
             .front()
@@ -85,9 +160,9 @@ pub(super) struct Sweep {
 }
 
 impl Sweep {
-    const MARKS_PER_SECOND: f32 = 45.0;
+    const MARKS_PER_SECOND: f32 = 67.0;
     /// Marks lit on each side of the middle.
-    const REACH: f32 = 10.0;
+    const REACH: f32 = 15.0;
 
     pub(super) fn start(now: Instant) -> Self {
         Self {
@@ -177,10 +252,7 @@ impl BarState {
 
     /// Whether DFlow is working on something with no known end.
     pub(super) fn sweeps(self) -> bool {
-        matches!(
-            self,
-            Self::Transcribing | Self::Stalled | Self::Cleanup | Self::Copying
-        )
+        matches!(self, Self::Transcribing | Self::Stalled | Self::Cleanup)
     }
 }
 
@@ -193,33 +265,30 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    /// Draws the mark up from `bottom`. A partly covered top pixel keeps the
-    /// motion smooth.
+    /// Draws the mark as a column of `rows` dots up from `bottom`. A dot the
+    /// level only partly reaches is partly lit, which keeps the motion smooth.
     pub(super) fn draw(
         &self,
         dc: HDC,
         left: i32,
         bottom: i32,
         dpi: i32,
-        ground: COLORREF,
-        color: COLORREF,
+        rows: i32,
+        [unlit, color]: [COLORREF; 2],
     ) {
-        let height = self.height * dpi as f32 / 96.0;
-        let rect = RECT {
-            left,
-            top: bottom - height as i32,
-            right: left + scale_preview(2, dpi),
-            bottom,
-        };
-        fill(dc, rect, color);
-        let part = (height.fract() * 100.0).round() as u32;
-        if part > 0 {
-            let cap = RECT {
-                top: rect.top - 1,
-                bottom: rect.top,
-                ..rect
+        let size = scale_preview(2, dpi);
+        let reach = 1.0 + (self.height - BASE) / LEVEL * (rows - 1) as f32;
+        for row in 0..rows {
+            let foot = bottom - row * scale_preview(DOT_PITCH, dpi);
+            let light = self.light * (reach - row as f32).clamp(0.0, 1.0);
+            let dot = RECT {
+                left,
+                top: foot - size,
+                right: left + size,
+                bottom: foot,
             };
-            fill(dc, cap, palette::blend(ground, color, part));
+            let ink = palette::blend(unlit, color, (light * 100.0).round() as u32);
+            fill(dc, dot, ink);
         }
     }
 }
@@ -235,6 +304,21 @@ pub(super) fn marks(
     reduce_motion: bool,
 ) -> Vec<Mark> {
     let average = reduce_motion.then(|| level.average(now));
+    // After a copy, the dictation's own shape rises once from the left.
+    let voice = if state == BarState::Copied {
+        level.outline.columns(count)
+    } else {
+        Vec::new()
+    };
+    let shown_for = (1.0 - progress) * COMPLETED_PREVIEW_TIME.as_secs_f32();
+    let risen = |position: f32| {
+        let part = ((shown_for - 0.15 * position) / 0.35).clamp(0.0, 1.0);
+        if reduce_motion {
+            1.0
+        } else {
+            1.0 - (1.0 - part).powi(3)
+        }
+    };
     (0..count)
         .map(|i| {
             let position = i as f32 / (count - 1).max(1) as f32;
@@ -255,8 +339,11 @@ pub(super) fn marks(
                     let light = near * near * (3.0 - 2.0 * near);
                     (light, 4.5 * light)
                 }
-                BarState::Copied
-                | BarState::Error
+                BarState::Copied => {
+                    let (light, _) = on(position < progress || progress >= 1.0);
+                    (light, LEVEL * voice[i] * risen(position))
+                }
+                BarState::Error
                 | BarState::DictationFailed
                 | BarState::StartupTip
                 | BarState::Holding => on(position < progress || progress >= 1.0),
@@ -288,17 +375,13 @@ mod tests {
                 (now, 0.0),
             ]
             .into(),
+            ..Default::default()
         };
         let listening = marks(COUNT, BarState::Listening, &level, now, false, 0.0, true);
         for mark in &listening {
             assert!((mark.height - BASE - LEVEL / 2.0).abs() < 0.001 && mark.light == 1.0);
         }
-        for state in [
-            BarState::Transcribing,
-            BarState::Stalled,
-            BarState::Cleanup,
-            BarState::Copying,
-        ] {
+        for state in [BarState::Transcribing, BarState::Stalled, BarState::Cleanup] {
             let first = marks(COUNT, state, &level, now, false, 0.25, true);
             let second = marks(COUNT, state, &level, now, false, 0.75, true);
             assert_eq!(first, second);
@@ -331,7 +414,7 @@ mod tests {
                 .samples
                 .push_back((now - Duration::from_millis(millis), value));
         }
-        let time = now + Duration::from_millis(40);
+        let time = now + MARK_AGE - Duration::from_millis(30);
         let pulse = marks(COUNT, BarState::Listening, &level, time, false, 0.0, false);
         let later = marks(
             COUNT,
@@ -377,6 +460,31 @@ mod tests {
             }
             previous = next;
         }
+    }
+
+    #[test]
+    fn the_whole_dictation_keeps_its_shape_after_a_copy() {
+        // An hour that is loud, silent, then loud again.
+        let start = Instant::now();
+        let mut level = LevelHistory::default();
+        for index in 0..120_000 {
+            let loud = !(40_000..80_000).contains(&index);
+            level.push(
+                start + Duration::from_millis(index * 30),
+                if loud { 0.3 } else { 0.0 },
+            );
+        }
+        assert!(level.outline.steps.len() < Outline::LIMIT);
+        let now = start;
+        let row =
+            |progress, still| marks(COUNT, BarState::Copied, &level, now, false, progress, still);
+        let settled = row(0.7, false);
+        assert!(settled[5].height > BASE + LEVEL * 0.9);
+        assert!(settled[COUNT / 2].height < BASE + LEVEL * 0.1);
+        assert!(settled[COUNT - 5].height > BASE + LEVEL * 0.9);
+        // It starts flat, unless motion is reduced.
+        assert_eq!(row(1.0, false)[5].height, BASE);
+        assert!(row(1.0, true)[5].height > BASE + LEVEL * 0.9);
     }
 
     #[test]
@@ -434,7 +542,7 @@ mod tests {
             let now = start + Duration::from_millis(tick * 30);
             let count = 84;
             let state = BarState::Transcribing;
-            let next = marks(count, state, &level, now, false, -10.0, false);
+            let next = marks(count, state, &level, now, false, -Sweep::REACH, false);
             let shown = previous.clone();
             let row = transition.ease(state, now, || shown, next);
             for (old, new) in previous.iter().zip(&row) {

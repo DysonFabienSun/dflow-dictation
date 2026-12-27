@@ -1079,7 +1079,19 @@ impl App {
     }
 
     fn update_ruler(&self, state: BarState, now: Instant) {
-        if state == BarState::Notice || self.pill.is_null() {
+        if self.pill.is_null() {
+            return;
+        }
+        let pulse = match self.status_until {
+            Some(until) if state == BarState::Copied => {
+                let left = until.saturating_duration_since(now);
+                copied_pulse(COMPLETED_PREVIEW_TIME.saturating_sub(left))
+            }
+            _ => 0.0,
+        };
+        let buttons = [self.copy_shortcut, self.restore_shortcut];
+        set_pulse(self.pill, &buttons, pulse);
+        if state == BarState::Notice {
             return;
         }
         let restored = self
@@ -1166,17 +1178,23 @@ impl App {
             );
             return;
         }
-        self.completed_preview = Some(BarState::Copying);
+        // The bar keeps its working state until the text is on the clipboard.
+        let state = if recording.phase == Phase::Cleaning {
+            BarState::Cleanup
+        } else {
+            BarState::Transcribing
+        };
+        self.completed_preview = Some(state);
         let (text, system) = match recording.cleanup_error {
             Some(error) => (format!("{transcript}\n{error}"), SystemText::LastLine),
             None => (transcript.clone(), SystemText::None),
         };
         self.show_bar(PreviewContent {
-            state: BarState::Copying,
+            state,
             hint: false,
             system,
             text,
-            badge: None,
+            badge: Some(PreviewBadge::Copied),
         });
         for hwnd in [
             self.pill,
@@ -1854,6 +1872,9 @@ impl App {
         self.preview_monitor = None;
         self.preview_content = None;
         self.transition.get_mut().reset();
+        if self.recording.is_none() {
+            self.level_history = LevelHistory::default();
+        }
         self.move_preview = false;
         self.hide_preview_shortcut(self.preview_shortcut);
         self.hide_preview_shortcut(self.copy_shortcut);
@@ -2194,7 +2215,7 @@ mod tests {
                 .send(Update::Cleaned("Cleaned transcript.".into()))
                 .unwrap();
             app.tick();
-            assert_eq!(app.completed_preview, Some(BarState::Copying));
+            assert_eq!(app.completed_preview, Some(BarState::Cleanup));
             assert_eq!(
                 GetWindowLongPtrW(app.copy_shortcut, GWLP_USERDATA),
                 PreviewBadge::CopyLast as isize
@@ -2223,7 +2244,7 @@ mod tests {
             app.hide();
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
 
-            for state in [BarState::Transcribing, BarState::Copying] {
+            for state in [BarState::Transcribing, BarState::Cleanup] {
                 app.indicator("A short transcript.", state, None);
                 assert_eq!(IsWindowVisible(shortcut), 0);
             }
@@ -2924,14 +2945,14 @@ mod tests {
         app.dictation_key_pressed();
         assert_eq!(writes.try_recv().unwrap().text, final_transcript);
         assert_eq!(app.last_transcript.as_deref(), Some(final_transcript));
-        assert_eq!(app.completed_preview, Some(BarState::Copying));
+        assert_eq!(app.completed_preview, Some(BarState::Cleanup));
         let deadline = app.status_until.unwrap();
         assert!(deadline >= before_final + COMPLETED_PREVIEW_TIME);
         assert!(deadline <= Instant::now() + COMPLETED_PREVIEW_TIME);
         app.copy_feedback(CopyOrigin::Final(0), ClipboardFeedback::Failed);
         feedback.send(ClipboardFeedback::Copied(29)).unwrap();
         app.tick();
-        assert_eq!(app.completed_preview, Some(BarState::Copying));
+        assert_eq!(app.completed_preview, Some(BarState::Cleanup));
         feedback.send(ClipboardFeedback::Copied(29)).unwrap();
         app.tick();
         assert_eq!(app.completed_preview, Some(BarState::Copied));
