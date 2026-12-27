@@ -13,6 +13,7 @@ use dflow::{
     locale::{APP_NAME, Locale},
     log,
     transcript::end_with_period,
+    update::{UpdateService, Version},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -263,6 +264,8 @@ struct App {
     error_duration: Duration,
     partial_error: Option<String>,
     clipboard: Clipboard,
+    updates: UpdateService,
+    update_hover: UpdateHover,
     copies_pending: VecDeque<CopyOrigin>,
     timer: bool,
     /// Foreground window at the last tick; a change re-raises the overlay.
@@ -271,6 +274,19 @@ struct App {
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+pub(super) fn open_release(owner: HWND, version: Version) {
+    unsafe {
+        ShellExecuteW(
+            owner,
+            null(),
+            wide(&version.release_url()).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 pub fn instance() -> HINSTANCE {
@@ -430,6 +446,12 @@ pub fn run(mut config: Config) -> Result<(), String> {
         error_duration: FAILURE_NOTICE_TIME,
         partial_error: None,
         clipboard: Clipboard::new(),
+        updates: UpdateService::new(
+            config.path.clone(),
+            locale,
+            config.tray_check_updates() == Ok(true),
+        ),
+        update_hover: UpdateHover::default(),
         copies_pending: VecDeque::new(),
         timer: false,
         foreground: null_mut(),
@@ -470,7 +492,14 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 choice.proxy = proxy;
                 match config.save(choice) {
                     Ok(()) if enabled => {
-                        if settings::open(hwnd, &config.path, &mut app.binding, locale, true) {
+                        if settings::open(
+                            hwnd,
+                            &config.path,
+                            &mut app.binding,
+                            locale,
+                            true,
+                            &app.updates,
+                        ) {
                             unsafe { PostMessageW(hwnd, RESTART_APP, 0, 0) };
                         }
                     }
@@ -527,6 +556,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 {
                     app.activate_preview_shortcut(msg.wParam as isize);
                 }
+                PREVIEW_UPDATE if msg.lParam as HWND == app.pill => app.activate_update(),
                 WM_TIMER if msg.wParam == TIMER => app.tick(),
                 id @ (OPEN_MENU | RESTART_APP) => {
                     if id == RESTART_APP || app.menu() {
@@ -924,6 +954,20 @@ impl App {
         }
     }
 
+    fn activate_update(&self) {
+        if let Some(version) = displayed_update(self.pill)
+            && self.updates.notice() == Some(version)
+            && let Some(content) = self
+                .preview_content
+                .as_ref()
+                .filter(|content| allows_update(content))
+        {
+            self.updates.dismiss_notice(version);
+            self.update_ruler(content, Instant::now());
+            open_release(self.hwnd, version);
+        }
+    }
+
     fn cancel_recording(&mut self, how: &'static str) {
         let recording = self.recording.take();
         self.hide();
@@ -1027,7 +1071,9 @@ impl App {
         if redraw {
             self.recording_status();
         }
-        if !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
+        let holding_update = self.update_hover.poll(update_hover(self.pill), now);
+        if !holding_update
+            && !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
             && self
                 .status_until
                 .is_some_and(|until| until <= Instant::now())
@@ -1058,7 +1104,7 @@ impl App {
             }
         }
         if let Some(content) = &self.preview_content {
-            self.update_ruler(content.state, now);
+            self.update_ruler(content, now);
         }
         self.keep_overlay_on_top();
     }
@@ -1090,10 +1136,11 @@ impl App {
         Some(ruler::clock(elapsed))
     }
 
-    fn update_ruler(&self, state: BarState, now: Instant) {
+    fn update_ruler(&self, content: &PreviewContent, now: Instant) {
         if self.pill.is_null() {
             return;
         }
+        let state = content.state;
         let pulse = match self.status_until {
             Some(until) if state == BarState::Copied => {
                 let left = until.saturating_duration_since(now);
@@ -1172,21 +1219,29 @@ impl App {
             let shown = || current_marks(self.pill);
             row = self.transition.borrow_mut().ease(state, now, shown, row);
         }
-        let edge = |hwnd, side: fn(RECT) -> i32| {
-            window_bounds(hwnd)
-                .filter(|_| unsafe { IsWindowVisible(hwnd) } != 0)
-                .map(|button| side(button) - bar.left)
-        };
+        let positioned =
+            |hwnd| window_bounds(hwnd).filter(|_| unsafe { IsWindowVisible(hwnd) } != 0);
         let clock = self.clock(state);
+        let restore = positioned(self.restore_shortcut);
+        let limit =
+            positioned(self.copy_shortcut).map_or(bar.right, |button| button.left) - bar.left;
+        let dc = unsafe { GetDC(self.pill) };
+        let title = state_cell_width(dc, state, self.locale, dpi, clock.as_deref());
         let free = (
-            edge(self.restore_shortcut, |button| button.right).unwrap_or_else(|| {
-                let dc = unsafe { GetDC(self.pill) };
-                let width = state_cell_width(dc, state, self.locale, dpi, clock.as_deref());
-                unsafe { ReleaseDC(self.pill, dc) };
-                width
-            }),
-            edge(self.copy_shortcut, |button| button.left).unwrap_or(bar.right - bar.left),
+            restore.map_or(title, |button| button.right - bar.left),
+            limit,
         );
+        let update = if allows_update(content) {
+            let title_end =
+                title + scale_preview(1, dpi) - scale_preview(PREVIEW_SIDE_PADDING, dpi);
+            let limit = restore.map_or(limit, |button| limit.min(button.left - bar.left));
+            self.updates
+                .notice()
+                .and_then(|version| update_bubble(dc, dpi, self.locale, version, title_end, limit))
+        } else {
+            None
+        };
+        unsafe { ReleaseDC(self.pill, dc) };
         // The colon blinks once a second while recording.
         let blinks = state.recording() && !self.reduce_motion;
         let lit = !blinks
@@ -1203,6 +1258,7 @@ impl App {
                 particles,
                 glow,
                 clock: clock.map(|clock| (clock, lit)),
+                update,
             },
         );
     }
@@ -1475,13 +1531,19 @@ impl App {
                 {
                     self.hide();
                 }
-                let restart =
-                    settings::open(self.hwnd, &self.path, &mut self.binding, self.locale, false);
+                let restart = settings::open(
+                    self.hwnd,
+                    &self.path,
+                    &mut self.binding,
+                    self.locale,
+                    false,
+                    &self.updates,
+                );
                 self.reduce_motion = Config::load_for(self.path.clone(), Some(self.locale))
                     .tray_reduce_motion()
                     .unwrap_or(false);
                 if let Some(content) = &self.preview_content {
-                    self.update_ruler(content.state, Instant::now());
+                    self.update_ruler(content, Instant::now());
                 }
                 self.set_tooltip();
                 unsafe {
@@ -1636,9 +1698,9 @@ impl App {
         if !self.preview_drag.take().is_some_and(|drag| drag.moved) {
             return;
         }
-        let expired = self
-            .status_until
-            .is_some_and(|until| until <= Instant::now());
+        let now = Instant::now();
+        let expired =
+            !self.update_hover.holds(now) && self.status_until.is_some_and(|until| until <= now);
         if self.save_preview_anchor() && expired {
             self.hide();
         }
@@ -1669,6 +1731,9 @@ impl App {
     }
 
     fn show_bar(&mut self, content: PreviewContent) {
+        if !allows_update(&content) {
+            self.update_hover = UpdateHover::default();
+        }
         if content.badge != Some(PreviewBadge::MoveDone)
             && std::mem::take(&mut self.move_preview)
             && !self.preview_drag.as_ref().is_some_and(|drag| drag.moved)
@@ -1768,7 +1833,7 @@ impl App {
             bottom: top + height,
         };
         self.layout_bar_buttons(state, badge, bar, dpi);
-        self.update_ruler(state, Instant::now());
+        self.update_ruler(content, Instant::now());
     }
 
     fn layout_bar_buttons(
@@ -1923,6 +1988,7 @@ impl App {
     }
 
     fn hide(&mut self) {
+        self.update_hover = UpdateHover::default();
         self.hold = None;
         self.status_until = None;
         self.completed_preview = None;
@@ -2116,6 +2182,11 @@ mod tests {
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: directory.path().join("config/dflow.toml"),
+                updates: UpdateService::new(
+                    directory.path().join("config/dflow.toml"),
+                    Locale::English,
+                    true,
+                ),
                 history: History::new(directory.path().join("history")),
                 history_pending: 0,
                 binding: Some(Binding { id: 1, hotkey }),
@@ -2131,6 +2202,7 @@ mod tests {
                 copies_pending: VecDeque::new(),
                 timer: false,
                 foreground: null_mut(),
+                update_hover: UpdateHover::default(),
             };
             let launch = Instant::now();
             app.show_launch_preview(hotkey);
@@ -2425,6 +2497,7 @@ mod tests {
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.join("config/dflow.toml"),
+            updates: UpdateService::new(directory.join("config/dflow.toml"), Locale::English, true),
             history: History::new(directory.join("history")),
             history_pending: 0,
             binding: None,
@@ -2440,6 +2513,7 @@ mod tests {
             copies_pending: VecDeque::new(),
             timer: false,
             foreground: null_mut(),
+            update_hover: UpdateHover::default(),
         }
     }
 
@@ -2954,6 +3028,11 @@ mod tests {
             move_preview: false,
             icon: NOTIFYICONDATAW::default(),
             path: directory.path().join("config/dflow.toml"),
+            updates: UpdateService::new(
+                directory.path().join("config/dflow.toml"),
+                Locale::English,
+                true,
+            ),
             history: History::new(directory.path().join("history")),
             history_pending: 0,
             binding: None,
@@ -2969,6 +3048,7 @@ mod tests {
             copies_pending: VecDeque::new(),
             timer: false,
             foreground: null_mut(),
+            update_hover: UpdateHover::default(),
         };
         app.activate_preview_shortcut(PreviewBadge::CopyLast as isize);
         assert_eq!(writes.try_recv().unwrap().text, "Prior transcript.");
@@ -3168,6 +3248,7 @@ mod tests {
                 move_preview: false,
                 icon: NOTIFYICONDATAW::default(),
                 path: root.join("config/dflow.toml"),
+                updates: UpdateService::new(root.join("config/dflow.toml"), Locale::English, true),
                 history: History::new(root.join("unused")),
                 history_pending: 0,
                 binding: None,
@@ -3196,6 +3277,7 @@ mod tests {
                 copies_pending: VecDeque::new(),
                 timer: false,
                 foreground: null_mut(),
+                update_hover: UpdateHover::default(),
             };
             let pill_text = || {
                 let mut text = [0; 256];

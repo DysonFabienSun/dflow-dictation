@@ -74,6 +74,14 @@ pub fn finish() {
     }
 }
 
+pub(crate) fn update_check_failed() {
+    event(format_args!("automatic update check failed"));
+}
+
+pub(crate) fn update_cache_save_failed() {
+    event(format_args!("could not save update state"));
+}
+
 fn event(message: fmt::Arguments) {
     if let Some(log) = LOG.get() {
         let _ = log.send(Entry::Line(line(message)));

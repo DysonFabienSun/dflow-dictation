@@ -254,6 +254,22 @@ impl Layout {
         self.y += height;
     }
 
+    pub(super) fn button_and_check(&mut self, button: i32, check: i32) {
+        let right = self.right();
+        let height = self.row();
+        let check_width = self.width(&text(self.hwnd, check), TEXT, Style::Regular) + self.px(26);
+        let check_left = right - check_width;
+        self.put(
+            button,
+            Role::Button,
+            self.fields(),
+            check_left - self.px(12),
+            height,
+        );
+        self.put(check, Role::Check, check_left, right, height);
+        self.y += height;
+    }
+
     pub(super) fn edit_and_button(&mut self, edit: i32, button: i32) {
         let (left, right, height) = (self.left(), self.right(), self.row());
         let width = self.width(&text(self.hwnd, button), TEXT, Style::Regular) + self.px(36);

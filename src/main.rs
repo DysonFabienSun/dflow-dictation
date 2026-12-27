@@ -254,7 +254,7 @@ fn main() -> std::process::ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--version" | "-V") if arguments.next().is_none() => {
-                println!("DFlow Notes {}", env!("CARGO_PKG_VERSION"));
+                println!("DFlow Notes {}", env!("DFLOW_VERSION"));
                 return ExitCode::SUCCESS;
             }
             Some("--mcp") if arguments.next().is_none() => {

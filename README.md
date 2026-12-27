@@ -47,6 +47,10 @@ Download either or both executables under **Assets** and save them to a writable
 
 The executables are unsigned, so Windows SmartScreen may show “Windows protected your PC.” Compare the file’s SHA-256 hash with the digest on the release page before choosing **More info → Run anyway**.
 
+To update, open DFlow’s **Settings** and select **Check for updates** beside the version under **General**. DFlow uses the proxy shown in Settings if it’s enabled. When a newer version is available, **Get DFlow** opens its GitHub release page. Download the executable files you use, exit the apps, and replace the files in the same folder.
+
+DFlow checks GitHub for the latest release once a day using your saved proxy settings. If a newer version is available, the welcome bar or the bar shown after copying a transcript can display a release link. Click it to open the release page and hide the notice for that version. Clear **Check for updates automatically** in **Settings → General** and save to turn off daily checks and the notice.
+
 For cloud dictation, install Codex CLI, run `codex login` with your ChatGPT account, and allow Windows microphone access. DFlow uses the existing file-backed Codex sign-in. Keep a current Codex CLI on PATH to use automatic cleanup. [OpenAI's Codex sign-in guide](https://learn.chatgpt.com/docs/auth)
 
 Close both apps before upgrading. From 1.x: delete the old `dflow.exe` and `dflow-dictation.exe`, then save the new `dflow.exe` (DFlow) and `dflow-notes.exe` (DFlow Notes) in the same folder. Keep `config`, `cache` and `history`. Re-register MCP clients with `dflow-notes.exe`. Start with Windows carries over.

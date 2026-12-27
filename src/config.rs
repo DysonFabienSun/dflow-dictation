@@ -145,6 +145,13 @@ pub struct Config {
     original: Option<String>,
 }
 
+pub struct TraySettings {
+    pub hotkey: Hotkey,
+    pub show_launch_preview: bool,
+    pub reduce_motion: bool,
+    pub check_updates: bool,
+}
+
 #[derive(Debug)]
 pub enum SaveError {
     ChangedOnDisk,
@@ -267,6 +274,15 @@ impl Config {
         .map(|value| value.unwrap_or(false))
     }
 
+    pub fn tray_check_updates(&self) -> Result<bool, String> {
+        boolean(
+            table(&self.document, "tray", self.locale)?,
+            "check_updates",
+            self.locale,
+        )
+        .map(|value| value.unwrap_or(true))
+    }
+
     pub fn tray_preview_anchor(&self) -> Option<(f64, f64)> {
         let anchor = self
             .document
@@ -321,29 +337,29 @@ impl Config {
         Ok(())
     }
 
-    pub fn save_tray(
-        &mut self,
-        settings: Settings,
-        hotkey: Hotkey,
-        show_launch_preview: bool,
-        reduce_motion: bool,
-    ) -> Result<(), SaveError> {
-        self.save_with_tray(settings, Some((hotkey, show_launch_preview, reduce_motion)))
+    pub fn save_tray(&mut self, settings: Settings, tray: TraySettings) -> Result<(), SaveError> {
+        self.save_with_tray(settings, Some(tray))
     }
 
     fn save_with_tray(
         &mut self,
         settings: Settings,
-        tray: Option<(Hotkey, bool, bool)>,
+        tray: Option<TraySettings>,
     ) -> Result<(), SaveError> {
         let locale = self.locale;
         self.ensure_saveable()?;
         let mut document = self.document.clone();
-        if let Some((hotkey, show_launch_preview, reduce_motion)) = tray {
+        if let Some(tray) = tray {
             table(&document, "tray", locale).map_err(SaveError::Message)?;
-            set_optional(&mut document, "tray", "hotkey", Some(&hotkey.to_string()));
-            document["tray"]["show_launch_preview"] = value(show_launch_preview);
-            document["tray"]["reduce_motion"] = value(reduce_motion);
+            set_optional(
+                &mut document,
+                "tray",
+                "hotkey",
+                Some(&tray.hotkey.to_string()),
+            );
+            document["tray"]["show_launch_preview"] = value(tray.show_launch_preview);
+            document["tray"]["reduce_motion"] = value(tray.reduce_motion);
+            document["tray"]["check_updates"] = value(tray.check_updates);
         }
         set_optional(
             &mut document,
@@ -588,7 +604,15 @@ mod tests {
         let mut config = Config::load(path.clone());
         assert_eq!(config.tray_reduce_motion(), Ok(false));
         config
-            .save_tray(config.settings.clone(), Hotkey::default(), true, true)
+            .save_tray(
+                config.settings.clone(),
+                TraySettings {
+                    hotkey: Hotkey::default(),
+                    show_launch_preview: true,
+                    reduce_motion: true,
+                    check_updates: true,
+                },
+            )
             .unwrap();
         let saved = Config::load(path.clone());
         assert_eq!(saved.tray_reduce_motion(), Ok(true));
@@ -601,6 +625,15 @@ mod tests {
         )
         .unwrap();
         assert!(Config::load(path).tray_reduce_motion().is_err());
+    }
+
+    #[test]
+    fn update_checks_default_on_and_require_a_boolean() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        assert_eq!(Config::load(path.clone()).tray_check_updates(), Ok(true));
+        fs::write(&path, "[tray]\ncheck_updates = 1\n").unwrap();
+        assert!(Config::load(path).tray_check_updates().is_err());
     }
 
     #[test]
@@ -715,8 +748,16 @@ mod tests {
         let mut tray = Config::load(tray);
         assert_eq!(tray.tray_hotkey().unwrap(), Hotkey::default());
         assert!(tray.tray_launch_preview().unwrap());
-        tray.save_tray(tray.settings.clone(), alternate, false, false)
-            .unwrap();
+        tray.save_tray(
+            tray.settings.clone(),
+            TraySettings {
+                hotkey: alternate,
+                show_launch_preview: false,
+                reduce_motion: false,
+                check_updates: false,
+            },
+        )
+        .unwrap();
         let mut scratchpad = Config::load(scratchpad);
         let mut settings = scratchpad.settings.clone();
         settings.hold_delay_ms = 300;
@@ -725,6 +766,7 @@ mod tests {
         assert_eq!(shared.settings.hold_delay_ms, 300);
         assert_eq!(shared.tray_hotkey().unwrap(), alternate);
         assert!(!shared.tray_launch_preview().unwrap());
+        assert_eq!(shared.tray_check_updates(), Ok(false));
         assert_eq!(
             Config::load(separate).tray_hotkey().unwrap(),
             Hotkey::default()
@@ -858,8 +900,16 @@ mod tests {
             language: Language::English,
             ..tray.settings.clone()
         };
-        tray.save_tray(english, Hotkey::default(), true, false)
-            .unwrap();
+        tray.save_tray(
+            english,
+            TraySettings {
+                hotkey: Hotkey::default(),
+                show_launch_preview: true,
+                reduce_motion: false,
+                check_updates: true,
+            },
+        )
+        .unwrap();
         assert_eq!(tray.locale, Locale::SimplifiedChinese);
         let mut scratchpad = Config::load(path.clone());
         assert_eq!(scratchpad.locale, Locale::English);

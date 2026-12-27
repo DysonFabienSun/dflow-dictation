@@ -12,3 +12,4 @@ pub mod log;
 pub mod setup;
 mod stream;
 pub mod transcript;
+pub mod update;

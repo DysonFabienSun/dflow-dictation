@@ -50,6 +50,10 @@ DFlow 是非官方项目，与 OpenAI 无隶属关系，也未获得其认可。
 
 程序没有代码签名，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。请先核对文件的 SHA-256 哈希值是否与发布页一致，再选择**更多信息 → 仍要运行**。
 
+如需更新，请打开 DFlow 的**设置**，在**常规**中点击版本号旁的**检查更新**。如果设置中启用了代理，DFlow 会通过该代理检查。有新版本时，点击**获取 DFlow**可打开对应的 GitHub 发布页。下载你使用的程序，退出要更新的应用，再替换原文件夹中的程序文件。
+
+DFlow 每天按已保存的代理设置向 GitHub 查询最新版本。有新版本时，启动提示或复制听写结果后显示的预览条上会出现发布链接。点击链接可打开发布页，并隐藏该版本的提示。如需关闭每日检查和提示，请在**设置 → 常规**中取消勾选**自动检查更新**并保存。
+
 使用云端听写前，安装 Codex CLI，运行 `codex login` 登录 ChatGPT，并在 Windows 中允许访问麦克风。DFlow 使用 Codex 已保存到文件中的登录信息。使用自动 AI 润色时，请在 PATH 中安装新版 Codex CLI。[Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
 从 1.x 升级时，先退出两款应用，删除旧版 `dflow.exe` 和 `dflow-dictation.exe`，再将新版 `dflow.exe`（DFlow）和 `dflow-notes.exe`（DFlow 记事本）放入同一文件夹。保留 `config`、`cache` 和 `history`。在 MCP 客户端中用 `dflow-notes.exe` 重新注册。原有的开机自启动设置会保留。

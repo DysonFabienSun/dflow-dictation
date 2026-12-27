@@ -3,15 +3,16 @@ use super::{
     overlay::BarState,
     paint::Glyph,
     ruler::{self, LevelHistory},
-    tray::{Binding, instance, message, wide},
+    tray::{Binding, instance, message, open_release, wide},
 };
 use dflow::{
     audio,
-    config::{Config, ProxySettings, SaveError, Settings, parse_proxy_url},
+    config::{Config, ProxySettings, SaveError, Settings, TraySettings, parse_proxy_url},
     dictionary::Change,
     hotkey::Hotkey,
     locale::{APP_NAME, Language, Locale},
     setup::{self, NetworkCheck, NetworkTarget, Setup},
+    update::{self, UpdateService, Version},
 };
 use std::{
     io,
@@ -53,6 +54,8 @@ const NETWORK_STATUS: i32 = 116;
 const RESTART_NOW: i32 = 117;
 const END_PERIOD: i32 = 118;
 const REDUCE_MOTION: i32 = 119;
+const CHECK_UPDATE: i32 = 120;
+const AUTO_UPDATE: i32 = 121;
 const HOTKEY_LABEL: i32 = 201;
 const DEVICE_LABEL: i32 = 202;
 const AUTH_LABEL: i32 = 203;
@@ -68,12 +71,15 @@ const CONNECTION_GROUP: i32 = 212;
 const LOGIN_STATE: i32 = 213;
 const CONSENT_LABEL: i32 = 214;
 const DICTIONARY_LABEL: i32 = 215;
+const VERSION_LABEL: i32 = 216;
+const UPDATE_STATUS: i32 = 217;
 /// What the layouts need to know, for `dialog_ui::set_flags`.
 const CLOUD_ON: u32 = 1;
 const SIGNED_IN: u32 = 2;
 const LOGIN_ERROR: u32 = 4;
 const TEST_FAILED: u32 = 8;
 const NETWORK_FAILED: u32 = 16;
+const UPDATE_FAILED: u32 = 32;
 const TIMER_MS: u32 = 30;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "DFlow";
@@ -93,14 +99,51 @@ struct Dialog {
     scan: Option<mpsc::Receiver<Result<Vec<audio::InputDevice>, String>>>,
     setup: Setup,
     network: NetworkCheck,
+    updates: UpdateService,
+    update: UpdateState,
     wizard: bool,
     level: LevelHistory,
+}
+
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking(mpsc::Receiver<update::CheckResult>),
+    Current,
+    Available(Version),
+    Failed(String),
+}
+
+impl UpdateState {
+    fn completed(result: update::CheckResult) -> Self {
+        match result {
+            Ok(Some(version)) => Self::Available(version),
+            Ok(None) => Self::Current,
+            Err(error) => Self::Failed(error),
+        }
+    }
+
+    fn poll(&mut self, locale: Locale, updates: &UpdateService) -> bool {
+        let Self::Checking(receiver) = self else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err(update::error_message(locale).into()),
+            Err(mpsc::TryRecvError::Empty) => return false,
+        };
+        updates.record_manual(&result);
+        *self = Self::completed(result);
+        true
+    }
 }
 
 fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
     let on = |flag| layout.flags & flag != 0;
     let (cloud, signed_in, login_error) = (on(CLOUD_ON), on(SIGNED_IN), on(LOGIN_ERROR));
-    let (test_failed, network_failed) = (on(TEST_FAILED), on(NETWORK_FAILED));
+    let (test_failed, network_failed, update_failed) =
+        (on(TEST_FAILED), on(NETWORK_FAILED), on(UPDATE_FAILED));
     let shown = |id| !dialog_ui::text(hwnd, id).is_empty();
 
     let dot = if cloud { Dot::On } else { Dot::None };
@@ -173,6 +216,17 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
     layout.end_section();
 
     layout.section(GENERAL_GROUP, Glyph::General, None);
+    layout.label(VERSION_LABEL);
+    layout.button_and_check(CHECK_UPDATE, AUTO_UPDATE);
+    if shown(UPDATE_STATUS) {
+        let role = if update_failed {
+            Role::Error
+        } else {
+            Role::Note
+        };
+        layout.note(UPDATE_STATUS, role, Column::Fields);
+    }
+    layout.gap();
     layout.labelled(LANGUAGE_LABEL, LANGUAGE, Role::Combo);
     let restart = shown(RESTART_HINT);
     if restart {
@@ -198,6 +252,7 @@ pub fn open(
     binding: &mut Option<Binding>,
     locale: Locale,
     wizard: bool,
+    updates: &UpdateService,
 ) -> bool {
     let result = (|| {
         let command = startup_command().map_err(|error| error.to_string())?;
@@ -218,6 +273,8 @@ pub fn open(
             scan: Some(scan),
             setup: Setup::default(),
             network: NetworkCheck::default(),
+            updates: updates.clone(),
+            update: UpdateState::default(),
             wizard,
             level: LevelHistory::default(),
         };
@@ -292,6 +349,11 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if state.network.poll(state.config.locale) {
                 state.refresh_network(hwnd);
             }
+            let finished = state.update.poll(state.config.locale, &state.updates);
+            if state.sync_saved_update() || finished {
+                state.refresh_update(hwnd);
+                state.arrange(hwnd);
+            }
             state.refresh_level(hwnd);
             1
         }
@@ -313,6 +375,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     state.config.locale,
                 );
                 state.arrange(hwnd);
+                1
+            }
+            CHECK_UPDATE if (wp >> 16) as u32 == BN_CLICKED => {
+                unsafe { &mut *state }.check_update(hwnd);
                 1
             }
             CONSENT | TEST | DICTIONARY => {
@@ -412,6 +478,10 @@ impl Dialog {
             (RESTART_HINT, ""),
             (RESTART_NOW, locale.text("Restart now", "立即重启")),
             (GENERAL_GROUP, locale.text("General", "常规")),
+            (
+                AUTO_UPDATE,
+                locale.text("Check for updates automatically", "自动检查更新"),
+            ),
             (REDUCE_MOTION, locale.text("Reduce motion", "减少动态效果")),
             (DICTATION_GROUP, locale.text("Dictation", "听写")),
             (TRANSCRIPT_GROUP, locale.text("Transcript", "听写结果")),
@@ -440,6 +510,22 @@ impl Dialog {
         ] {
             set(hwnd, id, name);
         }
+        set(
+            hwnd,
+            VERSION_LABEL,
+            &format!(
+                "{} {}",
+                locale.text("Version", "版本"),
+                env!("DFLOW_VERSION")
+            ),
+        );
+        check(
+            hwnd,
+            AUTO_UPDATE,
+            self.config.tray_check_updates() == Ok(true),
+        );
+        self.sync_saved_update();
+        self.refresh_update(hwnd);
         for (index, language) in Language::OPTIONS.into_iter().enumerate() {
             add_combo_item(hwnd, LANGUAGE, language.label(locale));
             if language == self.config.settings.language {
@@ -494,6 +580,7 @@ impl Dialog {
             (failed, LOGIN_ERROR),
             (self.setup.test_failed, TEST_FAILED),
             (self.network.failed, NETWORK_FAILED),
+            (matches!(self.update, UpdateState::Failed(_)), UPDATE_FAILED),
         ];
         let flags = flags
             .into_iter()
@@ -546,6 +633,65 @@ impl Dialog {
         };
         render_network(hwnd, &self.network, hint);
         self.arrange(hwnd);
+    }
+
+    fn check_update(&mut self, hwnd: HWND) {
+        let locale = self.config.locale;
+        match self.update {
+            UpdateState::Checking(_) => return,
+            UpdateState::Available(version) => {
+                open_release(hwnd, version);
+                return;
+            }
+            _ => {}
+        }
+        let proxy = if checked(hwnd, PROXY_ON) {
+            read_proxy(hwnd, locale)
+        } else {
+            Ok(ProxySettings::default())
+        };
+        self.update = match proxy {
+            Ok(proxy) => UpdateState::Checking(self.updates.check_manually(proxy, locale)),
+            Err(error) => UpdateState::Failed(error),
+        };
+        self.refresh_update(hwnd);
+        self.arrange(hwnd);
+    }
+
+    fn sync_saved_update(&mut self) -> bool {
+        let Some(latest) = self.updates.latest() else {
+            return false;
+        };
+        match self.update {
+            UpdateState::Idle => {}
+            UpdateState::Available(shown) if latest > shown => {}
+            _ => return false,
+        }
+        self.update = UpdateState::Available(latest);
+        true
+    }
+
+    fn refresh_update(&self, hwnd: HWND) {
+        let locale = self.config.locale;
+        let label = match self.update {
+            UpdateState::Checking(_) => locale.text("Checking…", "正在检查…").into(),
+            UpdateState::Available(version) => {
+                format!("{} DFlow {version}", locale.text("Get", "获取"))
+            }
+            _ => locale.text("Check for updates", "检查更新").into(),
+        };
+        let status = match &self.update {
+            UpdateState::Current => locale.text("DFlow is up to date.", "DFlow 已是最新版本"),
+            UpdateState::Failed(error) => error,
+            _ => "",
+        };
+        set(hwnd, CHECK_UPDATE, &label);
+        enable(
+            hwnd,
+            CHECK_UPDATE,
+            !matches!(self.update, UpdateState::Checking(_)),
+        );
+        set(hwnd, UPDATE_STATUS, status);
     }
 
     fn refresh_setup(&self, hwnd: HWND) {
@@ -834,10 +980,13 @@ impl Dialog {
         };
         let result = self.save_changes(
             settings,
-            hotkey,
             checked(hwnd, STARTUP),
-            checked(hwnd, LAUNCH_PREVIEW),
-            checked(hwnd, REDUCE_MOTION),
+            TraySettings {
+                hotkey,
+                show_launch_preview: checked(hwnd, LAUNCH_PREVIEW),
+                reduce_motion: checked(hwnd, REDUCE_MOTION),
+                check_updates: checked(hwnd, AUTO_UPDATE),
+            },
         );
         if let Err(error) = result {
             if let Some(binding) = next {
@@ -878,11 +1027,9 @@ impl Dialog {
 
     fn save_changes(
         &mut self,
-        settings: dflow::config::Settings,
-        hotkey: Hotkey,
+        settings: Settings,
         startup: bool,
-        show_launch_preview: bool,
-        reduce_motion: bool,
+        tray: TraySettings,
     ) -> Result<(), String> {
         let locale = self.config.locale;
         let desired = if startup {
@@ -902,10 +1049,8 @@ impl Dialog {
                 format!("{hint} {error}")
             })?;
         }
-        if let Err(error) =
-            self.config
-                .save_tray(settings, hotkey, show_launch_preview, reduce_motion)
-        {
+        let check_updates = tray.check_updates;
+        if let Err(error) = self.config.save_tray(settings, tray) {
             let message = match error {
                 SaveError::ChangedOnDisk => locale
                     .text(
@@ -924,6 +1069,7 @@ impl Dialog {
             }
             return Err(message);
         }
+        self.updates.set_enabled(check_updates);
         Ok(())
     }
 }
@@ -1525,6 +1671,12 @@ mod tests {
             scan: Some(scan),
             setup: Setup::default(),
             network: NetworkCheck::default(),
+            updates: UpdateService::new(
+                root.path().join("config/dflow.toml"),
+                Locale::English,
+                true,
+            ),
+            update: UpdateState::default(),
             wizard: false,
             level: LevelHistory::default(),
         };
@@ -1568,6 +1720,12 @@ mod tests {
             scan: Some(scan),
             setup: Setup::default(),
             network: NetworkCheck::default(),
+            updates: UpdateService::new(
+                directory.path().join("config/dflow.toml"),
+                Locale::English,
+                true,
+            ),
+            update: UpdateState::default(),
             wizard: false,
             level: LevelHistory::default(),
         };
@@ -1582,6 +1740,8 @@ mod tests {
         assert_eq!(get(hwnd, PROXY_ON), "使用网络代理");
         assert_eq!(get(hwnd, LAUNCH_PREVIEW), "启动时显示提示");
         assert_eq!(get(hwnd, REDUCE_MOTION), "减少动态效果");
+        assert_eq!(get(hwnd, AUTO_UPDATE), "自动检查更新");
+        assert!(checked(hwnd, AUTO_UPDATE));
         assert!(!checked(hwnd, REDUCE_MOTION));
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "在听写结果末尾添加句号");
@@ -1628,6 +1788,7 @@ mod tests {
         assert!(checked(hwnd, END_PERIOD));
         unsafe { SendDlgItemMessageW(hwnd, REDUCE_MOTION, BM_CLICK, 0, 0) };
         assert!(checked(hwnd, REDUCE_MOTION));
+        unsafe { SendDlgItemMessageW(hwnd, AUTO_UPDATE, BM_CLICK, 0, 0) };
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
@@ -1636,10 +1797,105 @@ mod tests {
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "Interface language");
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
         assert_eq!(get(hwnd, REDUCE_MOTION), "Reduce motion");
+        assert_eq!(get(hwnd, AUTO_UPDATE), "Check for updates automatically");
+        assert!(!checked(hwnd, AUTO_UPDATE));
         assert!(checked(hwnd, REDUCE_MOTION));
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
         assert!(checked(hwnd, END_PERIOD));
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn update_states_fit_settings_in_both_languages() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut dialog = Dialog {
+                owner: null_mut(),
+                config: Config::load_for(directory.path().join("dflow.toml"), Some(locale)),
+                binding: None,
+                hotkey: Hotkey::default(),
+                suspended: None,
+                command: String::new(),
+                startup: None,
+                devices: Vec::new(),
+                scan: None,
+                setup: Setup::default(),
+                network: NetworkCheck::default(),
+                updates: UpdateService::new(
+                    directory.path().join("config/dflow.toml"),
+                    locale,
+                    true,
+                ),
+                update: UpdateState::Idle,
+                wizard: false,
+                level: LevelHistory::default(),
+            };
+            let hwnd = unsafe {
+                CreateDialogParamW(instance(), 100usize as *const u16, null_mut(), None, 0)
+            };
+            assert!(!hwnd.is_null());
+            dialog_ui::attach(hwnd, arrange_settings);
+            dialog.populate(hwnd);
+            assert_eq!(
+                get(hwnd, VERSION_LABEL),
+                format!(
+                    "{} {}",
+                    locale.text("Version", "版本"),
+                    env!("DFLOW_VERSION")
+                )
+            );
+
+            for dpi in [96, 144] {
+                dialog_ui::set_dpi(hwnd, dpi);
+                let (send, receive) = mpsc::channel();
+                for (state, button, status, enabled) in [
+                    (
+                        UpdateState::Idle,
+                        locale.text("Check for updates", "检查更新"),
+                        "",
+                        true,
+                    ),
+                    (
+                        UpdateState::Checking(receive),
+                        locale.text("Checking…", "正在检查…"),
+                        "",
+                        false,
+                    ),
+                    (
+                        UpdateState::completed(Ok(None)),
+                        locale.text("Check for updates", "检查更新"),
+                        locale.text("DFlow is up to date.", "DFlow 已是最新版本"),
+                        true,
+                    ),
+                    (
+                        UpdateState::completed(Ok(Version::parse("3.2.0"))),
+                        locale.text("Get DFlow 3.2.0", "获取 DFlow 3.2.0"),
+                        "",
+                        true,
+                    ),
+                    (
+                        UpdateState::completed(Err(update::error_message(locale).into())),
+                        locale.text("Check for updates", "检查更新"),
+                        update::error_message(locale),
+                        true,
+                    ),
+                ] {
+                    dialog.update = state;
+                    dialog.refresh_update(hwnd);
+                    dialog.arrange(hwnd);
+                    assert_eq!(get(hwnd, CHECK_UPDATE), button);
+                    assert_eq!(get(hwnd, UPDATE_STATUS), status);
+                    let button = unsafe { GetDlgItem(hwnd, CHECK_UPDATE) };
+                    let enabled_on_screen = unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button)
+                    };
+                    assert_eq!(enabled_on_screen != 0, enabled);
+                    dialog_ui::assert_layout(hwnd);
+                }
+                drop(send);
+            }
+            unsafe { DestroyWindow(hwnd) };
+        }
     }
 }

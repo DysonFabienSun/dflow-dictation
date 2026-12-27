@@ -68,6 +68,8 @@ jobs:
 
       - name: Build DFlow
         shell: pwsh
+        env:
+          DFLOW_RELEASE: '1'
         run: |
           cargo build --locked --release --bins
           if ($LASTEXITCODE -ne 0) { throw 'Cargo release build failed.' }

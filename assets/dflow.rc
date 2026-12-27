@@ -50,6 +50,10 @@ BEGIN
     LABEL(116)
 
     LABEL(210)
+    LABEL(216)
+    BUTTON(120)
+    CHECK(121)
+    LABEL(217)
     LABEL(204)
     COMBO(108)
     LABEL(205)

@@ -7,11 +7,11 @@ use crate::{
     ruler::{DISPLAY_LEFT, DOT_PITCH, Mark, Particle},
     tray::{instance, wide},
 };
-use dflow::{hotkey::Hotkey, locale::Locale};
+use dflow::{hotkey::Hotkey, locale::Locale, update::Version};
 use std::{
     collections::VecDeque,
     ptr::{null, null_mut},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use windows_sys::Win32::{
@@ -31,6 +31,7 @@ pub(super) const PREVIEW_HOLD: u32 = WM_APP + 5;
 pub(super) const PREVIEW_DRAG_START: u32 = WM_APP + 7;
 pub(super) const PREVIEW_DRAG: u32 = WM_APP + 8;
 pub(super) const PREVIEW_DRAG_END: u32 = WM_APP + 9;
+pub(super) const PREVIEW_UPDATE: u32 = WM_APP + 10;
 pub(super) const ABORT_HOLD: Duration = Duration::from_millis(750);
 /// How long a press lasts before the bar shows it as a hold. A tap is shorter,
 /// so stopping does not flash the hold.
@@ -56,6 +57,8 @@ const PILL_STYLE_SLOT: i32 = 0;
 const PILL_RULER_SLOT: i32 = PILL_STYLE_SLOT + size_of::<isize>() as i32;
 /// How green the bar is after a copy, from 0 to 100.
 const PILL_PULSE_SLOT: i32 = PILL_RULER_SLOT + size_of::<isize>() as i32;
+const PILL_UPDATE_HOVER_SLOT: i32 = PILL_PULSE_SLOT + size_of::<isize>() as i32;
+const PILL_UPDATE_PRESS_SLOT: i32 = PILL_UPDATE_HOVER_SLOT + size_of::<isize>() as i32;
 /// Icons in Settings sit this far right of the middle of their cell. The wider
 /// space after the cell makes a centred icon look too far left.
 pub(super) const ICON_SHIFT: i32 = 1;
@@ -459,7 +462,7 @@ pub(super) fn create_pill(owner: HWND) -> HWND {
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(pill_proc),
         style: CS_DROPSHADOW,
-        cbWndExtra: PILL_PULSE_SLOT + size_of::<isize>() as i32,
+        cbWndExtra: PILL_UPDATE_PRESS_SLOT + size_of::<isize>() as i32,
         hInstance: instance(),
         lpszClassName: class.as_ptr(),
         ..Default::default()
@@ -519,31 +522,59 @@ pub(super) unsafe extern "system" fn pill_proc(
             WM_NCHITTEST => HTCLIENT as LRESULT,
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             WM_SETCURSOR => {
-                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                let cursor = if update_hover(hwnd) {
+                    IDC_ARROW
+                } else {
+                    IDC_SIZEALL
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor));
                 1
             }
             WM_LBUTTONDOWN => {
                 SetCapture(hwnd);
                 if GetCapture() == hwnd {
-                    post_preview_pointer(hwnd, PREVIEW_DRAG_START, lp);
+                    if update_hit(hwnd, mouse_point(lp)) {
+                        SetWindowLongPtrW(hwnd, PILL_UPDATE_PRESS_SLOT, 1);
+                    } else {
+                        post_preview_pointer(hwnd, PREVIEW_DRAG_START, lp);
+                    }
                 }
                 0
             }
             WM_MOUSEMOVE if GetCapture() == hwnd => {
-                post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
+                if GetWindowLongPtrW(hwnd, PILL_UPDATE_PRESS_SLOT) == 0 {
+                    post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
+                }
                 0
             }
             WM_LBUTTONUP if GetCapture() == hwnd => {
-                post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
-                ReleaseCapture(); // WM_CAPTURECHANGED posts PREVIEW_DRAG_END.
+                if GetWindowLongPtrW(hwnd, PILL_UPDATE_PRESS_SLOT) == 0 {
+                    post_preview_pointer(hwnd, PREVIEW_DRAG, lp);
+                } else if update_hit(hwnd, mouse_point(lp)) {
+                    PostMessageW(GetWindow(hwnd, GW_OWNER), PREVIEW_UPDATE, 0, hwnd as LPARAM);
+                }
+                ReleaseCapture();
                 0
             }
             WM_CAPTURECHANGED => {
-                PostMessageW(GetWindow(hwnd, GW_OWNER), PREVIEW_DRAG_END, 0, 0);
+                if SetWindowLongPtrW(hwnd, PILL_UPDATE_PRESS_SLOT, 0) == 0 {
+                    PostMessageW(GetWindow(hwnd, GW_OWNER), PREVIEW_DRAG_END, 0, 0);
+                }
                 0
+            }
+            WM_SHOWWINDOW if wp == 0 => {
+                SetWindowLongPtrW(hwnd, PILL_UPDATE_HOVER_SLOT, 0);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+fn mouse_point(lp: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
     }
 }
 
@@ -663,6 +694,110 @@ pub(super) struct Ruler {
     pub(super) glow: f32,
     /// The recording time, and whether its colon is lit.
     pub(super) clock: Option<(String, bool)>,
+    pub(super) update: Option<UpdateBubble>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct UpdateBubble {
+    version: Version,
+    label: String,
+    bounds: (i32, i32, i32, i32),
+}
+
+impl UpdateBubble {
+    fn rect(&self) -> RECT {
+        let (left, top, right, bottom) = self.bounds;
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+pub(super) fn allows_update(content: &PreviewContent) -> bool {
+    matches!(content.state, BarState::StartupTip | BarState::Copied)
+        && content.system != SystemText::LastLine
+}
+
+pub(super) fn update_bubble(
+    dc: HDC,
+    dpi: i32,
+    locale: Locale,
+    version: Version,
+    title_end: i32,
+    limit: i32,
+) -> Option<UpdateBubble> {
+    let px = |value| scale_preview(value, dpi);
+    let label = format!("{version} {}", locale.text("is out", "已发布"));
+    let width = title_font(dpi).ink_width(dc, &label) + 2 * px(9) + px(6) + px(7);
+    let left = title_end + px(12);
+    let right = left + width;
+    let top = px(1) + (px(STRIP_HEIGHT) - px(20)) / 2;
+    (right + px(8) <= limit).then_some(UpdateBubble {
+        version,
+        label,
+        bounds: (left, top, right, top + px(20)),
+    })
+}
+
+pub(super) fn displayed_update(hwnd: HWND) -> Option<Version> {
+    let style = unsafe { GetWindowLongPtrW(hwnd, PILL_STYLE_SLOT) };
+    let state = BarState::STATES[(style & 0xff) as usize];
+    if matches!(state, BarState::StartupTip | BarState::Copied) {
+        window_ruler(hwnd)?
+            .update
+            .as_ref()
+            .map(|bubble| bubble.version)
+    } else {
+        None
+    }
+}
+
+fn update_hit(hwnd: HWND, point: POINT) -> bool {
+    window_ruler(hwnd)
+        .and_then(|ruler| ruler.update.as_ref())
+        .is_some_and(|bubble| unsafe { PtInRect(&bubble.rect(), point) != 0 })
+}
+
+pub(super) fn update_hover(hwnd: HWND) -> bool {
+    let mut point = POINT::default();
+    unsafe {
+        let hover = displayed_update(hwnd).is_some()
+            && GetCursorPos(&mut point) != 0
+            && WindowFromPoint(point) == hwnd
+            && ScreenToClient(hwnd, &mut point) != 0
+            && update_hit(hwnd, point);
+        let previous = GetWindowLongPtrW(hwnd, PILL_UPDATE_HOVER_SLOT) != 0;
+        if previous != hover {
+            SetWindowLongPtrW(hwnd, PILL_UPDATE_HOVER_SLOT, isize::from(hover));
+            if let Some(bubble) = window_ruler(hwnd).and_then(|ruler| ruler.update.as_ref()) {
+                InvalidateRect(hwnd, &bubble.rect(), 0);
+            }
+        }
+        hover
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UpdateHover {
+    hovered: bool,
+    until: Option<Instant>,
+}
+
+impl UpdateHover {
+    pub(super) fn poll(&mut self, hovered: bool, now: Instant) -> bool {
+        if self.hovered && !hovered {
+            self.until = Some(now + Duration::from_secs(1));
+        }
+        self.hovered = hovered;
+        self.holds(now)
+    }
+
+    pub(super) fn holds(&self, now: Instant) -> bool {
+        self.hovered || self.until.is_some_and(|until| now < until)
+    }
 }
 
 fn window_dpi(hwnd: HWND) -> i32 {
@@ -717,7 +852,8 @@ pub(super) fn set_ruler(hwnd: HWND, next: Ruler) {
             }
             let same = current.right == next.right
                 && current.free == next.free
-                && current.clock == next.clock;
+                && current.clock == next.clock
+                && current.update == next.update;
             *current = next;
             same
         } else {
@@ -1039,7 +1175,10 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
         fill(dc, inside(body_top - edge, body_top), head_line);
         fill(dc, inside(foot_top - edge, foot_top), colors.line);
 
-        let free = window_ruler(hwnd).map_or((0, 0), |ruler| ruler.free);
+        let mut free = window_ruler(hwnd).map_or((0, 0), |ruler| ruler.free);
+        if let Some(bubble) = window_ruler(hwnd).and_then(|ruler| ruler.update.as_ref()) {
+            free.0 = free.0.max(bubble.rect().right);
+        }
         let lines = pulsed(
             if contrast {
                 colors.line
@@ -1082,6 +1221,10 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
                 ],
             );
         }
+        if let Some(bubble) = window_ruler(hwnd).and_then(|ruler| ruler.update.as_ref()) {
+            let hover = GetWindowLongPtrW(hwnd, PILL_UPDATE_HOVER_SLOT) != 0;
+            draw_update_bubble(dc, dpi, bubble, contrast, hover);
+        }
 
         // The window text keeps the startup title for accessibility.
         let body = if state == BarState::StartupTip {
@@ -1101,6 +1244,60 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
         }
 
         draw_ruler(hwnd, dc);
+    }
+}
+
+fn draw_update_bubble(dc: HDC, dpi: i32, bubble: &UpdateBubble, contrast: bool, hover: bool) {
+    let px = |value| scale_preview(value, dpi);
+    let area = bubble.rect();
+    let (ground, ink) = match (contrast, hover) {
+        (true, true) => unsafe {
+            (
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        },
+        (true, false) => unsafe { (GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOW)) },
+        (false, true) => (palette::SAVE_HOVER, palette::FIELD),
+        (false, false) => (palette::TEXT, palette::FIELD),
+    };
+    unsafe {
+        let brush = CreateSolidBrush(ground);
+        let old_brush = SelectObject(dc, brush);
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(
+            dc,
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            px(4),
+            px(4),
+        );
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        DeleteObject(brush);
+    }
+    title_font(dpi).draw_flush(
+        dc,
+        &bubble.label,
+        area.left + px(9),
+        area.top,
+        area.bottom,
+        ink,
+    );
+    let right = area.right - px(9) - px(1);
+    let top = (area.top + area.bottom - px(7)) / 2;
+    unsafe {
+        let pen = CreatePen(PS_SOLID, px(1), ink);
+        let previous = SelectObject(dc, pen);
+        MoveToEx(dc, right - px(4), top, null_mut());
+        LineTo(dc, right, top);
+        LineTo(dc, right, top + px(5));
+        MoveToEx(dc, right - px(6), top + px(6), null_mut());
+        LineTo(dc, right, top);
+        SelectObject(dc, previous);
+        DeleteObject(pen);
     }
 }
 
@@ -1501,6 +1698,67 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_bubble_is_limited_to_welcome_and_successful_copy() {
+        for state in BarState::STATES {
+            let mut content = PreviewContent {
+                state,
+                hint: false,
+                system: SystemText::None,
+                text: String::new(),
+                badge: None,
+            };
+            assert_eq!(
+                allows_update(&content),
+                matches!(state, BarState::StartupTip | BarState::Copied)
+            );
+            content.system = SystemText::LastLine;
+            assert!(!allows_update(&content));
+        }
+    }
+
+    #[test]
+    fn update_bubble_is_localized_scaled_and_keeps_clear_of_the_next_button() {
+        let dc = unsafe { GetDC(null_mut()) };
+        let version = Version::parse("3.2.0").unwrap();
+        for (locale, text) in [
+            (Locale::English, "3.2.0 is out"),
+            (Locale::SimplifiedChinese, "3.2.0 已发布"),
+        ] {
+            for dpi in [96, 144] {
+                let px = |value| scale_preview(value, dpi);
+                let title_end = px(100);
+                let bubble = update_bubble(dc, dpi, locale, version, title_end, px(400)).unwrap();
+                let area = bubble.rect();
+                assert_eq!(bubble.label, text);
+                assert_eq!(area.left, title_end + px(12));
+                assert_eq!(area.bottom - area.top, px(20));
+                assert!(
+                    update_bubble(dc, dpi, locale, version, title_end, area.right + px(8) - 1)
+                        .is_none()
+                );
+                assert!(
+                    update_bubble(dc, dpi, locale, version, title_end, area.right + px(8))
+                        .is_some()
+                );
+            }
+        }
+        unsafe { ReleaseDC(null_mut(), dc) };
+    }
+
+    #[test]
+    fn update_bubble_holds_the_bar_and_leaves_a_full_second_after_exit() {
+        let mut hold = UpdateHover::default();
+        let now = Instant::now();
+        assert!(!hold.poll(false, now));
+        assert!(hold.poll(true, now));
+        let left = now + Duration::from_secs(30);
+        assert!(hold.holds(left));
+        assert!(hold.poll(false, left));
+        assert!(hold.poll(false, left + Duration::from_millis(999)));
+        assert!(!hold.poll(false, left + Duration::from_secs(1)));
+    }
     use unicode_width::UnicodeWidthStr;
 
     #[test]

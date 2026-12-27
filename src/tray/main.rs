@@ -38,7 +38,7 @@ fn main() {
             return;
         }
         Some("--version" | "-V") => {
-            console_output(concat!("DFlow ", env!("CARGO_PKG_VERSION")));
+            console_output(concat!("DFlow ", env!("DFLOW_VERSION")));
             return;
         }
         _ => {}
