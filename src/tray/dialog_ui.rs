@@ -435,6 +435,10 @@ fn units(text: &str) -> Vec<&str> {
     units
 }
 
+/// Undocumented messages the theme service uses to draw a window's frame.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
 /// Gives a dialog the ruled look. Call it first in `WM_INITDIALOG`, then set
 /// the texts and call `show`.
 pub(super) fn attach(hwnd: HWND, arrange: Arrange) {
@@ -1452,8 +1456,9 @@ unsafe extern "system" fn frame_proc(
         match msg {
             // The client area covers the whole window. DFlow draws the frame.
             WM_NCCALCSIZE if wp != 0 => return 0,
-            WM_NCPAINT => return 0,
-            WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wp, -1),
+            // Windows would paint its own basic frame over ours for these.
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
+            WM_NCACTIVATE => return 1,
             WM_NCHITTEST => {
                 let mut point = POINT {
                     x: i32::from(lp as i16),
@@ -1472,8 +1477,17 @@ unsafe extern "system" fn frame_proc(
                 draw_frame(hwnd, wp as HDC);
                 return 0;
             }
-            WM_SETTEXT => {
+            WM_SETTEXT | WM_SETICON => {
+                // Windows draws its caption here too, but only on a visible window.
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let shown = style & WS_VISIBLE as isize != 0;
+                if shown {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_VISIBLE as isize));
+                }
                 let result = DefSubclassProc(hwnd, msg, wp, lp);
+                if shown {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                }
                 InvalidateRect(hwnd, null(), 0);
                 return result;
             }
