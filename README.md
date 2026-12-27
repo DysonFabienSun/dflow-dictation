@@ -147,6 +147,8 @@ Include the DFlow version, Windows version, how you launched the app, and steps 
 
 DFlow was inspired by [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice), which showed that ChatGPT dictation can be used through a Codex sign-in.
 
+The tray app's lettering is [Saira](https://github.com/Omnibus-Type/Saira), under the [SIL Open Font License](assets/fonts/OFL.txt).
+
 ## Friends
 
 - [LINUX DO](https://linux.do): a Chinese-language tech community

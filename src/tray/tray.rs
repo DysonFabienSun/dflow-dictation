@@ -1049,7 +1049,13 @@ impl App {
         if let Some(recording) = &self.recording
             && recording.phase == Phase::Recording
         {
+            let clock = |level: &LevelHistory| level.elapsed().map(|time| ruler::clock(time).len());
+            let before = clock(&self.level_history);
             self.level_history.push(now, recording.session.level());
+            // Another digit moves the buttons beside the clock.
+            if clock(&self.level_history) != before {
+                self.recording_status();
+            }
         }
         if let Some(content) = &self.preview_content {
             self.update_ruler(content.state, now);
@@ -1076,6 +1082,12 @@ impl App {
                 raise_topmost(hwnd);
             }
         }
+    }
+
+    /// The time beside the state, while a recording is on show.
+    fn clock(&self, state: BarState) -> Option<String> {
+        let elapsed = self.level_history.elapsed().filter(|_| state.timed())?;
+        Some(ruler::clock(elapsed))
     }
 
     fn update_ruler(&self, state: BarState, now: Instant) {
@@ -1144,11 +1156,55 @@ impl App {
             progress,
             self.reduce_motion,
         );
+        let mut particles = Vec::new();
+        let mut glow = 0.0;
+        if state.hears() {
+            // The newest sound is beside the light.
+            row.reverse();
+            if !self.reduce_motion {
+                particles = ruler::emit(&self.level_history, now, &mut row);
+            }
+        }
+        if state.recording() && !self.reduce_motion {
+            glow = self.level_history.at(now);
+        }
         if !self.reduce_motion {
             let shown = || current_marks(self.pill);
             row = self.transition.borrow_mut().ease(state, now, shown, row);
         }
-        set_ruler(self.pill, right, row);
+        let edge = |hwnd, side: fn(RECT) -> i32| {
+            window_bounds(hwnd)
+                .filter(|_| unsafe { IsWindowVisible(hwnd) } != 0)
+                .map(|button| side(button) - bar.left)
+        };
+        let clock = self.clock(state);
+        let free = (
+            edge(self.restore_shortcut, |button| button.right).unwrap_or_else(|| {
+                let dc = unsafe { GetDC(self.pill) };
+                let width = state_cell_width(dc, state, self.locale, dpi, clock.as_deref());
+                unsafe { ReleaseDC(self.pill, dc) };
+                width
+            }),
+            edge(self.copy_shortcut, |button| button.left).unwrap_or(bar.right - bar.left),
+        );
+        // The colon blinks once a second while recording.
+        let blinks = state.recording() && !self.reduce_motion;
+        let lit = !blinks
+            || self
+                .level_history
+                .elapsed()
+                .is_none_or(|time| time.subsec_millis() < 500);
+        set_ruler(
+            self.pill,
+            Ruler {
+                right,
+                free,
+                marks: row,
+                particles,
+                glow,
+                clock: clock.map(|clock| (clock, lit)),
+            },
+        );
     }
 
     fn finish_recording(&mut self, cleaned: Option<String>) {
@@ -1741,7 +1797,8 @@ impl App {
                     measure_button(dc, badge, &badge.label(hotkey, self.locale), dpi)
                 })
             });
-        let restore_offset = state_cell_width(dc, state, self.locale, dpi);
+        let clock = self.clock(state);
+        let restore_offset = state_cell_width(dc, state, self.locale, dpi, clock.as_deref());
         unsafe { ReleaseDC(self.pill, dc) };
         let edge = scale_preview(1, dpi);
         let head = bar.top + edge;
@@ -2757,7 +2814,13 @@ mod tests {
                 let copy = window_bounds(app.copy_shortcut).unwrap();
                 let dpi = unsafe { GetWindowLongPtrW(app.pill, GWLP_USERDATA) } as i32;
                 let dc = unsafe { GetDC(app.pill) };
-                let label = state_cell_width(dc, BarState::Listening, locale, dpi);
+                let label = state_cell_width(
+                    dc,
+                    BarState::Listening,
+                    locale,
+                    dpi,
+                    app.clock(BarState::Listening).as_deref(),
+                );
                 unsafe { ReleaseDC(app.pill, dc) };
                 assert_eq!(bar.left + scale_preview(1, dpi) + label, restore.left);
                 assert!(restore.right < copy.left, "{hotkey}, {locale:?}");

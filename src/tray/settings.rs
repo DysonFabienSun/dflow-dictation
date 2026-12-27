@@ -1,5 +1,5 @@
 use super::{
-    dialog_ui::{self, Column, Dot, Layout, Role, relayout, set_text as set},
+    dialog_ui::{self, Column, Dot, Layout, Role, Voice, relayout, set_text as set},
     overlay::BarState,
     paint::Glyph,
     ruler::{self, LevelHistory},
@@ -515,8 +515,19 @@ impl Dialog {
         };
         let still = self.config.tray_reduce_motion().unwrap_or(false);
         let count = dialog_ui::mark_count(hwnd);
-        let marks = ruler::marks(count, state, &self.level, now, false, 0.0, still);
-        dialog_ui::set_marks(hwnd, marks);
+        let mut voice = Voice {
+            marks: ruler::marks(count, state, &self.level, now, false, 0.0, still),
+            lit: state.recording(),
+            ..Default::default()
+        };
+        if voice.lit {
+            voice.marks.reverse();
+            if !still {
+                voice.particles = ruler::emit(&self.level, now, &mut voice.marks);
+                voice.glow = self.level.at(now);
+            }
+        }
+        dialog_ui::set_voice(hwnd, voice);
     }
 
     fn check_login(&mut self) {

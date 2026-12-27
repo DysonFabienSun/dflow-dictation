@@ -1,9 +1,10 @@
 //! Preview overlay windows: the bar ("pill"), its button cells, painting and placement.
 
 use crate::{
-    paint::{BarFont, Glyph, Style, disc},
+    light,
+    paint::{BarFont, Glyph, Style},
     palette,
-    ruler::{DOT_PITCH, Mark},
+    ruler::{DISPLAY_LEFT, DOT_PITCH, Mark, Particle},
     tray::{instance, wide},
 };
 use dflow::{hotkey::Hotkey, locale::Locale};
@@ -42,15 +43,21 @@ pub(super) const PREVIEW_SIDE_PADDING: i32 = 14;
 /// Inner height of the bar's top and bottom strips, and of the buttons in them.
 pub(super) const STRIP_HEIGHT: i32 = 31;
 /// Body and label text sizes, in tenths of a pixel at 96 dpi.
-pub(super) const TEXT_SIZE: i32 = 144;
-pub(super) const LABEL_SIZE: i32 = 120;
-const CELL_PADDING: i32 = 12;
+pub(super) const TEXT_SIZE: i32 = 140;
+/// The state, the clock, the buttons and the keys share one size, so they also
+/// share one baseline.
+pub(super) const LABEL_SIZE: i32 = 125;
+/// From the outer edge of a clock's bracket to its digits.
+const BRACKET: i32 = 6;
+const CELL_PADDING: i32 = 14;
+/// From the state label to the clock.
+const CLOCK_GAP: i32 = 9;
 const PILL_STYLE_SLOT: i32 = 0;
 const PILL_RULER_SLOT: i32 = PILL_STYLE_SLOT + size_of::<isize>() as i32;
 /// How green the bar is after a copy, from 0 to 100.
 const PILL_PULSE_SLOT: i32 = PILL_RULER_SLOT + size_of::<isize>() as i32;
-/// Icons sit this far right of the middle of their cell. The wider space after
-/// the cell makes a centred icon look too far left.
+/// Icons in Settings sit this far right of the middle of their cell. The wider
+/// space after the cell makes a centred icon look too far left.
 pub(super) const ICON_SHIFT: i32 = 1;
 const SHORTCUT_HOVER_SLOT: i32 = 0;
 const ITALIC_SHIFT: i32 = 10;
@@ -184,7 +191,7 @@ pub(super) enum BarState {
 }
 
 impl BarState {
-    const STATES: [Self; 17] = [
+    pub(super) const STATES: [Self; 17] = [
         Self::Notice,
         Self::Starting,
         Self::ListeningEarly,
@@ -261,17 +268,24 @@ impl BarState {
         }
     }
 
-    /// The microphone cell turns grey once recording has stopped.
-    fn recording(self) -> bool {
+    /// The light is bright only while DFlow records.
+    pub(super) fn recording(self) -> bool {
         matches!(
             self,
-            Self::Starting
-                | Self::ListeningEarly
+            Self::ListeningEarly
                 | Self::Listening
                 | Self::Quiet
                 | Self::Reconnecting
                 | Self::Restored
                 | Self::Holding
+        )
+    }
+
+    /// Whether the bar shows how long the recording is.
+    pub(super) fn timed(self) -> bool {
+        !matches!(
+            self,
+            Self::Notice | Self::Error | Self::StartupTip | Self::MovePreview
         )
     }
 }
@@ -636,10 +650,19 @@ pub(super) fn raise_topmost(hwnd: HWND) {
     }
 }
 
-/// The voice marks, and the x where their area ends (the button's left edge).
-struct Ruler {
-    right: i32,
-    marks: Vec<Mark>,
+/// What moves on the bar.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Ruler {
+    /// Where the marks' area ends: the main button's left edge.
+    pub(super) right: i32,
+    /// The empty part of the top strip, from left to right.
+    pub(super) free: (i32, i32),
+    pub(super) marks: Vec<Mark>,
+    pub(super) particles: Vec<Particle>,
+    /// How far the light glows, from 0 to 1.
+    pub(super) glow: f32,
+    /// The recording time, and whether its colon is lit.
+    pub(super) clock: Option<(String, bool)>,
 }
 
 fn window_dpi(hwnd: HWND) -> i32 {
@@ -652,24 +675,25 @@ fn window_ruler<'a>(hwnd: HWND) -> Option<&'a mut Ruler> {
     unsafe { (GetWindowLongPtrW(hwnd, PILL_RULER_SLOT) as *mut Ruler).as_mut() }
 }
 
-/// Width of the microphone cell: the icon with the same space on both sides at
-/// every scale, before `ICON_SHIFT`.
-fn mic_cell(dpi: i32) -> i32 {
-    scale_preview(16, dpi) + 2 * scale_preview(6, dpi)
+/// The left edge of the light's area. The light itself starts in line with the
+/// text above it, and its glow reaches into the margin.
+fn light_left(dpi: i32) -> i32 {
+    let px = |value| scale_preview(value, dpi);
+    px(1) + px(PREVIEW_SIDE_PADDING) - px(light::GLOW)
 }
 
 fn mark_area_left(dpi: i32) -> i32 {
-    let px = |value| scale_preview(value, dpi);
-    px(1) + mic_cell(dpi) + px(1) + px(9)
+    light_left(dpi) + scale_preview(DISPLAY_LEFT, dpi)
 }
 
 /// How many voice marks fit before the button that starts at `right`.
 pub(super) fn mark_count(right: i32, dpi: i32) -> usize {
     let px = |value| scale_preview(value, dpi);
-    let span = right - px(13) - mark_area_left(dpi) - px(2);
+    let span = right - px(CELL_PADDING) - mark_area_left(dpi) - px(2);
     (span / px(DOT_PITCH) + 1).max(1) as usize
 }
 
+/// The light and the voice marks.
 fn ruler_bounds(hwnd: HWND) -> RECT {
     let dpi = window_dpi(hwnd);
     let px = |value| scale_preview(value, dpi);
@@ -678,31 +702,33 @@ fn ruler_bounds(hwnd: HWND) -> RECT {
     // The marks end level with the bottom of the keys.
     let bottom = area.bottom - px(1) - px(6);
     RECT {
-        left: mark_area_left(dpi),
-        top: bottom - px(17),
-        right: window_ruler(hwnd).map_or(area.right, |ruler| ruler.right) - px(13),
+        left: light_left(dpi),
+        top: bottom - px(light::TALL),
+        right: window_ruler(hwnd).map_or(area.right, |ruler| ruler.right) - px(CELL_PADDING),
         bottom,
     }
 }
 
-pub(super) fn set_ruler(hwnd: HWND, right: i32, marks: Vec<Mark>) {
+pub(super) fn set_ruler(hwnd: HWND, next: Ruler) {
     unsafe {
-        let moved = if let Some(current) = window_ruler(hwnd) {
-            if current.right == right && current.marks == marks {
+        let only_marks = if let Some(current) = window_ruler(hwnd) {
+            if *current == next {
                 return;
             }
-            let moved = current.right != right;
-            *current = Ruler { right, marks };
-            moved
+            let same = current.right == next.right
+                && current.free == next.free
+                && current.clock == next.clock;
+            *current = next;
+            same
         } else {
-            let data = Box::into_raw(Box::new(Ruler { right, marks }));
+            let data = Box::into_raw(Box::new(next));
             SetWindowLongPtrW(hwnd, PILL_RULER_SLOT, data as isize);
-            true
+            false
         };
-        if moved {
-            InvalidateRect(hwnd, null(), 0);
-        } else {
+        if only_marks {
             InvalidateRect(hwnd, &ruler_bounds(hwnd), 0);
+        } else {
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
@@ -820,14 +846,129 @@ fn draw_ruler(hwnd: HWND, dc: HDC) {
     let Some(ruler) = window_ruler(hwnd) else {
         return;
     };
-    for (index, mark) in ruler.marks.iter().enumerate() {
-        let left = area.left + index as i32 * scale_preview(DOT_PITCH, dpi);
-        let color = if mark.restored && !contrast {
-            palette::SECOND
+    Display {
+        marks: &ruler.marks,
+        particles: &ruler.particles,
+        glow: ruler.glow,
+        lit: state.recording(),
+    }
+    .draw(dc, area, dpi, contrast, accent(state, contrast));
+}
+
+/// The light, the dots in flight and the voice marks, in the bar and in Settings.
+pub(super) struct Display<'a> {
+    pub(super) marks: &'a [Mark],
+    pub(super) particles: &'a [Particle],
+    pub(super) glow: f32,
+    /// Whether DFlow is recording.
+    pub(super) lit: bool,
+}
+
+impl Display<'_> {
+    /// `area` starts at the light's glow and ends level with the lowest dots.
+    pub(super) fn draw(&self, dc: HDC, area: RECT, dpi: i32, contrast: bool, color: COLORREF) {
+        let px = |value| scale_preview(value, dpi);
+        let colors = Colors::current(contrast);
+        for (index, mark) in self.marks.iter().enumerate() {
+            let left = area.left + px(DISPLAY_LEFT) + index as i32 * px(DOT_PITCH);
+            let color = if mark.restored && !contrast {
+                palette::SECOND
+            } else {
+                color
+            };
+            mark.draw(dc, left, area.bottom, dpi, [colors.unlit, color]);
+        }
+        let at = |value: f32| (value * dpi as f32 / 96.0).round() as i32;
+        for dot in self.particles {
+            let (left, top) = (area.left + at(dot.x), area.top + at(dot.y));
+            let place = RECT {
+                left,
+                top,
+                right: left + px(2),
+                bottom: top + px(2),
+            };
+            let percent = (dot.light * 100.0).round() as u32;
+            fill(dc, place, palette::blend(colors.ground, color, percent));
+        }
+        // Over the dots that are only just leaving it.
+        let light = if contrast || self.lit {
+            color
         } else {
-            accent(state, contrast)
+            palette::blend(colors.ground, color, DIMMED)
         };
-        mark.draw(dc, left, area.bottom, dpi, 4, [colors.unlit, color]);
+        let glow = if contrast { 0.0 } else { self.glow };
+        light::draw_light(dc, area.left, area.top, dpi, light, colors.ground, glow);
+    }
+}
+
+/// How bright the light is, in per cent, when DFlow is not recording.
+const DIMMED: u32 = 45;
+
+/// Fine lines in the empty parts of the bar: a cross at each corner of the
+/// text, and a dotted line that ends in hatching in the top strip.
+fn draw_print_marks(
+    dc: HDC,
+    dpi: i32,
+    width: i32,
+    body: (i32, i32),
+    free: (i32, i32),
+    [ink, ground]: [COLORREF; 2],
+) {
+    let px = |value| scale_preview(value, dpi);
+    let block = |left, top, width, height, ink| {
+        let place = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        fill(dc, place, ink);
+    };
+    for x in [px(7), width - px(8)] {
+        for y in [body.0 + px(6), body.1 - px(7)] {
+            block(x - px(2), y, 2 * px(2) + px(1), px(1), ink);
+            block(x, y - px(2), px(1), 2 * px(2) + px(1), ink);
+        }
+    }
+    draw_leader(dc, dpi, px(1), free, [ink, ground]);
+}
+
+/// A dotted line that ends in hatching, in the empty part of a strip.
+pub(super) fn draw_leader(
+    dc: HDC,
+    dpi: i32,
+    top: i32,
+    free: (i32, i32),
+    [ink, ground]: [COLORREF; 2],
+) {
+    const HATCH: i32 = 38;
+    let px = |value| scale_preview(value, dpi);
+    let dot = |left, top, ink| {
+        let place = RECT {
+            left,
+            top,
+            right: left + px(1),
+            bottom: top + px(1),
+        };
+        fill(dc, place, ink);
+    };
+    let (left, right) = (free.0 + px(8), free.1 - px(8));
+    let hatch = right - px(HATCH);
+    if hatch < left {
+        return;
+    }
+    let mut x = left;
+    while x < hatch - px(6) {
+        dot(x, top + px(15), ink);
+        x += px(4);
+    }
+    for x in 0..HATCH {
+        let shade = palette::blend(ground, ink, (15 + x * 85 / HATCH) as u32);
+        for y in 0..14 {
+            if (x + y) % 4 == 0 {
+                dot(hatch + px(x), top + px(8 + y), shade);
+            }
+        }
     }
 }
 
@@ -898,21 +1039,49 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
         fill(dc, inside(body_top - edge, body_top), head_line);
         fill(dc, inside(foot_top - edge, foot_top), colors.line);
 
-        disc(
-            dc,
-            edge + px(CELL_PADDING + 1),
-            edge + (strip - px(8)) / 2,
-            px(8),
-            pulsed(accent, palette::COPIED_TEXT),
+        let free = window_ruler(hwnd).map_or((0, 0), |ruler| ruler.free);
+        let lines = pulsed(
+            if contrast {
+                colors.line
+            } else {
+                palette::BUTTON_LINE
+            },
+            palette::blend(palette::COPIED[0], WHITE, 12),
         );
-        BarFont::new(dpi, LABEL_SIZE, Style::Bold).draw(
+        draw_print_marks(
+            dc,
+            dpi,
+            width,
+            (body_top, foot_top - edge),
+            free,
+            [lines, head[0]],
+        );
+        let title = title_font(dpi);
+        title.draw_flush(
             dc,
             state.label(locale),
-            edge + px(LABEL_LEFT),
+            inset,
             edge,
             edge + strip,
             pulsed(colors.text, palette::COPIED_TEXT),
         );
+        if let Some((clock, lit)) = window_ruler(hwnd).and_then(|ruler| ruler.clock.as_ref()) {
+            let ink = pulsed(accent, palette::COPIED_TEXT);
+            let shade = |percent| palette::blend(head[0], ink, percent);
+            draw_clock(
+                dc,
+                &title,
+                clock,
+                inset + title.ink_width(dc, state.label(locale)) + px(CLOCK_GAP),
+                (edge, edge + strip),
+                dpi,
+                [
+                    ink,
+                    shade(if *lit { 100 } else { 25 }),
+                    shade(if contrast { 100 } else { 60 }),
+                ],
+            );
+        }
 
         // The window text keeps the startup title for accessibility.
         let body = if state == BarState::StartupTip {
@@ -928,46 +1097,75 @@ pub(super) fn draw_pill(hwnd: HWND, dc: HDC) {
             } else {
                 &upright
             };
-            font.draw(dc, row, inset, top, top + line, ink);
+            font.draw_flush(dc, row, inset, top, top + line, ink);
         }
 
-        let cell = RECT {
-            left: edge,
-            top: foot_top,
-            right: edge + mic_cell(dpi),
-            bottom: height - edge,
-        };
-        fill(
-            dc,
-            RECT {
-                left: cell.right,
-                right: cell.right + edge,
-                ..cell
-            },
-            colors.line,
-        );
-        Glyph::Microphone.draw(
-            dc,
-            cell.left + px(6 + ICON_SHIFT),
-            cell.top + (strip - px(16)) / 2,
-            dpi,
-            if state.recording() {
-                accent
-            } else {
-                colors.muted
-            },
-        );
         draw_ruler(hwnd, dc);
     }
 }
 
-/// Where the state label starts, after its dot.
-const LABEL_LEFT: i32 = CELL_PADDING + 1 + 8 + 7;
+fn button_font(dpi: i32) -> BarFont {
+    BarFont::new(dpi, LABEL_SIZE, Style::Regular)
+}
 
-/// Width of the state label with the space on both sides.
-pub(super) fn state_cell_width(dc: HDC, state: BarState, locale: Locale, dpi: i32) -> i32 {
-    scale_preview(LABEL_LEFT + CELL_PADDING + 1, dpi)
-        + BarFont::new(dpi, LABEL_SIZE, Style::Bold).width(dc, state.label(locale))
+fn title_font(dpi: i32) -> BarFont {
+    BarFont::new(dpi, LABEL_SIZE, Style::Bold)
+}
+
+fn clock_width(dc: HDC, font: &BarFont, clock: &str, dpi: i32) -> i32 {
+    let digits = font.clock_width(dc, clock);
+    digits + 2 * scale_preview(BRACKET, dpi)
+}
+
+/// The recording time in thin brackets. It stands on the title's baseline, and
+/// the brackets reach equally far above and below the digits.
+fn draw_clock(
+    dc: HDC,
+    font: &BarFont,
+    clock: &str,
+    left: i32,
+    (top, bottom): (i32, i32),
+    dpi: i32,
+    [ink, colon, bracket]: [COLORREF; 3],
+) {
+    let px = |value| scale_preview(value, dpi);
+    let foot = top + font.baseline(dc, bottom - top);
+    // Capitals and digits of the bar's font are 0.69 of its size.
+    let height = (LABEL_SIZE * 69 * dpi / 96 + 500) / 1000;
+    let inner = left + px(BRACKET);
+    font.draw_clock(dc, clock, inner, (top, bottom), [ink, colon]);
+    let right = left + clock_width(dc, font, clock, dpi);
+    let (above, below) = (foot - height - px(3), foot + px(3));
+    for (bar, arm) in [(left, left), (right - px(1), right - px(3))] {
+        for (x, y, width, height) in [
+            (bar, above, px(1), below - above),
+            (arm, above, px(3), px(1)),
+            (arm, below - px(1), px(3), px(1)),
+        ] {
+            let place = RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            };
+            fill(dc, place, bracket);
+        }
+    }
+}
+
+/// Width of the state label and the clock, with the space on both sides.
+pub(super) fn state_cell_width(
+    dc: HDC,
+    state: BarState,
+    locale: Locale,
+    dpi: i32,
+    clock: Option<&str>,
+) -> i32 {
+    let font = title_font(dpi);
+    let clock = clock.map_or(0, |clock| {
+        scale_preview(CLOCK_GAP, dpi) + clock_width(dc, &font, clock, dpi)
+    });
+    2 * scale_preview(CELL_PADDING, dpi) + font.ink_width(dc, state.label(locale)) + clock
 }
 
 pub(super) fn welcome_prefix(locale: Locale) -> &'static str {
@@ -1124,29 +1322,38 @@ fn button_items(badge: PreviewBadge, title: &str) -> Vec<ButtonItem<'_>> {
     items
 }
 
+/// A key's box is as wide as its letters need, and never narrower than tall.
+pub(super) const KEY_HEIGHT: i32 = 19;
+pub(super) const KEY_GAP: i32 = 4;
+
+pub(super) fn key_width(dc: HDC, font: &BarFont, text: &str, dpi: i32) -> i32 {
+    let px = |value| scale_preview(value, dpi);
+    (font.ink_width(dc, text) + 2 * px(6)).max(px(KEY_HEIGHT))
+}
+
+/// Widths and gaps are those of what is visible, not of the letters' and icons'
+/// own boxes, so that every space on the bar is what it looks like.
 fn button_item_width(dc: HDC, font: &BarFont, item: ButtonItem<'_>, dpi: i32) -> i32 {
     match item {
-        ButtonItem::Glyph(_) => scale_preview(14, dpi),
-        ButtonItem::Label(text) => font.width(dc, text),
-        ButtonItem::Key(text) => font.width(dc, text) + 2 * scale_preview(6, dpi),
+        ButtonItem::Glyph(glyph) => scale_preview(glyph.span().1, dpi),
+        ButtonItem::Label(text) => font.ink_width(dc, text),
+        ButtonItem::Key(text) => key_width(dc, font, text, dpi),
     }
 }
 
 fn button_item_gap(previous: ButtonItem<'_>, item: ButtonItem<'_>, dpi: i32) -> i32 {
-    scale_preview(
-        if matches!((previous, item), (ButtonItem::Key(_), ButtonItem::Key(_))) {
-            3
-        } else {
-            6
-        },
-        dpi,
-    )
+    let gap = if matches!((previous, item), (ButtonItem::Key(_), ButtonItem::Key(_))) {
+        KEY_GAP
+    } else {
+        9
+    };
+    scale_preview(gap, dpi)
 }
 
 /// The button's width with its padding and the line on its left. Restore also
 /// has a line on its right.
 pub(super) fn measure_button(dc: HDC, badge: PreviewBadge, title: &str, dpi: i32) -> i32 {
-    let font = BarFont::new(dpi, LABEL_SIZE, Style::Regular);
+    let font = button_font(dpi);
     let items = button_items(badge, title);
     let widths: i32 = items
         .iter()
@@ -1247,7 +1454,7 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
         let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
         let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) as usize;
         let title = String::from_utf16_lossy(&title[..length]);
-        let font = BarFont::new(dpi, LABEL_SIZE, Style::Regular);
+        let font = button_font(dpi);
         let mut left = edge + px(CELL_PADDING);
         let mut previous_item = None;
         for item in button_items(badge, &title) {
@@ -1257,16 +1464,17 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
             let width = button_item_width(dc, &font, item, dpi);
             match item {
                 ButtonItem::Glyph(glyph) => {
+                    let left = left - px(glyph.span().0);
                     glyph.draw(dc, left, (area.bottom - px(14)) / 2, dpi, ink);
                 }
-                ButtonItem::Label(text) => font.draw(dc, text, left, 0, area.bottom, ink),
+                ButtonItem::Label(text) => font.draw_flush(dc, text, left, 0, area.bottom, ink),
                 ButtonItem::Key(text) => {
-                    let top = (area.bottom - px(19)) / 2;
+                    let top = (area.bottom - px(KEY_HEIGHT)) / 2;
                     let cap = RECT {
                         left,
                         top,
                         right: left + width,
-                        bottom: top + px(19),
+                        bottom: top + px(KEY_HEIGHT),
                     };
                     let inner = RECT {
                         left: cap.left + edge,
@@ -1281,8 +1489,8 @@ pub(super) fn draw_preview_shortcut(hwnd: HWND, dc: HDC) {
                     };
                     fill(dc, cap, line);
                     fill(dc, inner, background[0]);
-                    // The same vertical box as the label, so both share one baseline.
-                    font.draw(dc, text, left + px(6), 0, area.bottom, colors.muted);
+                    let text_left = left + (width - font.ink_width(dc, text)) / 2;
+                    font.draw_flush(dc, text, text_left, 0, area.bottom, colors.muted);
                 }
             }
             left += width;
@@ -1416,18 +1624,35 @@ mod tests {
                     ] {
                         assert_eq!(GetPixel(dc, x, y), color, "({x}, {y})");
                     }
-                    // The microphone sits just right of the middle.
-                    let ink: Vec<_> = (edge..edge + mic_cell(dpi))
-                        .filter(|&x| {
-                            (foot + edge..height - edge)
-                                .any(|y| GetPixel(dc, x, y) != GetPixel(dc, edge, y))
-                        })
-                        .collect();
-                    assert_eq!(
-                        ink[0] - edge,
-                        edge + mic_cell(dpi) - 1 - ink[ink.len() - 1] + 2 * px(ICON_SHIFT),
-                        "{dpi} dpi"
-                    );
+                    // The light is dimmed until there is a recording.
+                    let light = |state| {
+                        set_bar_style(pill, state, Locale::English, false, 0);
+                        set_ruler(
+                            pill,
+                            Ruler {
+                                right: width - edge,
+                                ..Default::default()
+                            },
+                        );
+                        SendMessageW(pill, WM_PRINTCLIENT, dc as WPARAM, 0);
+                        let area = ruler_bounds(pill);
+                        GetPixel(dc, area.left + px(9), area.top + px(9))
+                    };
+                    assert_ne!(light(BarState::Transcribing), light(BarState::Listening));
+                    // The state, the text and the light start on one edge.
+                    let start = |top: i32, bottom: i32| {
+                        (px(10)..px(40))
+                            .find(|&x| (top..bottom).any(|y| GetPixel(dc, x, y) != colors.ground))
+                    };
+                    let left = edge + px(PREVIEW_SIDE_PADDING);
+                    let body = head + edge + px(9);
+                    assert_eq!(start(edge + px(8), edge + px(24)), Some(left), "{dpi} dpi");
+                    assert_eq!(start(foot + px(8), foot + px(24)), Some(left), "{dpi} dpi");
+                    let text = start(body, body + px(22)).unwrap();
+                    assert!((text - left).abs() <= 1, "{dpi} dpi: {text}");
+                    if !high_contrast() {
+                        assert_eq!(light(BarState::Listening), palette::RED);
+                    }
                     for row in 0..rows {
                         let top = head + edge + px(9) + row * px(22);
                         let ink = |x: i32| {

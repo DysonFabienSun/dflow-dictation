@@ -156,6 +156,8 @@ cargo build --release --locked --bins
 
 DFlow 的灵感来自 [KotDath/dsh-voice](https://github.com/KotDath/dsh-voice)。该项目展示了如何通过 Codex 登录使用 ChatGPT 听写。
 
+托盘应用的西文字体为 [Saira](https://github.com/Omnibus-Type/Saira)，采用 [SIL 开源字体许可证](assets/fonts/OFL.txt)。
+
 ## 友情链接
 
 - [LINUX DO](https://linux.do)：新的理想型社区

@@ -18,9 +18,6 @@ pub(super) const FIELD: COLORREF = rgb(0x202225);
 pub(super) const CHECK_LINE: COLORREF = rgb(0x757B84);
 pub(super) const DISABLED: COLORREF = rgb(0x7C8189);
 pub(super) const SAVE_HOVER: COLORREF = rgb(0xEDEEF0);
-pub(super) const TITLE: COLORREF = rgb(0x7D3A36);
-pub(super) const TITLE_LINE: COLORREF = rgb(0x955049);
-pub(super) const TITLE_TEXT: COLORREF = rgb(0xEADFDD);
 /// The section icons in Settings.
 pub(super) const ICON: COLORREF = rgb(0xD9786C);
 pub(super) const BUTTON: COLORREF = rgb(0x35373B);

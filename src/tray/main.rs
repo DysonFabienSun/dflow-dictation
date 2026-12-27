@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod dialog_ui;
 #[cfg(windows)]
+mod light;
+#[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
 mod paint;

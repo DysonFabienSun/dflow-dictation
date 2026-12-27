@@ -23,6 +23,8 @@ const HISTORY: Duration = Duration::from_secs(5);
 pub(super) struct LevelHistory {
     samples: VecDeque<(Instant, f32)>,
     outline: Outline,
+    /// When the first and the latest level came in.
+    span: Option<(Instant, Instant)>,
 }
 
 /// The loudness of a whole dictation, in at most `LIMIT` steps however long it
@@ -109,6 +111,7 @@ impl LevelHistory {
         let mix = 1.0 - (-elapsed / tau).exp();
         let level = current + (level - current) * mix;
         self.outline.push(level);
+        self.span = Some((self.span.map_or(time, |(first, _)| first), time));
         self.samples.push_back((time, level));
         while self
             .samples
@@ -117,6 +120,11 @@ impl LevelHistory {
         {
             self.samples.pop_front();
         }
+    }
+
+    /// How long the recording has run. It stays when the recording stops.
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.span.map(|(first, last)| last - first)
     }
 
     fn average(&self, now: Instant) -> f32 {
@@ -136,7 +144,7 @@ impl LevelHistory {
         area / interval.as_secs_f32()
     }
 
-    fn at(&self, time: Instant) -> f32 {
+    pub(super) fn at(&self, time: Instant) -> f32 {
         let after = self.samples.partition_point(|(stamp, _)| *stamp <= time);
         let Some((earlier, low)) = after.checked_sub(1).and_then(|i| self.samples.get(i)) else {
             return 0.0;
@@ -193,6 +201,91 @@ impl Sweep {
     }
 }
 
+/// A dot on its way from the red light to its place in the display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Particle {
+    /// Its top left corner from that of the light's area, in 96-dpi pixels.
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) light: f32,
+}
+
+/// Rows of dots in the bar's display.
+pub(super) const ROWS: i32 = 5;
+/// Where the display starts, from the left of the light's area.
+pub(super) const DISPLAY_LEFT: i32 = 24;
+/// The most columns a particle flies past before it lands.
+const FLIGHT: i64 = 13;
+
+/// A number from 0 to 1 that is always the same for the same dot.
+fn chance(column: i64, row: i32, salt: f64) -> f32 {
+    let wave = ((column as f64 * 3.7 + f64::from(row) * 23.1 + salt) * 127.1).sin() * 43758.5;
+    (wave - wave.floor()) as f32
+}
+
+/// How many columns into the display this dot lands.
+fn landing(column: i64, row: i32) -> i64 {
+    3 + (chance(column, row, 0.0) * (FLIGHT - 2) as f32) as i64
+}
+
+/// The dots in flight, and the display's columns while they fly. The newest
+/// sound is at the light and moves right. Every dot leaves the light when its
+/// sound is heard, and shows in the display from the column where it lands.
+pub(super) fn emit(level: &LevelHistory, now: Instant, marks: &mut [Mark]) -> Vec<Particle> {
+    let Some((first, _)) = level.span else {
+        return Vec::new();
+    };
+    let time = now.saturating_duration_since(first).as_secs_f64() / MARK_AGE.as_secs_f64();
+    let newest = time.floor() as i64;
+    for (index, mark) in marks.iter_mut().enumerate().take(FLIGHT as usize + 1) {
+        for row in 0..ROWS {
+            if (index as i64) < landing(newest - index as i64, row) {
+                mark.hidden |= 1 << row;
+            }
+        }
+    }
+    let mut flying = Vec::new();
+    for column in (newest - FLIGHT).max(0)..=newest {
+        let age = (time - column as f64) as f32;
+        let loud = level.at(first + MARK_AGE.mul_f64(column as f64));
+        for row in 0..ROWS {
+            let light = (1.0 + (ROWS - 1) as f32 * loud - row as f32).clamp(0.0, 1.0);
+            let part = age / landing(column, row) as f32;
+            if part >= 1.0 || light <= 0.05 {
+                continue;
+            }
+            let from = (11.0, 5.0 + 7.0 * chance(column, row, 1.3));
+            let to = (
+                (DISPLAY_LEFT + landing(column, row) as i32 * DOT_PITCH) as f32,
+                ((ROWS - 1 - row) * DOT_PITCH) as f32,
+            );
+            let settle = part * part * (3.0 - 2.0 * part);
+            let stray = (chance(column, row, 2.9) - 0.5)
+                * 16.0
+                * (0.12 + loud).min(1.0)
+                * (std::f32::consts::PI * part).sin();
+            let glint = part.max(chance(column, row, 5.7));
+            flying.push(Particle {
+                x: from.0 + (to.0 - from.0) * part,
+                y: (from.1 + (to.1 - from.1) * settle + stray).clamp(0.0, 16.0),
+                light: light * (0.62 + 0.38 * glint),
+            });
+        }
+    }
+    flying
+}
+
+/// The recording time, such as 0:07, 12:30 or 1:02:03.
+pub(super) fn clock(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
 /// Eases the marks from one kind of animation into the next.
 #[derive(Default)]
 pub(super) struct Transition {
@@ -241,13 +334,21 @@ impl BarState {
     /// States with the same number move the marks in the same way.
     fn animation(self) -> u8 {
         match self {
-            Self::ListeningEarly | Self::Listening | Self::Restored | Self::Reconnecting => 0,
+            _ if self.hears() => 0,
             _ if self.sweeps() => 1,
             Self::Holding => 2,
             Self::Copied | Self::Error | Self::DictationFailed | Self::StartupTip => 3,
             Self::CopyFailed => 4,
             _ => 5,
         }
+    }
+
+    /// Whether the marks show the voice as it comes in.
+    pub(super) fn hears(self) -> bool {
+        matches!(
+            self,
+            Self::ListeningEarly | Self::Listening | Self::Restored | Self::Reconnecting
+        )
     }
 
     /// Whether DFlow is working on something with no known end.
@@ -262,10 +363,12 @@ pub(super) struct Mark {
     /// From 0, unlit, to 1.
     pub(super) light: f32,
     pub(super) restored: bool,
+    /// Bit `n` hides row `n`, whose dot has not landed yet.
+    pub(super) hidden: u8,
 }
 
 impl Mark {
-    /// Draws the mark as a column of `rows` dots up from `bottom`. A dot the
+    /// Draws the mark as a column of dots up from `bottom`. A dot the
     /// level only partly reaches is partly lit, which keeps the motion smooth.
     pub(super) fn draw(
         &self,
@@ -273,14 +376,17 @@ impl Mark {
         left: i32,
         bottom: i32,
         dpi: i32,
-        rows: i32,
         [unlit, color]: [COLORREF; 2],
     ) {
         let size = scale_preview(2, dpi);
-        let reach = 1.0 + (self.height - BASE) / LEVEL * (rows - 1) as f32;
-        for row in 0..rows {
+        let reach = 1.0 + (self.height - BASE) / LEVEL * (ROWS - 1) as f32;
+        for row in 0..ROWS {
             let foot = bottom - row * scale_preview(DOT_PITCH, dpi);
-            let light = self.light * (reach - row as f32).clamp(0.0, 1.0);
+            let light = if self.hidden & (1 << row) == 0 {
+                self.light * (reach - row as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let dot = RECT {
                 left,
                 top: foot - size,
@@ -354,6 +460,7 @@ pub(super) fn marks(
                 height: BASE + added,
                 light,
                 restored: earlier,
+                hidden: 0,
             }
         })
         .collect()
@@ -488,6 +595,35 @@ mod tests {
     }
 
     #[test]
+    fn every_dot_is_either_in_flight_or_in_the_display() {
+        let start = Instant::now();
+        let mut level = LevelHistory::default();
+        for index in 0..100 {
+            level.push(start + Duration::from_millis(index * 30), 0.3);
+        }
+        let now = start + Duration::from_millis(99 * 30);
+        let mut row = marks(COUNT, BarState::Listening, &level, now, false, 0.0, false);
+        row.reverse();
+        let flying = emit(&level, now, &mut row);
+        let hidden: u32 = row.iter().map(|mark| mark.hidden.count_ones()).sum();
+        assert_eq!(flying.len() as u32, hidden);
+        assert!(row[FLIGHT as usize..].iter().all(|mark| mark.hidden == 0));
+        for dot in flying {
+            let last = (DISPLAY_LEFT + FLIGHT as i32 * DOT_PITCH) as f32;
+            assert!((11.0..=last).contains(&dot.x) && (0.0..=16.0).contains(&dot.y));
+        }
+        assert!(emit(&LevelHistory::default(), now, &mut row).is_empty());
+        assert_eq!(level.elapsed(), Some(Duration::from_millis(2970)));
+    }
+
+    #[test]
+    fn the_clock_grows_with_the_recording() {
+        for (seconds, text) in [(7, "0:07"), (754, "12:34"), (3723, "1:02:03")] {
+            assert_eq!(clock(Duration::from_secs(seconds)), text);
+        }
+    }
+
+    #[test]
     fn progress_and_restore_use_the_correct_marks() {
         let level = LevelHistory::default();
         let now = Instant::now();
@@ -532,7 +668,8 @@ mod tests {
             Mark {
                 height: 14.0,
                 light: 1.0,
-                restored: false
+                restored: false,
+                hidden: 0,
             };
             60
         ];

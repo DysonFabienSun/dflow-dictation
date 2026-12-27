@@ -3,10 +3,14 @@
 //! accessibility behaviour.
 
 use crate::{
-    overlay::{Colors, ICON_SHIFT, fill, high_contrast, paint_preview_window, rim, scale_preview},
-    paint::{BarFont, Glyph, Style, disc, is_ideographic},
+    light,
+    overlay::{
+        Colors, Display, ICON_SHIFT, KEY_GAP, KEY_HEIGHT, LABEL_SIZE, draw_leader, fill,
+        high_contrast, key_width, paint_preview_window, rim, scale_preview,
+    },
+    paint::{BarFont, Glyph, Style, is_ideographic},
     palette,
-    ruler::{DOT_PITCH, Mark},
+    ruler::{DISPLAY_LEFT, DOT_PITCH, Mark, Particle},
     tray::wide,
 };
 use dflow::hotkey::Hotkey;
@@ -34,8 +38,8 @@ const TITLE_HEIGHT: i32 = 32;
 const SECTION_HEIGHT: i32 = 29;
 const FOOTER_HEIGHT: i32 = 31;
 /// Text sizes in tenths of a pixel at 96 dpi.
-const TEXT: i32 = 130;
-const NOTE: i32 = 120;
+const TEXT: i32 = LABEL_SIZE;
+const NOTE: i32 = 115;
 const FRAME_ID: usize = 7;
 const COMBO_ID: usize = 8;
 const BUTTON_ID: usize = 9;
@@ -302,14 +306,15 @@ impl Layout {
     pub(super) fn voice(&mut self) {
         let (left, right) = (self.fields(), self.right());
         let top = self.y + self.px(if self.compact { 2 } else { 4 });
-        let bottom = top + self.px(10);
+        let bottom = top + self.px(light::TALL);
         self.marks = Some(Area {
-            left,
+            // The light starts on the fields' edge, and its glow before it.
+            left: left - self.px(light::GLOW),
             top,
             right,
             bottom,
         });
-        self.y = bottom - self.px(if self.compact { 1 } else { 2 });
+        self.y = bottom - self.px(if self.compact { 2 } else { 0 });
     }
 
     /// The bottom strip, with buttons at its left and right ends.
@@ -347,6 +352,16 @@ pub(super) enum Column {
 /// What a dialog adds to the frame: where its controls go.
 pub(super) type Arrange = fn(HWND, &mut Layout);
 
+/// What the voice display shows.
+#[derive(Default, PartialEq)]
+pub(super) struct Voice {
+    pub(super) marks: Vec<Mark>,
+    pub(super) particles: Vec<Particle>,
+    pub(super) glow: f32,
+    /// Whether the microphone is on.
+    pub(super) lit: bool,
+}
+
 struct Frame {
     arrange: Arrange,
     flags: u32,
@@ -355,7 +370,7 @@ struct Frame {
     items: Vec<Item>,
     lines: Vec<Area>,
     marks_area: Option<Area>,
-    marks: Vec<Mark>,
+    voice: Voice,
     font: HFONT,
     note_font: HFONT,
 }
@@ -450,7 +465,7 @@ pub(super) fn attach(hwnd: HWND, arrange: Arrange) {
         items: Vec::new(),
         lines: Vec::new(),
         marks_area: None,
-        marks: Vec::new(),
+        voice: Voice::default(),
         font: null_mut(),
         note_font: null_mut(),
     });
@@ -548,7 +563,8 @@ pub(super) fn show(hwnd: HWND) {
     }
 }
 
-/// Windows' own text drawing, for the edits.
+/// Windows' own text drawing, for the edits. It finds a good Chinese face only
+/// beside its own Segoe UI.
 fn edit_font(dpi: i32, size: i32) -> HFONT {
     let mut font = LOGFONTW {
         lfHeight: -((size * dpi + 480) / 960),
@@ -749,14 +765,33 @@ fn control_area(item: &Item, dpi: i32) -> Area {
     }
 }
 
-/// Updates the voice marks, and redraws only them.
-pub(super) fn set_marks(hwnd: HWND, marks: Vec<Mark>) {
+/// Updates the voice display, and redraws only it.
+pub(super) fn set_voice(hwnd: HWND, voice: Voice) {
     if let Some(frame) = frame(hwnd)
-        && frame.marks != marks
+        && frame.voice != voice
         && let Some(area) = frame.marks_area
     {
-        frame.marks = marks;
+        // The title's light follows the microphone too.
+        let title = frame.voice.lit != voice.lit;
+        frame.voice = voice;
         unsafe { InvalidateRect(hwnd, &area.rect(), 0) };
+        if title {
+            let strip = title_light(frame.dpi);
+            unsafe { InvalidateRect(hwnd, &strip, 0) };
+        }
+    }
+}
+
+/// The light in the title strip, with room for its glow.
+fn title_light(dpi: i32) -> RECT {
+    let px = |value| scale_preview(value, dpi);
+    let top = px(1) + (px(TITLE_HEIGHT) - px(light::TALL)) / 2;
+    let left = px(1) + px(MARGIN) - px(light::GLOW);
+    RECT {
+        left,
+        top,
+        right: left + px(light::TALL),
+        bottom: top + px(light::TALL),
     }
 }
 
@@ -764,8 +799,9 @@ pub(super) fn mark_count(hwnd: HWND) -> usize {
     frame(hwnd)
         .and_then(|frame| {
             let area = frame.marks_area?;
-            let step = scale_preview(DOT_PITCH, frame.dpi);
-            Some(((area.right - area.left - scale_preview(2, frame.dpi)) / step + 1) as usize)
+            let px = |value| scale_preview(value, frame.dpi);
+            let span = area.right - area.left - px(DISPLAY_LEFT) - px(2);
+            Some((span / px(DOT_PITCH) + 1) as usize)
         })
         .unwrap_or(0)
 }
@@ -824,14 +860,29 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
     };
     let (ground, ink) = title_colors(contrast);
     fill(dc, title, ground);
-    BarFont::new(dpi, NOTE, Style::Bold).draw(
-        dc,
-        &window_text(hwnd),
-        edge + px(MARGIN),
-        title.top,
-        title.bottom,
-        ink,
+    let font = BarFont::new(dpi, TEXT, Style::Bold);
+    let name = window_text(hwnd);
+    let mut left = edge + px(MARGIN);
+    let light = title_light(dpi);
+    Display {
+        marks: &[],
+        particles: &[],
+        glow: 0.0,
+        lit: frame.voice.lit,
+    }
+    .draw(dc, light, dpi, contrast, light_color(contrast));
+    left += px(light::TALL - 2 * light::GLOW) + px(9);
+    let free = (
+        left + font.ink_width(dc, &name) + px(9),
+        title.right - px(46),
     );
+    let faint = if contrast {
+        colors.line
+    } else {
+        palette::BUTTON_LINE
+    };
+    draw_leader(dc, dpi, title.top, free, [faint, ground]);
+    font.draw_flush(dc, &name, left, title.top, title.bottom, ink);
     for line in &frame.lines {
         fill(dc, line.rect(), colors.line);
     }
@@ -844,16 +895,23 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
             outline(dc, item.area.rect(), edge, line);
         }
     }
-    if let Some(marks) = frame.marks_area {
-        for (index, mark) in frame.marks.iter().enumerate() {
-            let color = if contrast {
-                unsafe { GetSysColor(COLOR_HIGHLIGHT) }
-            } else {
-                palette::RED
-            };
-            let left = marks.left + index as i32 * px(DOT_PITCH);
-            mark.draw(dc, left, marks.bottom, dpi, 3, [colors.unlit, color]);
+    if let Some(area) = frame.marks_area {
+        let voice = &frame.voice;
+        Display {
+            marks: &voice.marks,
+            particles: &voice.particles,
+            glow: voice.glow,
+            lit: voice.lit,
         }
+        .draw(dc, area.rect(), dpi, contrast, light_color(contrast));
+    }
+}
+
+fn light_color(contrast: bool) -> COLORREF {
+    if contrast {
+        unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+    } else {
+        palette::RED
     }
 }
 
@@ -866,7 +924,7 @@ fn title_colors(contrast: bool) -> (COLORREF, COLORREF) {
             )
         }
     } else {
-        (palette::TITLE, palette::TITLE_TEXT)
+        (palette::GROUND, palette::TEXT)
     }
 }
 
@@ -925,7 +983,7 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
             let ink = if contrast { colors.text } else { palette::ICON };
             let left = (cell - size) / 2 + px(ICON_SHIFT);
             glyph.draw(dc, left, (area.bottom - size) / 2, dpi, ink);
-            BarFont::new(dpi, TEXT, Style::Bold).draw(
+            BarFont::new(dpi, TEXT, Style::Bold).draw_flush(
                 dc,
                 &content,
                 cell + px(1) + px(8),
@@ -937,23 +995,24 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
         Role::Status(dot) => {
             fill(dc, area, colors.raised);
             let font = BarFont::new(dpi, NOTE, Style::Regular);
-            let left = area.right - px(MARGIN) - font.width(dc, &content);
+            let left = area.right - px(MARGIN) - font.ink_width(dc, &content);
             let ink = if dot == Dot::Error {
                 error_ink(contrast)
             } else {
                 colors.muted
             };
             if dot == Dot::On {
-                let size = px(7);
+                let size = light::DOT;
                 let color = if contrast { colors.text } else { palette::OK };
-                disc(dc, left - px(13), (area.bottom - size) / 2, size, color);
+                let top = (area.bottom - px(size)) / 2;
+                light::draw_dot(dc, left - px(7 + size), top, dpi, color);
             }
-            font.draw(dc, &content, left, 0, area.bottom, ink);
+            font.draw_flush(dc, &content, left, 0, area.bottom, ink);
         }
         Role::Label => {
             fill(dc, area, colors.ground);
             let font = BarFont::new(dpi, TEXT, Style::Regular);
-            font.draw(dc, &content, 0, 0, area.bottom, colors.text);
+            font.draw_flush(dc, &content, 0, 0, area.bottom, colors.text);
         }
         _ => {
             fill(dc, area, colors.ground);
@@ -966,7 +1025,7 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
             let rows = wrap(&content, |part| font.width(dc, part) <= area.right);
             for (index, row) in rows.iter().enumerate() {
                 let top = index as i32 * px(16);
-                font.draw(dc, row, 0, top, top + px(16), ink);
+                font.draw_flush(dc, row, 0, top, top + px(16), ink);
             }
         }
     }
@@ -1012,8 +1071,8 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         _ => ink,
     };
     let centred = |font: &BarFont, ink| {
-        let left = (area.right - font.width(dc, &content)) / 2;
-        font.draw(dc, &content, left, 0, area.bottom, ink);
+        let left = (area.right - font.ink_width(dc, &content)) / 2;
+        font.draw_flush(dc, &content, left, 0, area.bottom, ink);
     };
     match role {
         Role::Check => {
@@ -1042,7 +1101,7 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
             }
             let font = BarFont::new(dpi, TEXT, Style::Regular);
             let text_ink = if state.disabled { ink } else { colors.text };
-            font.draw(dc, &content, px(22), 0, area.bottom, text_ink);
+            font.draw_flush(dc, &content, px(22), 0, area.bottom, text_ink);
             if state.focused {
                 let width = px(22) + font.width(dc, &content) + px(3);
                 outline(
@@ -1060,15 +1119,11 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         Role::Close => {
             let (ground, title_ink) = title_colors(contrast);
             let ground = match (active, contrast) {
-                (true, false) => palette::TITLE_LINE,
+                (true, false) => palette::HOVER,
                 _ => ground,
             };
             fill(dc, area, ground);
-            let line = if contrast {
-                title_ink
-            } else {
-                palette::TITLE_LINE
-            };
+            let line = if contrast { title_ink } else { colors.line };
             fill(
                 dc,
                 RECT {
@@ -1179,15 +1234,15 @@ fn draw_shortcut(dc: HDC, area: RECT, content: &str, dpi: i32, state: &ButtonSta
         return;
     }
     fill(dc, area, colors.ground);
-    let font = BarFont::new(dpi, NOTE, Style::Regular);
+    let font = BarFont::new(dpi, TEXT, Style::Regular);
     let mut left = 0;
     for key in content.split('+') {
-        let top = (area.bottom - px(19)) / 2;
+        let top = (area.bottom - px(KEY_HEIGHT)) / 2;
         let cap = RECT {
             left,
             top,
-            right: left + font.width(dc, key) + 2 * px(6),
-            bottom: top + px(19),
+            right: left + key_width(dc, &font, key, dpi),
+            bottom: top + px(KEY_HEIGHT),
         };
         let ground = if state.hot && !contrast {
             palette::HOVER
@@ -1203,14 +1258,15 @@ fn draw_shortcut(dc: HDC, area: RECT, content: &str, dpi: i32, state: &ButtonSta
             palette::BUTTON_LINE
         };
         outline(dc, cap, edge, line);
-        font.draw(dc, key, left + px(6), 0, area.bottom, colors.muted);
-        left = cap.right + px(3);
+        let text_left = left + (cap.right - left - font.ink_width(dc, key)) / 2;
+        font.draw_flush(dc, key, text_left, 0, area.bottom, colors.muted);
+        left = cap.right + px(KEY_GAP);
     }
     if state.focused {
         let ring = RECT {
             left: 0,
             top: area.bottom - edge,
-            right: left - px(3),
+            right: left - px(KEY_GAP),
             bottom: area.bottom,
         };
         fill(dc, ring, colors.text);

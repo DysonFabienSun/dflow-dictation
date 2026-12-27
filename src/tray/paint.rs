@@ -116,6 +116,36 @@ fn create_font(height: i32, style: Style, face: &str) -> HFONT {
     unsafe { CreateFontIndirectW(&font) }
 }
 
+/// DFlow's own Latin face, or Segoe UI if Windows cannot load it.
+fn bar_face() -> &'static str {
+    static FACE: OnceLock<&str> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let files: [&[u8]; 2] = [
+            include_bytes!("../../assets/fonts/DFlowSaira-Regular.ttf"),
+            include_bytes!("../../assets/fonts/DFlowSaira-Bold.ttf"),
+        ];
+        let loaded = files.iter().all(|file| {
+            let mut count = 0;
+            // Stays loaded for as long as DFlow runs.
+            let font = unsafe {
+                AddFontMemResourceEx(
+                    file.as_ptr().cast(),
+                    file.len() as u32,
+                    null_mut(),
+                    &raw mut count,
+                )
+            };
+            !font.is_null() && count > 0
+        });
+        if loaded { "DFlow Saira" } else { "Segoe UI" }
+    })
+}
+
+/// Whether the bar's Latin face has this character. Segoe UI draws the others.
+fn in_bar_face(character: char) -> bool {
+    matches!(character, ' '..='~' | '\u{A0}'..='\u{FF}' | '–' | '—' | '‘'..='‚' | '“'..='„' | '•' | '…' | '€' | '™')
+}
+
 /// Noto Sans SC, or Microsoft YaHei UI where Windows does not have it.
 fn chinese_face() -> &'static str {
     static FACE: OnceLock<&str> = OnceLock::new();
@@ -183,23 +213,57 @@ pub(super) enum Style {
     Italic,
 }
 
-/// Segoe UI with a Chinese face, at four times the size, on one baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Face {
+    Latin,
+    /// For letters that the Latin face lacks.
+    Fallback,
+    Chinese,
+}
+
+/// A Latin and a Chinese face, at four times the size, on one baseline.
 pub(super) struct BarFont {
     latin: HFONT,
+    /// Null when the Latin face is Segoe UI, which needs no other.
+    fallback: HFONT,
     chinese: HFONT,
     /// Enlarged widths of characters already measured, so wrapping a long
     /// transcript stays fast.
-    widths: RefCell<HashMap<(bool, char), i32>>,
+    widths: RefCell<HashMap<(Face, char), i32>>,
 }
 
 impl BarFont {
     /// `size` is in tenths of a pixel at 96 dpi.
     pub(super) fn new(dpi: i32, size: i32, style: Style) -> Self {
+        let face = bar_face();
         let height = (size * SCALE * dpi + 480) / 960;
         Self {
-            latin: create_font(height, style, "Segoe UI"),
+            latin: create_font(height, style, face),
+            fallback: if face == "Segoe UI" {
+                null_mut()
+            } else {
+                create_font(height, style, "Segoe UI")
+            },
             chinese: create_font(height, style, chinese_face()),
             widths: RefCell::default(),
+        }
+    }
+
+    fn face(&self, chinese: bool, character: char) -> Face {
+        if chinese {
+            Face::Chinese
+        } else if self.fallback.is_null() || in_bar_face(character) {
+            Face::Latin
+        } else {
+            Face::Fallback
+        }
+    }
+
+    fn handle(&self, face: Face) -> HFONT {
+        match face {
+            Face::Latin => self.latin,
+            Face::Fallback => self.fallback,
+            Face::Chinese => self.chinese,
         }
     }
 
@@ -210,12 +274,21 @@ impl BarFont {
         unsafe {
             let previous = SelectObject(dc, self.latin);
             for (chinese, run) in runs(text) {
-                SelectObject(dc, if chinese { self.chinese } else { self.latin });
-                let units: Vec<u16> = run.encode_utf16().collect();
-                each(&units, left);
-                let mut size = SIZE::default();
-                GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
-                left += size.cx;
+                let mut rest = run;
+                while let Some(first) = rest.chars().next() {
+                    let face = self.face(chinese, first);
+                    let end = rest
+                        .find(|character| self.face(chinese, character) != face)
+                        .unwrap_or(rest.len());
+                    let (part, after) = rest.split_at(end);
+                    rest = after;
+                    SelectObject(dc, self.handle(face));
+                    let units: Vec<u16> = part.encode_utf16().collect();
+                    each(&units, left);
+                    let mut size = SIZE::default();
+                    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+                    left += size.cx;
+                }
             }
             SelectObject(dc, previous);
         }
@@ -229,10 +302,10 @@ impl BarFont {
             let mut widths = self.widths.borrow_mut();
             runs(text)
                 .into_iter()
-                .flat_map(|(chinese, run)| run.chars().map(move |c| (chinese, c)))
+                .flat_map(|(chinese, run)| run.chars().map(move |c| (self.face(chinese, c), c)))
                 .map(|key| {
                     *widths.entry(key).or_insert_with(|| {
-                        let font = if key.0 { self.chinese } else { self.latin };
+                        let font = self.handle(key.0);
                         let mut units = [0; 2];
                         let units = key.1.encode_utf16(&mut units);
                         let mut size = SIZE::default();
@@ -256,6 +329,111 @@ impl BarFont {
         (total + SCALE - 1) / SCALE
     }
 
+    /// The empty space on the left of the first letter and on the right of the
+    /// last, in the enlarged units.
+    fn bearings(&self, dc: HDC, text: &str) -> (i32, i32) {
+        let widths = |found: Option<(bool, char)>| {
+            let mut widths = ABC::default();
+            if let Some((chinese, letter)) = found.filter(|(_, c)| u32::from(*c) <= 0xffff) {
+                unsafe {
+                    let face = self.handle(self.face(chinese, letter));
+                    let previous = SelectObject(dc, face);
+                    GetCharABCWidthsW(dc, u32::from(letter), u32::from(letter), &mut widths);
+                    SelectObject(dc, previous);
+                }
+            }
+            widths
+        };
+        let runs = runs(text);
+        let first = runs
+            .first()
+            .and_then(|(c, run)| Some((*c, run.chars().next()?)));
+        let last = runs
+            .last()
+            .and_then(|(c, run)| Some((*c, run.chars().next_back()?)));
+        (widths(first).abcA, widths(last).abcC)
+    }
+
+    /// The width of what is visible, which `draw_flush` starts exactly at `left`.
+    pub(super) fn ink_width(&self, dc: HDC, text: &str) -> i32 {
+        let (before, after) = self.bearings(dc, text);
+        (self.lay_out(dc, text, |_, _| {}) - before - after + SCALE / 2) / SCALE
+    }
+
+    /// How far below the top of a row of this height its letters stand.
+    pub(super) fn baseline(&self, dc: HDC, height: i32) -> i32 {
+        let mut metrics = TEXTMETRICW::default();
+        unsafe {
+            let previous = SelectObject(dc, self.latin);
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, previous);
+        }
+        (height - metrics.tmHeight / SCALE) / 2 + (metrics.tmAscent + SCALE / 2) / SCALE
+    }
+
+    /// The left edge and the width of every character of a clock, in the
+    /// enlarged units. All digits are as wide as the widest, so that nothing
+    /// moves as the time runs.
+    fn clock_cells(&self, dc: HDC, text: &str) -> (Vec<(i32, i32)>, i32) {
+        let wide = |text: &str| self.lay_out(dc, text, |_, _| {});
+        let digit = (0..10).map(|n| wide(&n.to_string())).max().unwrap_or(0);
+        let colon = wide(":") + digit / 8;
+        let mut left = 0;
+        let cells = text
+            .chars()
+            .map(|character| {
+                let cell = if character == ':' { colon } else { digit };
+                let inset = (cell - wide(character.encode_utf8(&mut [0; 4]))) / 2;
+                left += cell;
+                (left - cell + inset, cell)
+            })
+            .collect();
+        (cells, left)
+    }
+
+    pub(super) fn clock_width(&self, dc: HDC, text: &str) -> i32 {
+        (self.clock_cells(dc, text).1 + SCALE - 1) / SCALE
+    }
+
+    /// Draws a time with digits of one width.
+    pub(super) fn draw_clock(
+        &self,
+        dc: HDC,
+        text: &str,
+        left: i32,
+        (top, bottom): (i32, i32),
+        [ink, colon]: [COLORREF; 2],
+    ) {
+        let (cells, _) = self.clock_cells(dc, text);
+        for (character, (at, _)) in text.chars().zip(cells) {
+            let ink = if character == ':' { colon } else { ink };
+            let mut buffer = [0; 4];
+            let place = (left + at / SCALE, -(at % SCALE));
+            self.draw_shifted(
+                dc,
+                character.encode_utf8(&mut buffer),
+                place,
+                top,
+                bottom,
+                ink,
+            );
+        }
+    }
+
+    /// Like `draw`, with the first letter's own edge exactly at `left`.
+    pub(super) fn draw_flush(
+        &self,
+        dc: HDC,
+        text: &str,
+        left: i32,
+        top: i32,
+        bottom: i32,
+        ink: COLORREF,
+    ) {
+        let (before, _) = self.bearings(dc, text);
+        self.draw_shifted(dc, text, (left, before), top, bottom, ink);
+    }
+
     /// Draws one line centred between `top` and `bottom` by the Latin font's
     /// height, so every script keeps the same baseline.
     pub(super) fn draw(
@@ -267,14 +445,20 @@ impl BarFont {
         bottom: i32,
         ink: COLORREF,
     ) {
-        let mut metrics = TEXTMETRICW::default();
-        unsafe {
-            let previous = SelectObject(dc, self.latin);
-            GetTextMetricsW(dc, &mut metrics);
-            SelectObject(dc, previous);
-        }
-        let above = (bottom - top - metrics.tmHeight / SCALE) / 2;
-        let baseline = above * SCALE + (metrics.tmAscent + SCALE / 2) / SCALE * SCALE;
+        self.draw_shifted(dc, text, (left, 0), top, bottom, ink);
+    }
+
+    /// `shift` moves the text left, in the enlarged units.
+    fn draw_shifted(
+        &self,
+        dc: HDC,
+        text: &str,
+        (left, shift): (i32, i32),
+        top: i32,
+        bottom: i32,
+        ink: COLORREF,
+    ) {
+        let baseline = self.baseline(dc, bottom - top) * SCALE;
         // Room for italic letters that lean past their own width.
         let lean = (bottom - top) / 5;
         let area = RECT {
@@ -288,7 +472,7 @@ impl BarFont {
             self.lay_out(memory, text, |units, x| unsafe {
                 TextOutW(
                     memory,
-                    x + lean * SCALE,
+                    x + lean * SCALE - shift,
                     baseline,
                     units.as_ptr(),
                     units.len() as i32,
@@ -302,24 +486,12 @@ impl Drop for BarFont {
     fn drop(&mut self) {
         unsafe {
             DeleteObject(self.latin);
+            if !self.fallback.is_null() {
+                DeleteObject(self.fallback);
+            }
             DeleteObject(self.chinese);
         }
     }
-}
-
-pub(super) fn disc(dc: HDC, left: i32, top: i32, size: i32, ink: COLORREF) {
-    let area = RECT {
-        left,
-        top,
-        right: left + size,
-        bottom: top + size,
-    };
-    smooth(dc, area, 1.0, ink, |memory| unsafe {
-        SelectObject(memory, GetStockObject(WHITE_BRUSH));
-        SelectObject(memory, GetStockObject(NULL_PEN));
-        // Without a pen, GDI leaves out the last row and column.
-        Ellipse(memory, 0, 0, size * SCALE + 1, size * SCALE + 1);
-    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,8 +499,6 @@ pub(super) enum Glyph {
     Copy,
     Restore,
     Close,
-    /// The bar's microphone, 16 px.
-    Microphone,
     /// The 15 px icons of the settings sections.
     Dictation,
     Transcript,
@@ -341,9 +511,17 @@ pub(super) enum Glyph {
 impl Glyph {
     pub(super) fn size(self) -> i32 {
         match self {
-            Self::Microphone => 16,
             Self::Dictation | Self::Transcript | Self::Connection | Self::General => 15,
             _ => 14,
+        }
+    }
+
+    /// Where the lines start in the glyph's box, and how wide they are.
+    pub(super) fn span(self) -> (i32, i32) {
+        match self {
+            Self::Close => (3, 8),
+            Self::Copy | Self::Restore => (2, 10),
+            _ => (0, self.size()),
         }
     }
 
@@ -359,7 +537,6 @@ impl Glyph {
         let at = |value: i32| (value * SCALE * dpi + 480) / 960;
         smooth(dc, area, 1.0, ink, |memory| unsafe {
             let weight = match self {
-                Self::Microphone => 14,
                 Self::Tick | Self::Down => 15,
                 _ => 12,
             };
@@ -400,11 +577,6 @@ impl Glyph {
                 Self::Close => {
                     line(&[(35, 35), (105, 105)]);
                     line(&[(105, 35), (35, 105)]);
-                }
-                Self::Microphone => {
-                    RoundRect(memory, at(55), at(15), at(105), at(95), at(50), at(50));
-                    arc([30, 25, 130, 125], (30, 75), (130, 75));
-                    line(&[(80, 125), (80, 150)]);
                 }
                 Self::Dictation => {
                     RoundRect(memory, at(52), at(14), at(98), at(88), at(46), at(46));
@@ -455,6 +627,7 @@ mod tests {
                 "AVATAR, fi ffl: Let's move it to 3:30…",
                 "周三 3:30 开会，把“v3.0”发给大家。",
                 "naïve Ünïcode · 테스트 🙂",
+                "Dvořák, Łódź, Привет",
             ] {
                 let drawn = font.lay_out(dc, text, |_, _| {});
                 assert_eq!(font.width(dc, text), (drawn + SCALE - 1) / SCALE, "{text}");
