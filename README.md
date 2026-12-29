@@ -47,7 +47,7 @@ Download either or both executables under **Assets** and save them to a writable
 
 The executables are unsigned, so Windows SmartScreen may show “Windows protected your PC.” Compare the file’s SHA-256 hash with the digest on the release page before choosing **More info → Run anyway**.
 
-To update, open DFlow’s **Settings** and select **Check for updates** beside the version under **General**. DFlow uses the proxy shown in Settings if it’s enabled. When a newer version is available, **Get DFlow** opens its GitHub release page. Download the executable files you use, exit the apps, and replace the files in the same folder.
+Open DFlow’s **Settings** to see the installed version at the bottom left. Select **Check for updates** beside it. DFlow uses the proxy shown in Settings if it’s enabled. When a newer version is available, **Get DFlow** opens its GitHub release page. Download the executable files you use, exit the apps, and replace the files in the same folder.
 
 DFlow checks GitHub for the latest release once a day using your saved proxy settings. If a newer version is available, the welcome bar or the bar shown after copying a transcript can display a release link. Click it to open the release page and hide the notice for that version. Clear **Check for updates automatically** in **Settings → General** and save to turn off daily checks and the notice.
 
@@ -77,6 +77,8 @@ DFlow saves completed transcripts as Markdown files in `history/` beside `config
 
 If a dictation ends before it’s complete, start another within an hour and click **Restore previous** in the preview. Its text goes in front of what you say next. When you stop, DFlow transcribes its missing audio and copies everything as one transcript. To retry without adding anything, restore it and stop. This also works after you give up on a slow transcription. DFlow keeps the audio in memory only, so exiting or restarting discards it.
 
+While the tray menu is open, the preview keeps updating and the dictation shortcut still works. You can choose **Cancel recording** from the menu. **Settings**, **Move preview**, and **ChatGPT Voice Dictionary…** are unavailable while DFlow records or finishes transcribing.
+
 Drag the preview to move it, or choose **Move preview** from the tray menu to place it using a sample with a **Reset position** button that restores the default.
 
 Look for the dark-red microphone icon in the Windows notification area. If the preview stops appearing, right-click the icon and choose **Restart DFlow**. Restarting discards any recording in progress.
@@ -97,7 +99,7 @@ Keep both executables in one folder to share consent, microphone, Codex auth, an
 
 Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to change consent or run another test. Both apps read the shared dictation settings before recording. Reopen settings after a change in another app.
 
-Use **Interface language** in either app’s settings to follow the system language or select English or Simplified Chinese. The preference takes effect when you restart an app. In DFlow, select **Restart now** next to the notice to save and restart immediately. The config file accepts `auto`, `en`, and `zh-CN` for `language` under `[ui]`.
+Use **Interface language** in either app’s settings to follow the system language or select English or Simplified Chinese. The preference takes effect when you restart an app. In DFlow, select **Restart now** beside **Cancel** at the bottom of Settings to save and restart immediately. The config file accepts `auto`, `en`, and `zh-CN` for `language` under `[ui]`.
 
 - **`/device`** chooses a microphone. DFlow uses the current Windows default unless you select a specific device.
 - **`/provider`** shows whether DFlow can find your Codex login. Set an auth-file path there if needed. Automatic discovery uses `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, or `%USERPROFILE%\.codex\auth.json` otherwise.
@@ -109,7 +111,9 @@ The push-to-talk threshold defaults to one second. To shorten it, set `hold_dela
 
 ## ChatGPT Voice Dictionary
 
-Open **ChatGPT Voice Dictionary** in the tray app's **Settings** or **Dictation setup** in DFlow Notes to view, add, or remove canonical words and phrases. These edits also affect dictation in ChatGPT. The service supplies the entry count and length limits.
+With cloud dictation enabled, open the tray menu and select **ChatGPT Voice Dictionary…** just below **Move preview**. This uses your saved settings. Opening the dictionary from **Settings** uses the proxy and Codex auth file shown there, even before you save. In DFlow Notes, open it from **Dictation setup**.
+
+You can view, add, or remove words and phrases. Dictionary edits also affect dictation in ChatGPT. Selecting **Cancel** in Settings won’t undo them. The service supplies the entry count and length limits.
 
 ## Tray transcript options
 

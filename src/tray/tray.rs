@@ -7,7 +7,7 @@ use crate::{
 use dflow::{
     audio::{Kept, Session, Unfinished, Update},
     clipboard::{Clipboard, ClipboardFeedback},
-    config::Config,
+    config::{Config, Settings},
     history::{History, Operation},
     hotkey::Hotkey,
     locale::{APP_NAME, Locale},
@@ -22,14 +22,17 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
-    sync::mpsc::TryRecvError,
+    sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateMutexW, GetCurrentThreadId},
+    },
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
@@ -45,6 +48,9 @@ const TRAY: u32 = WM_APP + 1;
 const OPEN_MENU: u32 = WM_APP + 2;
 const RESTORE_ICON: u32 = WM_APP + 3;
 const RESTART_APP: u32 = WM_APP + 6;
+const MENU_CLOSED: u32 = WM_APP + 11;
+const MENU_COMMAND: u32 = WM_APP + 12;
+const RELEASE_MENU: u32 = WM_APP + 13;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const TRANSCRIPTION_STALL: Duration = Duration::from_secs(5);
 const CANCEL_WINDOW: Duration = Duration::from_millis(1250);
@@ -59,6 +65,7 @@ const COPY: u32 = 3;
 const EXIT: u32 = 4;
 const RESTART: u32 = 6;
 const MOVE_PREVIEW: u32 = 7;
+const DICTIONARY: u32 = 8;
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -260,7 +267,51 @@ impl Recording {
     }
 }
 
+/// A modeless popup outlives TrackPopupMenu. Windows identifies both its
+/// dismissal and its command by HMENU when MNS_NOTIFYBYPOS is set.
+struct TrayMenu {
+    handle: HMENU,
+    recording: Option<u64>,
+    obsolete: bool,
+    closed: bool,
+    reopen: bool,
+}
+
+impl Drop for TrayMenu {
+    fn drop(&mut self) {
+        unsafe { DestroyMenu(self.handle) };
+    }
+}
+
+// A modeless popup inherits the hidden owner's non-topmost band. Raise
+// just this popup above the recording bar, leaving other dialogs alone.
+unsafe extern "system" fn raise_popup(hwnd: HWND, handle: LPARAM) -> i32 {
+    let mut info = MENUBARINFO {
+        cbSize: size_of::<MENUBARINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMenuBarInfo(hwnd, OBJID_CLIENT, 0, &mut info) } != 0
+        && info.hMenu == handle as HMENU
+    {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            );
+        }
+        return 0;
+    }
+    1
+}
+
 struct App {
+    menu: Option<TrayMenu>,
+    dictionary: Option<mpsc::Receiver<Result<Settings, String>>>,
     locale: Locale,
     hwnd: HWND,
     pill: HWND,
@@ -484,6 +535,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         ),
         update_hover: UpdateHover::default(),
         copies_pending: VecDeque::new(),
+        menu: None,
+        dictionary: None,
         timer: false,
         foreground: null_mut(),
         icon: NOTIFYICONDATAW {
@@ -516,7 +569,12 @@ pub fn run(mut config: Config) -> Result<(), String> {
             .into());
     }
     if config.settings.cloud_dictation.is_none() {
-        match settings::ask_consent(hwnd, config.settings.proxy.clone(), locale) {
+        match settings::ask_consent(
+            hwnd,
+            config.settings.proxy.clone(),
+            locale,
+            crate::dialog_ui::Theme::Graphite,
+        ) {
             Ok(Some((enabled, proxy))) => {
                 let mut choice = config.settings.clone();
                 choice.cloud_dictation = Some(enabled);
@@ -589,8 +647,12 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 }
                 PREVIEW_UPDATE if msg.lParam as HWND == app.pill => app.activate_update(),
                 WM_TIMER if msg.wParam == TIMER => app.tick(),
-                id @ (OPEN_MENU | RESTART_APP) => {
-                    if id == RESTART_APP || app.menu() {
+                OPEN_MENU => app.open_menu(),
+                MENU_CLOSED => app.menu_closed(msg.wParam as HMENU),
+                RELEASE_MENU => app.release_menu(msg.wParam as HMENU),
+                id @ (WM_MENUCOMMAND | MENU_COMMAND | RESTART_APP) => {
+                    if id == RESTART_APP || app.menu_command(msg.lParam as HMENU, msg.wParam as u32)
+                    {
                         let error = match std::env::current_exe() {
                             Ok(exe) => {
                                 let binding = app.binding.take();
@@ -625,6 +687,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
                     }
                 }
                 RESTORE_ICON => {
+                    app.dismiss_menu();
                     app.add_icon();
                 }
                 _ => unsafe {
@@ -649,6 +712,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 PostQuitMessage(0);
             }
+            0
+        }
+        WM_UNINITMENUPOPUP => {
+            unsafe { PostMessageW(hwnd, MENU_CLOSED, wp, 0) };
+            0
+        }
+        WM_MENUCOMMAND => {
+            // Sent directly instead of posted to the outer loop.
+            unsafe { PostMessageW(hwnd, MENU_COMMAND, wp, lp) };
             0
         }
         TRAY => {
@@ -821,6 +893,7 @@ impl App {
             {
                 self.previous = None;
             }
+            self.dictionary = None;
             self.recording_id += 1;
             self.level_history = LevelHistory::default();
             self.recording = Some(Recording::new(
@@ -1096,6 +1169,7 @@ impl App {
             self.update_ruler(content, now);
         }
         self.keep_overlay_on_top();
+        self.poll_dictionary();
     }
 
     /// Other topmost windows (the taskbar, the Alt+Tab switcher, an always-on-top
@@ -1103,7 +1177,7 @@ impl App {
     /// foreground change rather than every tick so it does not fight the shell.
     fn keep_overlay_on_top(&mut self) {
         let foreground = unsafe { GetForegroundWindow() };
-        if foreground == self.foreground {
+        if self.menu.is_some() || foreground == self.foreground {
             return;
         }
         self.foreground = foreground;
@@ -1413,10 +1487,38 @@ impl App {
         }
     }
 
-    fn menu(&mut self) -> bool {
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
-            return false;
+    fn active_recording(&self) -> Option<u64> {
+        self.recording.as_ref().map(|_| self.recording_id)
+    }
+
+    fn open_menu(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            // Explorer can report a single click twice. Only queue a reopen
+            // when the previous popup has already gone away.
+            menu.reopen |= menu.closed || menu.obsolete;
+            return;
+        }
+        // A fresh tray interaction supersedes a pending dictionary open.
+        self.dictionary = None;
+        let handle = unsafe { CreatePopupMenu() };
+        if handle.is_null() {
+            return;
+        }
+        let menu = TrayMenu {
+            handle,
+            recording: self.active_recording(),
+            obsolete: false,
+            closed: false,
+            reopen: false,
+        };
+        let info = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_STYLE,
+            dwStyle: MNS_MODELESS | MNS_NOTIFYBYPOS,
+            ..Default::default()
+        };
+        if unsafe { SetMenuInfo(handle, &info) } == 0 {
+            return;
         }
         for (id, label, enabled) in [
             (
@@ -1440,6 +1542,11 @@ impl App {
                 self.locale.text("Move preview", "移动预览条"),
                 self.recording.is_none(),
             ),
+            (
+                DICTIONARY,
+                settings::dictionary_label(self.locale),
+                self.recording.is_none(),
+            ),
             (0, "", false),
             (
                 RESTART,
@@ -1448,38 +1555,95 @@ impl App {
             ),
             (EXIT, self.locale.text("Exit", "退出"), true),
         ] {
-            unsafe {
+            let added = unsafe {
                 if id == 0 {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(handle, MF_SEPARATOR, 0, null())
                 } else {
                     AppendMenuW(
-                        menu,
+                        handle,
                         MF_STRING | if enabled { 0 } else { MF_GRAYED },
                         id as usize,
                         wide(label).as_ptr(),
-                    );
+                    )
                 }
+            };
+            if added == 0 {
+                return;
             }
         }
         let mut cursor = POINT::default();
-        let command = unsafe {
+        unsafe {
             GetCursorPos(&mut cursor);
             SetForegroundWindow(self.hwnd);
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            if TrackPopupMenu(
+                handle,
+                TPM_RIGHTBUTTON,
                 cursor.x,
                 cursor.y,
                 0,
                 self.hwnd,
                 null(),
-            );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            command as u32
-        };
+            ) != 0
+            {
+                self.menu = Some(menu);
+                EnumThreadWindows(GetCurrentThreadId(), Some(raise_popup), handle as LPARAM);
+            }
+        }
+    }
+
+    fn dismiss_menu(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            if !menu.closed && !menu.obsolete {
+                unsafe { EndMenu() };
+            }
+            menu.obsolete = true;
+        }
+    }
+
+    fn menu_closed(&mut self, handle: HMENU) {
+        if let Some(menu) = &mut self.menu
+            && menu.handle == handle
+            && !menu.closed
+        {
+            menu.closed = true;
+            // WM_UNINITMENUPOPUP is sent before Windows posts WM_MENUCOMMAND.
+            // Give the command one queue turn to consume the handle. Escape
+            // and outside clicks have no command, so release it then.
+            if unsafe { PostMessageW(self.hwnd, RELEASE_MENU, handle as WPARAM, 0) } == 0 {
+                self.release_menu(handle);
+            }
+        }
+    }
+
+    fn release_menu(&mut self, handle: HMENU) {
+        if let Some(menu) = self
+            .menu
+            .take_if(|menu| menu.handle == handle && menu.closed)
+        {
+            let reopen = menu.reopen;
+            drop(menu);
+            if reopen {
+                self.open_menu();
+            }
+        }
+    }
+
+    fn menu_command(&mut self, handle: HMENU, index: u32) -> bool {
+        let Some(menu) = &self.menu else { return false };
+        if menu.handle != handle
+            || !menu.closed
+            || menu.obsolete
+            || menu.recording != self.active_recording()
+            || unsafe { GetMenuState(handle, index, MF_BYPOSITION) }
+                & (MF_GRAYED | MF_DISABLED | MF_SEPARATOR)
+                != 0
+        {
+            return false;
+        }
+        let command = unsafe { GetMenuItemID(handle, index as i32) };
+        self.menu.take();
         match command {
-            SETTINGS => {
+            SETTINGS | DICTIONARY if self.recording.is_none() => {
                 if self.move_preview
                     || !self.preview_shortcut.is_null()
                         && unsafe {
@@ -1489,6 +1653,16 @@ impl App {
                         }
                 {
                     self.hide();
+                }
+                if command == DICTIONARY {
+                    let (send, receive) = mpsc::channel();
+                    self.dictionary = Some(receive);
+                    let path = self.path.clone();
+                    let locale = self.locale;
+                    std::thread::spawn(move || {
+                        let _ = send.send(settings::saved_dictionary_settings(path, locale));
+                    });
+                    return false;
                 }
                 let restart = settings::open(
                     self.hwnd,
@@ -1513,8 +1687,8 @@ impl App {
                 }
             }
             MOVE_PREVIEW if self.recording.is_none() => self.show_move_preview(),
-            CANCEL => self.cancel_recording("tray menu"),
-            COPY => self.copy_last_transcript(CopyOrigin::Manual),
+            CANCEL if self.recording.is_some() => self.cancel_recording("tray menu"),
+            COPY if self.copies_pending.is_empty() => self.copy_last_transcript(CopyOrigin::Manual),
             RESTART => return true,
             EXIT => unsafe {
                 PostQuitMessage(0);
@@ -1522,6 +1696,31 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    fn poll_dictionary(&mut self) {
+        let Some(pending) = &self.dictionary else {
+            return;
+        };
+        let result = match pending.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(self
+                .locale
+                .text(
+                    "Could not read settings. Try opening the Voice Dictionary again.",
+                    "无法读取设置，请重新打开听写词典",
+                )
+                .into()),
+            Ok(result) => result,
+        };
+        self.dictionary = None;
+        if self.recording.is_none()
+            && let Err(error) = result.and_then(|settings| {
+                settings::open_dictionary(self.hwnd, self.path.clone(), settings, self.locale)
+            })
+        {
+            self.error_notice(&error);
+        }
     }
 
     fn copy_last_transcript(&mut self, origin: CopyOrigin) {
@@ -1535,7 +1734,15 @@ impl App {
     }
 
     fn sync_timer(&mut self) {
-        let needed = self.recording.is_some()
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.recording != self.active_recording())
+        {
+            self.dismiss_menu();
+        }
+        let needed = self.dictionary.is_some()
+            || self.recording.is_some()
             || self.move_preview
             || self.status_until.is_some()
             || self.history_pending != 0
@@ -1624,7 +1831,7 @@ impl App {
         let width = (pill.right - pill.left).min(work.right - work.left);
         let height = pill.bottom - pill.top;
         let (left, top) = place_bar(work, width, height, Some(anchor), dpi as i32);
-        place_preview_window(self.pill, left, top, width, height);
+        place_preview_window(self.pill, left, top, width, height, self.menu.is_none());
         for (hwnd, bounds) in shortcuts.into_iter().zip(buttons) {
             if let Some(bounds) = bounds {
                 place_preview_window(
@@ -1633,6 +1840,7 @@ impl App {
                     bounds.top + top - pill.top,
                     bounds.right - bounds.left,
                     bounds.bottom - bounds.top,
+                    self.menu.is_none(),
                 );
             }
         }
@@ -1776,7 +1984,7 @@ impl App {
         if set_preview_text(self.pill, &wide(text)) {
             unsafe { InvalidateRect(self.pill, null(), 0) };
         }
-        place_preview_window(self.pill, left, top, width, height);
+        place_preview_window(self.pill, left, top, width, height, self.menu.is_none());
         let bar = RECT {
             left,
             top,
@@ -1872,7 +2080,7 @@ impl App {
             }
             let label_changed = set_preview_text(hwnd, &label);
             if !visible || GetCapture() != hwnd {
-                place_preview_window(hwnd, left, top, width, height);
+                place_preview_window(hwnd, left, top, width, height, self.menu.is_none());
             }
             if badge_changed || label_changed {
                 InvalidateRect(hwnd, null(), 0);
@@ -1975,6 +2183,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.dismiss_menu();
         self.recording.take();
         unsafe {
             if let Some(binding) = self.binding {
@@ -2150,6 +2359,8 @@ mod tests {
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
+                menu: None,
+                dictionary: None,
                 timer: false,
                 foreground: null_mut(),
                 update_hover: UpdateHover::default(),
@@ -2440,10 +2651,50 @@ mod tests {
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
+            menu: None,
+            dictionary: None,
             timer: false,
             foreground: null_mut(),
             update_hover: UpdateHover::default(),
         }
+    }
+
+    #[test]
+    fn tray_commands_are_bound_to_one_popup_and_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let mut app = preview_test_app(directory.path(), clipboard);
+        let handle = unsafe { CreatePopupMenu() };
+        assert!(!handle.is_null());
+        for id in [CANCEL, COPY, SETTINGS, MOVE_PREVIEW, DICTIONARY] {
+            assert_ne!(
+                unsafe { AppendMenuW(handle, MF_STRING, id as usize, wide("row").as_ptr()) },
+                0
+            );
+        }
+        app.menu = Some(TrayMenu {
+            handle,
+            recording: Some(1),
+            obsolete: false,
+            closed: true,
+            reopen: false,
+        });
+        let (session, _updates) = Session::test_channel();
+        app.recording = Some(Recording::new(session, Instant::now()));
+        app.recording_id = 2;
+        for index in 0..5 {
+            assert!(!app.menu_command(handle, index));
+        }
+        assert!(app.recording.is_some() && app.menu.is_some() && !app.move_preview);
+        assert!(writes.try_recv().is_err());
+        app.menu.as_mut().unwrap().recording = Some(2);
+        app.copies_pending.push_back(CopyOrigin::Manual);
+        assert!(!app.menu_command(handle, 1));
+        assert!(writes.try_recv().is_err());
+        assert_eq!(app.copies_pending.len(), 1);
+        assert_eq!(unsafe { IsMenu(handle) }, 0);
+        assert!(!app.menu_command(handle, 0));
+        assert!(app.recording.is_some());
     }
 
     #[test]
@@ -2672,6 +2923,52 @@ mod tests {
             );
             assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
         }
+    }
+
+    #[test]
+    fn returning_stall_shortcut_keeps_the_preview_below_the_menu() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
+        let (session, updates) = Session::test_channel();
+        let last = Instant::now() - TRANSCRIPTION_STALL;
+        app.recording = Some(Recording {
+            phase: Phase::Transcribing(last),
+            ..Recording::new(session, last)
+        });
+        app.recording_status();
+
+        // A hidden topmost window marks the popup's place without tracking
+        // a real menu or taking foreground focus from the desktop.
+        let popup = create_preview_test_owner();
+        assert!(!popup.is_null());
+        raise_topmost(popup);
+        app.menu = Some(TrayMenu {
+            handle: unsafe { CreatePopupMenu() },
+            recording: app.active_recording(),
+            obsolete: false,
+            closed: false,
+            reopen: false,
+        });
+        let below_popup = |hwnd| unsafe {
+            let mut above = GetWindow(hwnd, GW_HWNDPREV);
+            while !above.is_null() && above != popup {
+                above = GetWindow(above, GW_HWNDPREV);
+            }
+            above == popup
+        };
+        app.tick();
+        assert_ne!(unsafe { IsWindowVisible(app.preview_shortcut) }, 0);
+        assert!(
+            [app.pill, app.preview_shortcut, app.copy_shortcut]
+                .into_iter()
+                .all(below_popup)
+        );
+        updates.send(Update::Transcript("Resumed".into())).unwrap();
+        app.tick();
+        assert_eq!(unsafe { IsWindowVisible(app.preview_shortcut) }, 0);
+        assert!(below_popup(app.pill) && below_popup(app.copy_shortcut));
+        app.menu.take();
+        unsafe { DestroyWindow(popup) };
     }
 
     #[test]
@@ -2927,6 +3224,8 @@ mod tests {
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
+            menu: None,
+            dictionary: None,
             timer: false,
             foreground: null_mut(),
             update_hover: UpdateHover::default(),
@@ -3223,6 +3522,8 @@ mod tests {
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
+                menu: None,
+                dictionary: None,
                 timer: false,
                 foreground: null_mut(),
                 update_hover: UpdateHover::default(),

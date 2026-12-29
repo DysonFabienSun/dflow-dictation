@@ -625,7 +625,14 @@ pub(super) fn set_preview_text(hwnd: HWND, text: &[u16]) -> bool {
     }
 }
 
-pub(super) fn place_preview_window(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) {
+pub(super) fn place_preview_window(
+    hwnd: HWND,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    raise_on_show: bool,
+) {
     unsafe {
         let mut current = RECT::default();
         let hidden = IsWindowVisible(hwnd) == 0;
@@ -634,7 +641,13 @@ pub(super) fn place_preview_window(hwnd: HWND, left: i32, top: i32, width: i32, 
             || (current.left, current.top, current.right, current.bottom)
                 != (left, top, left + width, top + height)
         {
-            // Raise to the top of the topmost band whenever the window appears.
+            // Showing a shortcut at HWND_TOPMOST can also raise its owner.
+            // Preserve the whole preview's position below an open tray menu.
+            let order = if hidden && raise_on_show {
+                0
+            } else {
+                SWP_NOZORDER
+            };
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -642,7 +655,7 @@ pub(super) fn place_preview_window(hwnd: HWND, left: i32, top: i32, width: i32, 
                 top,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | if hidden { 0 } else { SWP_NOZORDER },
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | order,
             );
             InvalidateRect(hwnd, null(), 0);
         }
@@ -969,7 +982,7 @@ fn draw_ruler(hwnd: HWND, dc: HDC) {
         glow: ruler.glow,
         lit: state.recording(),
     }
-    .draw(dc, area, dpi, contrast, accent(state, contrast));
+    .draw(dc, area, dpi, contrast, accent(state, contrast), &colors);
 }
 
 /// The light, the dots in flight and the voice marks, in the bar and in Settings.
@@ -983,9 +996,16 @@ pub(super) struct Display<'a> {
 
 impl Display<'_> {
     /// `area` starts at the light's glow and ends level with the lowest dots.
-    pub(super) fn draw(&self, dc: HDC, area: RECT, dpi: i32, contrast: bool, color: COLORREF) {
+    pub(super) fn draw(
+        &self,
+        dc: HDC,
+        area: RECT,
+        dpi: i32,
+        contrast: bool,
+        color: COLORREF,
+        colors: &Colors,
+    ) {
         let px = |value| scale_preview(value, dpi);
-        let colors = Colors::current(contrast);
         for (index, mark) in self.marks.iter().enumerate() {
             let left = area.left + px(DISPLAY_LEFT) + index as i32 * px(DOT_PITCH);
             let color = if mark.restored && !contrast {

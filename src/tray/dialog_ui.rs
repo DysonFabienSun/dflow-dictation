@@ -9,7 +9,7 @@ use crate::{
         high_contrast, key_width, paint_preview_window, rim, scale_preview,
     },
     paint::{BarFont, Glyph, Style, is_ideographic},
-    palette,
+    palette::{self, warm},
     ruler::{DISPLAY_LEFT, DOT_PITCH, Mark, Particle},
     tray::wide,
 };
@@ -48,6 +48,7 @@ const BUTTON_ID: usize = 9;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Label,
+    Version,
     /// Small wrapped text.
     Note,
     Error,
@@ -57,6 +58,7 @@ pub(super) enum Role {
     Button,
     /// Fills its part of the footer.
     Footer,
+    UpdateAction,
     Save,
     Shortcut,
     Check,
@@ -227,8 +229,8 @@ impl Layout {
         self.y += height;
     }
 
-    /// A checkbox in the label column, with an edit beside it.
-    pub(super) fn checked_field(&mut self, check: i32, edit: i32) {
+    /// A checkbox in the label column, with an edit or another checkbox beside it.
+    pub(super) fn checked_field(&mut self, check: i32, field: i32, role: Role) {
         let height = self.row();
         self.put(
             check,
@@ -237,7 +239,7 @@ impl Layout {
             self.fields() - self.px(8),
             height,
         );
-        self.field(edit, Role::Edit);
+        self.field(field, role);
     }
 
     /// Two buttons that fill the field column, the first as wide as its text
@@ -251,22 +253,6 @@ impl Layout {
         };
         self.put(first, Role::Button, left, left + width, height);
         self.put(second, Role::Button, left + width + gap, right, height);
-        self.y += height;
-    }
-
-    pub(super) fn button_and_check(&mut self, button: i32, check: i32) {
-        let right = self.right();
-        let height = self.row();
-        let check_width = self.width(&text(self.hwnd, check), TEXT, Style::Regular) + self.px(26);
-        let check_left = right - check_width;
-        self.put(
-            button,
-            Role::Button,
-            self.fields(),
-            check_left - self.px(12),
-            height,
-        );
-        self.put(check, Role::Check, check_left, right, height);
         self.y += height;
     }
 
@@ -332,23 +318,39 @@ impl Layout {
         self.y = bottom - self.px(if self.compact { 2 } else { 0 });
     }
 
+    fn footer_button_width(&self, id: i32) -> i32 {
+        let width = self.width(&text(self.hwnd, id), NOTE, Style::Regular);
+        (width + self.px(28)).max(self.px(74))
+    }
+
     /// The bottom strip, with buttons at its left and right ends.
     pub(super) fn footer(&mut self, left: &[i32], right: &[(i32, Role)]) {
         self.line();
-        let (edge, height) = (self.px(1), self.px(FOOTER_HEIGHT));
-        let button = |layout: &Self, id| {
-            let width = layout.width(&text(layout.hwnd, id), NOTE, Style::Regular);
-            (width + layout.px(28)).max(layout.px(74))
-        };
-        let mut x = edge;
+        let mut x = self.px(1);
         for &id in left {
-            let width = button(self, id);
-            self.put(id, Role::Footer, x, x + width, height);
+            let width = self.footer_button_width(id);
+            self.put(id, Role::Footer, x, x + width, self.px(FOOTER_HEIGHT));
             x += width;
         }
-        let mut x = self.px(WIDTH) - edge;
+        self.end_footer(right);
+    }
+
+    pub(super) fn version_footer(&mut self, version: i32, update: i32, right: &[(i32, Role)]) {
+        self.line();
+        let height = self.px(FOOTER_HEIGHT);
+        let width = self.width(&text(self.hwnd, version), NOTE, Style::Bold);
+        let x = self.left() + width + self.px(MARGIN);
+        self.put(version, Role::Version, self.left(), x, height);
+        let width = self.width(&text(self.hwnd, update), NOTE, Style::Regular) + self.px(34);
+        self.put(update, Role::UpdateAction, x, x + width, height);
+        self.end_footer(right);
+    }
+
+    fn end_footer(&mut self, right: &[(i32, Role)]) {
+        let height = self.px(FOOTER_HEIGHT);
+        let mut x = self.px(WIDTH) - self.px(1);
         for &(id, role) in right.iter().rev() {
-            let width = button(self, id);
+            let width = self.footer_button_width(id);
             self.put(id, role, x - width, x, height);
             x -= width;
         }
@@ -376,7 +378,31 @@ pub(super) struct Voice {
     pub(super) lit: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Theme {
+    Graphite,
+    Warm,
+}
+
+impl Theme {
+    fn colors(self, contrast: bool) -> Colors {
+        if self == Self::Warm && !contrast {
+            Colors {
+                ground: warm::PANEL,
+                raised: warm::RAISED,
+                line: warm::LINE,
+                text: warm::TEXT,
+                muted: warm::MUTED,
+                unlit: warm::LINE,
+            }
+        } else {
+            Colors::current(contrast)
+        }
+    }
+}
+
 struct Frame {
+    theme: Theme,
     arrange: Arrange,
     flags: u32,
     dpi: i32,
@@ -470,8 +496,9 @@ const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
 /// Gives a dialog the ruled look. Call it first in `WM_INITDIALOG`, then set
 /// the texts and call `show`.
-pub(super) fn attach(hwnd: HWND, arrange: Arrange) {
+pub(super) fn attach(hwnd: HWND, arrange: Arrange, theme: Theme) {
     let frame = Box::new(Frame {
+        theme,
         arrange,
         flags: 0,
         dpi: 0,
@@ -861,18 +888,24 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
     let dpi = frame.dpi;
     let px = |value| scale_preview(value, dpi);
     let contrast = high_contrast();
-    let colors = Colors::current(contrast);
+    let warm = frame.theme == Theme::Warm && !contrast;
+    let colors = frame.theme.colors(contrast);
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
     let edge = px(1);
-    rim(dc, area, edge, contrast);
+    if warm {
+        fill(dc, area, colors.ground);
+        outline(dc, area, edge, warm::RIM);
+    } else {
+        rim(dc, area, edge, contrast);
+    }
     let title = RECT {
         left: edge,
         top: edge,
         right: area.right - edge,
         bottom: edge + px(TITLE_HEIGHT),
     };
-    let (ground, ink) = title_colors(contrast);
+    let (ground, ink) = title_colors(contrast, warm);
     fill(dc, title, ground);
     let font = BarFont::new(dpi, TEXT, Style::Bold);
     let name = window_text(hwnd);
@@ -884,7 +917,18 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
         glow: 0.0,
         lit: frame.voice.lit,
     }
-    .draw(dc, light, dpi, contrast, light_color(contrast));
+    .draw(
+        dc,
+        light,
+        dpi,
+        contrast,
+        if warm {
+            warm::LAMP
+        } else {
+            light_color(contrast)
+        },
+        &colors,
+    );
     left += px(light::TALL - 2 * light::GLOW) + px(9);
     let free = (
         left + font.ink_width(dc, &name) + px(9),
@@ -892,6 +936,8 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
     );
     let faint = if contrast {
         colors.line
+    } else if warm {
+        warm::LEADER
     } else {
         palette::BUTTON_LINE
     };
@@ -917,7 +963,14 @@ fn draw_frame(hwnd: HWND, dc: HDC) {
             glow: voice.glow,
             lit: voice.lit,
         }
-        .draw(dc, area.rect(), dpi, contrast, light_color(contrast));
+        .draw(
+            dc,
+            area.rect(),
+            dpi,
+            contrast,
+            light_color(contrast),
+            &colors,
+        );
     }
 }
 
@@ -929,7 +982,7 @@ fn light_color(contrast: bool) -> COLORREF {
     }
 }
 
-fn title_colors(contrast: bool) -> (COLORREF, COLORREF) {
+fn title_colors(contrast: bool, warm: bool) -> (COLORREF, COLORREF) {
     if contrast {
         unsafe {
             (
@@ -937,6 +990,8 @@ fn title_colors(contrast: bool) -> (COLORREF, COLORREF) {
                 GetSysColor(COLOR_HIGHLIGHTTEXT),
             )
         }
+    } else if warm {
+        (warm::TITLE, warm::TITLE_INK)
     } else {
         (palette::GROUND, palette::TEXT)
     }
@@ -973,10 +1028,10 @@ fn section_cell(glyph: Glyph, dpi: i32) -> i32 {
 }
 
 /// Labels, notes and section strips.
-fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
+fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32, theme: Theme) {
     let px = |value| scale_preview(value, dpi);
     let contrast = high_contrast();
-    let colors = Colors::current(contrast);
+    let colors = theme.colors(contrast);
     let mut area = RECT::default();
     unsafe { GetClientRect(control, &mut area) };
     let content = window_text(control);
@@ -1023,6 +1078,22 @@ fn draw_static(control: HWND, dc: HDC, role: Role, dpi: i32) {
             }
             font.draw_flush(dc, &content, left, 0, area.bottom, ink);
         }
+        Role::Version => {
+            fill(dc, area, colors.ground);
+            // Keep one accessible static label, with two type weights.
+            let (label, value) = content.split_once(' ').unwrap_or(("", &content));
+            let font = BarFont::new(dpi, NOTE, Style::Regular);
+            font.draw_flush(dc, label, 0, 0, area.bottom, colors.muted);
+            let x = font.ink_width(dc, label) + px(6);
+            BarFont::new(dpi, NOTE, Style::Bold).draw_flush(
+                dc,
+                value,
+                x,
+                0,
+                area.bottom,
+                colors.text,
+            );
+        }
         Role::Label => {
             fill(dc, area, colors.ground);
             let font = BarFont::new(dpi, TEXT, Style::Regular);
@@ -1052,10 +1123,16 @@ struct ButtonState {
     focused: bool,
 }
 
-fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState) {
+fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, theme: Theme, state: ButtonState) {
     let px = |value| scale_preview(value, dpi);
     let contrast = high_contrast();
-    let colors = Colors::current(contrast);
+    let warm = theme == Theme::Warm && !contrast;
+    let colors = theme.colors(contrast);
+    let hover = if warm {
+        warm::BUTTON_LINE
+    } else {
+        palette::HOVER
+    };
     let edge = px(1);
     let mut area = RECT::default();
     unsafe { GetClientRect(control, &mut area) };
@@ -1072,8 +1149,9 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
         (false, _) => (
             match (state.pressed, state.hot) {
                 (true, _) => palette::FIELD,
-                (_, true) => palette::HOVER,
+                (_, true) => hover,
                 _ if matches!(role, Role::Footer | Role::Save) => colors.ground,
+                _ if warm => warm::BUTTON,
                 _ => palette::BUTTON,
             },
             colors.text,
@@ -1081,12 +1159,15 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
     };
     let ink = match (state.disabled, contrast) {
         (true, true) => unsafe { GetSysColor(COLOR_GRAYTEXT) },
+        (true, false) if warm => palette::blend(colors.ground, colors.text, 50),
         (true, false) => palette::DISABLED,
         _ => ink,
     };
     let centred = |font: &BarFont, ink| {
-        let left = (area.right - font.ink_width(dc, &content)) / 2;
+        let width = font.ink_width(dc, &content);
+        let left = (area.right - width) / 2;
         font.draw_flush(dc, &content, left, 0, area.bottom, ink);
+        (left, left + width)
     };
     match role {
         Role::Check => {
@@ -1104,7 +1185,7 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
                 _ if state.disabled => (field_ground(contrast), colors.line),
                 (true, _) => (colors.text, colors.text),
                 (false, true) => (field_ground(true), colors.line),
-                (false, false) if active => (palette::HOVER, palette::MUTED),
+                (false, false) if active => (hover, colors.muted),
                 (false, false) => (palette::FIELD, palette::CHECK_LINE),
             };
             fill(dc, square, box_ground);
@@ -1131,13 +1212,19 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
             }
         }
         Role::Close => {
-            let (ground, title_ink) = title_colors(contrast);
+            let (ground, title_ink) = title_colors(contrast, warm);
             let ground = match (active, contrast) {
-                (true, false) => palette::HOVER,
+                (true, false) => hover,
                 _ => ground,
             };
             fill(dc, area, ground);
-            let line = if contrast { title_ink } else { colors.line };
+            let line = if contrast {
+                title_ink
+            } else if warm {
+                warm::TITLE_LINE
+            } else {
+                colors.line
+            };
             fill(
                 dc,
                 RECT {
@@ -1154,6 +1241,39 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
                 dpi,
                 title_ink,
             );
+        }
+        Role::UpdateAction => {
+            fill(dc, area, colors.ground);
+            let inset = px(4);
+            let inner = RECT {
+                left: inset,
+                top: inset,
+                right: area.right - inset,
+                bottom: area.bottom - inset,
+            };
+            if active || contrast {
+                fill(dc, inner, raised);
+            }
+            let font = BarFont::new(dpi, NOTE, Style::Regular);
+            let (left, right) = centred(&font, ink);
+            if !state.disabled {
+                let top = font.baseline(dc, area.bottom) + px(4);
+                let underline = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom: top + edge,
+                };
+                let color = if active || contrast {
+                    ink
+                } else {
+                    colors.muted
+                };
+                fill(dc, underline, color);
+            }
+            if state.focused {
+                outline(dc, inner, edge, ink);
+            }
         }
         Role::Footer | Role::Save => {
             let save = role == Role::Save && !contrast && !state.disabled;
@@ -1219,6 +1339,7 @@ fn draw_button(control: HWND, dc: HDC, role: Role, dpi: i32, state: ButtonState)
             let line = match (state.focused, contrast) {
                 (true, _) => colors.text,
                 (_, true) => colors.line,
+                _ if warm => warm::BUTTON_LINE,
                 _ => palette::BUTTON_LINE,
             };
             outline(dc, area, edge, line);
@@ -1288,7 +1409,7 @@ fn draw_shortcut(dc: HDC, area: RECT, content: &str, dpi: i32, state: &ButtonSta
 }
 
 /// A row of a combo box or of the word list.
-fn draw_row(item: &DRAWITEMSTRUCT, dpi: i32) {
+fn draw_row(item: &DRAWITEMSTRUCT, dpi: i32, theme: Theme) {
     let px = |value| scale_preview(value, dpi);
     let contrast = high_contrast();
     let face = item.itemState & ODS_COMBOBOXEDIT != 0;
@@ -1305,6 +1426,7 @@ fn draw_row(item: &DRAWITEMSTRUCT, dpi: i32) {
                 GetSysColor(COLOR_HIGHLIGHTTEXT),
             )
         },
+        (true, false) if theme == Theme::Warm => (warm::BUTTON_LINE, warm::TEXT),
         (true, false) => (palette::HOVER, palette::TEXT),
         _ => (field_ground(contrast), field_ink(contrast)),
     };
@@ -1396,9 +1518,9 @@ fn paint_button(control: HWND, dc: HDC) {
     unsafe {
         let parent = GetParent(control);
         let id = GetDlgCtrlID(control);
-        let Some((role, dpi)) = frame(parent).and_then(|frame| {
+        let Some((role, dpi, theme)) = frame(parent).and_then(|frame| {
             let item = frame.items.iter().find(|item| item.id == id)?;
-            Some((item.role, frame.dpi))
+            Some((item.role, frame.dpi, frame.theme))
         }) else {
             return;
         };
@@ -1409,7 +1531,7 @@ fn paint_button(control: HWND, dc: HDC) {
             disabled: IsWindowEnabled(control) == 0,
             focused: focus_shown(parent, control),
         };
-        draw_button(control, dc, role, dpi, state);
+        draw_button(control, dc, role, dpi, theme, state);
     }
 }
 
@@ -1516,7 +1638,8 @@ unsafe extern "system" fn frame_proc(
                 .find(|item| item.id == id)
                 .map(|item| item.role)
         };
-        let dpi = frame(hwnd).map_or(96, |frame| frame.dpi);
+        let (dpi, theme) =
+            frame(hwnd).map_or((96, Theme::Graphite), |frame| (frame.dpi, frame.theme));
         match msg {
             // The client area covers the whole window. DFlow draws the frame.
             WM_NCCALCSIZE if wp != 0 => return 0,
@@ -1560,7 +1683,7 @@ unsafe extern "system" fn frame_proc(
                 let role = role(lp as HWND);
                 let output = matches!(role, Some(Role::Output | Role::OutputError));
                 let (ground, ink) = if msg == WM_CTLCOLORBTN || output {
-                    let colors = Colors::current(contrast);
+                    let colors = theme.colors(contrast);
                     let ink = if role == Some(Role::OutputError) {
                         error_ink(contrast)
                     } else {
@@ -1580,10 +1703,10 @@ unsafe extern "system" fn frame_proc(
                 let item = &*(lp as *const DRAWITEMSTRUCT);
                 if item.CtlType == ODT_STATIC {
                     if let Some(role) = role(item.hwndItem) {
-                        draw_static(item.hwndItem, item.hDC, role, dpi);
+                        draw_static(item.hwndItem, item.hDC, role, dpi, theme);
                     }
                 } else {
-                    draw_row(item, dpi);
+                    draw_row(item, dpi, theme);
                 }
                 return 1;
             }
@@ -1664,6 +1787,41 @@ pub(super) fn set_text(hwnd: HWND, id: i32, value: &str) {
 }
 
 #[cfg(test)]
+pub(super) fn assert_update_action(control: HWND, dpi: i32, enabled: bool) {
+    let mut area = RECT::default();
+    let font = BarFont::new(dpi, NOTE, Style::Regular);
+    let colors = Colors::current(high_contrast());
+    let (ink, row) = unsafe {
+        assert_ne!(GetClientRect(control, &mut area), 0);
+        assert!(area.right > 0 && area.bottom > 0);
+        let screen = GetDC(control);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, area.right, area.bottom);
+        let previous = SelectObject(dc, bitmap);
+        SendMessageW(control, WM_PRINTCLIENT, dc as WPARAM, 0);
+        let width = font.ink_width(dc, &window_text(control));
+        let left = (area.right - width) / 2;
+        let y = font.baseline(dc, area.bottom) + scale_preview(4, dpi);
+        let row: Vec<_> = (0..area.right).map(|x| GetPixel(dc, x, y)).collect();
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(control, screen);
+        (left..left + width, row)
+    };
+
+    // The rest of the row, including the old divider, stays clear.
+    for (x, color) in (0..area.right).zip(row) {
+        let line = enabled && ink.contains(&x);
+        assert_eq!(
+            color,
+            if line { colors.muted } else { colors.ground },
+            "update action at column {x}, {dpi} dpi"
+        );
+    }
+}
+
+#[cfg(test)]
 pub(super) fn assert_layout(hwnd: HWND) {
     let frame = frame(hwnd).unwrap();
     let px = |value| scale_preview(value, frame.dpi);
@@ -1685,9 +1843,18 @@ pub(super) fn assert_layout(hwnd: HWND) {
         let needed = |size, style| BarFont::new(frame.dpi, size, style).width(dc, &content);
         let fits = match item.role {
             Role::Label => needed(TEXT, Style::Regular) <= room,
+            Role::Version => {
+                let (label, value) = content.split_once(' ').unwrap();
+                BarFont::new(frame.dpi, NOTE, Style::Regular).ink_width(dc, label)
+                    + px(6)
+                    + BarFont::new(frame.dpi, NOTE, Style::Bold).ink_width(dc, value)
+                    <= room
+            }
             Role::Check => needed(TEXT, Style::Regular) + px(22) <= room,
             Role::Button => needed(TEXT, Style::Regular) + px(8) <= room,
-            Role::Footer | Role::Save => needed(NOTE, Style::Bold) + px(8) <= room,
+            Role::UpdateAction | Role::Footer | Role::Save => {
+                needed(NOTE, Style::Bold) + px(8) <= room
+            }
             Role::Section(_) => needed(TEXT, Style::Bold) + px(42) <= room,
             _ => true,
         };

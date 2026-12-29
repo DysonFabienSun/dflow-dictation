@@ -1,5 +1,5 @@
 use super::{
-    dialog_ui::{self, Column, Dot, Layout, Role, Voice, relayout, set_text as set},
+    dialog_ui::{self, Column, Dot, Layout, Role, Theme, Voice, relayout, set_text as set},
     overlay::BarState,
     paint::Glyph,
     ruler::{self, LevelHistory},
@@ -195,7 +195,7 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
         layout.note(LOGIN_STATUS, Role::Error, Column::Fields);
     }
     layout.gap();
-    layout.checked_field(PROXY_ON, PROXY_URL);
+    layout.checked_field(PROXY_ON, PROXY_URL, Role::Edit);
     layout.gap();
     layout.buttons(CHECK_PROXY, CHECK_CHATGPT, true);
     if shown(NETWORK_STATUS) {
@@ -210,17 +210,6 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
     layout.end_section();
 
     layout.section(GENERAL_GROUP, Glyph::General, None);
-    layout.label(VERSION_LABEL);
-    layout.button_and_check(CHECK_UPDATE, AUTO_UPDATE);
-    if shown(UPDATE_STATUS) {
-        let role = if update_failed {
-            Role::Error
-        } else {
-            Role::Note
-        };
-        layout.note(UPDATE_STATUS, role, Column::Fields);
-    }
-    layout.gap();
     layout.labelled(LANGUAGE_LABEL, LANGUAGE, Role::Combo);
     let restart = shown(RESTART_HINT);
     if restart {
@@ -228,14 +217,29 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
         layout.note(RESTART_HINT, Role::Note, Column::Fields);
     }
     layout.gap();
-    layout.checks(&[STARTUP, LAUNCH_PREVIEW, REDUCE_MOTION]);
+    layout.checked_field(STARTUP, LAUNCH_PREVIEW, Role::Check);
+    layout.gap();
+    layout.checked_field(REDUCE_MOTION, AUTO_UPDATE, Role::Check);
+    if shown(UPDATE_STATUS) {
+        layout.space(3);
+        let role = if update_failed {
+            Role::Error
+        } else {
+            Role::Note
+        };
+        layout.note(UPDATE_STATUS, role, Column::Labels);
+    }
     layout.end_section();
     let buttons = [
         (RESTART_NOW, Role::Footer),
         (IDCANCEL, Role::Footer),
         (IDOK, Role::Save),
     ];
-    layout.footer(&[], &buttons[usize::from(!restart)..]);
+    layout.version_footer(
+        VERSION_LABEL,
+        CHECK_UPDATE,
+        &buttons[usize::from(!restart)..],
+    );
 }
 
 /// Shows the settings dialog. Returns true when the user saved and asked to
@@ -312,7 +316,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     state as usize,
                 );
             }
-            dialog_ui::attach(hwnd, arrange_settings);
+            dialog_ui::attach(hwnd, arrange_settings, Theme::Graphite);
             let state = unsafe { &mut *state };
             state.populate(hwnd);
             dialog_ui::show(hwnd);
@@ -389,7 +393,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             Ok(Some((false, None)))
                         } else {
                             let proxy = read_proxy(hwnd, locale).unwrap_or(proxy);
-                            ask_consent(hwnd, proxy, locale)
+                            ask_consent(hwnd, proxy, locale, Theme::Warm)
                                 .map(|result| result.map(|(enabled, proxy)| (enabled, Some(proxy))))
                         };
                         choice.and_then(|choice| {
@@ -494,10 +498,7 @@ impl Dialog {
                 locale.text("Voice dictionary", "听写词典"),
             ),
             (dialog_ui::CLOSE, locale.text("Close", "关闭")),
-            (
-                DICTIONARY,
-                locale.text("ChatGPT Voice Dictionary…", "ChatGPT 听写词典…"),
-            ),
+            (DICTIONARY, dictionary_label(locale)),
             (IDOK, locale.text("Save", "保存")),
             (IDCANCEL, locale.text("Cancel", "取消")),
         ] {
@@ -1065,6 +1066,7 @@ impl Dialog {
 }
 
 struct ConsentDialog {
+    theme: Theme,
     locale: Locale,
     proxy: ProxySettings,
     network: NetworkCheck,
@@ -1076,7 +1078,7 @@ fn arrange_consent(_: HWND, layout: &mut Layout) {
     layout.note(201, Role::Note, Column::Labels);
     layout.end_section();
     layout.section(CONNECTION_GROUP, Glyph::Connection, None);
-    layout.checked_field(PROXY_ON, PROXY_URL);
+    layout.checked_field(PROXY_ON, PROXY_URL, Role::Edit);
     layout.gap();
     layout.buttons(CHECK_PROXY, CHECK_CHATGPT, true);
     layout.gap();
@@ -1098,8 +1100,10 @@ pub fn ask_consent(
     owner: HWND,
     proxy: ProxySettings,
     locale: Locale,
+    theme: Theme,
 ) -> Result<Option<(bool, ProxySettings)>, String> {
     let mut dialog = ConsentDialog {
+        theme,
         locale,
         proxy,
         network: NetworkCheck::default(),
@@ -1132,7 +1136,7 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     let locale = state.locale;
     match msg {
         WM_INITDIALOG => {
-            dialog_ui::attach(hwnd, arrange_consent);
+            dialog_ui::attach(hwnd, arrange_consent, state.theme);
             unsafe {
                 SetWindowTextW(
                     hwnd,
@@ -1256,6 +1260,27 @@ fn render_network(hwnd: HWND, check: &NetworkCheck, hint: &str) {
     enable(hwnd, CHECK_CHATGPT, !check.checking());
 }
 
+pub(super) fn dictionary_label(locale: Locale) -> &'static str {
+    locale.text("ChatGPT Voice Dictionary…", "ChatGPT 听写词典…")
+}
+
+pub(super) fn saved_dictionary_settings(path: PathBuf, locale: Locale) -> Result<Settings, String> {
+    let config = Config::load_for(path, Some(locale));
+    if config.error.is_some() {
+        return Err(locale.text(
+            "Could not load the Voice Dictionary settings. Check config/dflow.toml and try again.",
+            "无法加载听写词典设置，请检查 config/dflow.toml 后重试",
+        ).into());
+    }
+    config.settings.require_dictation(locale).map_err(|_| {
+        locale.text(
+            "To use the Voice Dictionary, enable cloud dictation in Settings.",
+            "请在设置中启用云端听写，再打开听写词典",
+        )
+    })?;
+    Ok(config.settings)
+}
+
 struct DictionaryDialog {
     path: PathBuf,
     settings: Settings,
@@ -1283,7 +1308,7 @@ fn arrange_dictionary(_: HWND, layout: &mut Layout) {
     layout.footer(&[REMOVE, RELOAD], &[(IDCANCEL, Role::Footer)]);
 }
 
-fn open_dictionary(
+pub(super) fn open_dictionary(
     owner: HWND,
     path: PathBuf,
     settings: Settings,
@@ -1305,7 +1330,12 @@ fn open_dictionary(
         )
     };
     if result == -1 {
-        Err(io::Error::last_os_error().to_string())
+        Err(locale
+            .text(
+                "Could not open the Voice Dictionary. Try again from Settings.",
+                "无法打开听写词典，请在设置中重试",
+            )
+            .into())
     } else {
         Ok(())
     }
@@ -1323,7 +1353,7 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     match msg {
         WM_INITDIALOG => {
             let locale = state.locale;
-            dialog_ui::attach(hwnd, arrange_dictionary);
+            dialog_ui::attach(hwnd, arrange_dictionary, Theme::Warm);
             set(hwnd, dialog_ui::CLOSE, locale.text("Close", "关闭"));
             unsafe {
                 SetWindowTextW(
@@ -1375,19 +1405,14 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 
 impl DictionaryDialog {
     fn request(&mut self, hwnd: HWND, change: Option<Change>) {
-        let current = Config::load_for(self.path.clone(), Some(self.locale));
-        match current
-            .error
-            .map_or_else(|| current.settings.require_dictation(self.locale), Err)
-        {
-            Ok(()) => self
-                .setup
-                .dictionary(self.settings.clone(), self.locale, change),
-            Err(error) => {
-                self.setup.dictionary = None;
-                self.setup.dictionary_status = error;
-            }
-        }
+        let path = self.path.clone();
+        let locale = self.locale;
+        // Keep the entry path's auth file and proxy, but check the saved
+        // consent again on the worker before every operation.
+        self.setup
+            .dictionary_if(self.settings.clone(), locale, change, move || {
+                saved_dictionary_settings(path, locale).map(|_| ())
+            });
         self.refresh(hwnd);
     }
 
@@ -1646,6 +1671,30 @@ mod tests {
     }
 
     #[test]
+    fn tray_dictionary_requires_current_saved_consent_and_uses_the_running_locale() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let load = || saved_dictionary_settings(path.clone(), locale);
+            for input in ["", "[transcription]\ncloud_dictation = false", "[invalid"] {
+                std::fs::write(&path, input).unwrap();
+                let error = load().err().unwrap();
+                assert!(error.contains(locale.text("Voice Dictionary", "听写词典")));
+                assert!(error.contains(if input == "[invalid" {
+                    "config/dflow.toml"
+                } else {
+                    locale.text("Settings", "设置")
+                }));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+            }
+            std::fs::write(&path, "[transcription]\ncloud_dictation = true\n[proxy]\nenabled = true\nurl = 'http://127.0.0.1:12345'").unwrap();
+            let saved = load().unwrap();
+            assert!(saved.proxy.enabled);
+            assert_eq!(saved.proxy.url.port(), Some(12345));
+        }
+    }
+
+    #[test]
     fn microphone_scan_preserves_system_default_selected_during_scan() {
         let root = tempfile::tempdir().unwrap();
         let (_, scan) = mpsc::channel();
@@ -1689,6 +1738,72 @@ mod tests {
         unsafe { DestroyWindow(hwnd) };
     }
 
+    fn assert_general(hwnd: HWND, dpi: i32, restart: bool, checking: bool) {
+        use windows_sys::Win32::Foundation::RECT;
+        let rect = |id| unsafe {
+            let mut bounds = RECT::default();
+            assert_ne!(GetWindowRect(GetDlgItem(hwnd, id), &mut bounds), 0);
+            bounds
+        };
+        let language = rect(LANGUAGE);
+        let row = language.bottom - language.top;
+        let start = rect(STARTUP);
+        let motion = rect(REDUCE_MOTION);
+        let left = rect(LANGUAGE_LABEL).left;
+        for (first, second) in [(start, rect(LAUNCH_PREVIEW)), (motion, rect(AUTO_UPDATE))] {
+            assert_eq!((first.left, second.left), (left, language.left));
+            assert_eq!((first.top, first.bottom), (second.top, second.bottom));
+            assert_eq!(first.bottom - first.top, row);
+        }
+        if restart {
+            let hint = rect(RESTART_HINT);
+            assert!(language.bottom <= hint.top && hint.bottom <= start.top);
+            assert_eq!(hint.left, language.left);
+        } else {
+            assert_eq!(start.top - language.top, motion.top - start.top);
+        }
+        let spacing = match (dpi, row) {
+            (96, 28) => 36,
+            (144, 42) => 54,
+            (96, 25) => 29,
+            (144, 38) => 44,
+            _ => panic!("Unexpected row height {row} at {dpi} dpi"),
+        };
+        assert_eq!(motion.top - start.top, spacing);
+        if !get(hwnd, UPDATE_STATUS).is_empty() {
+            let status = rect(UPDATE_STATUS);
+            assert_eq!(status.left, left);
+            assert!(status.top >= motion.bottom && status.bottom <= rect(VERSION_LABEL).top);
+        }
+        let version = rect(VERSION_LABEL);
+        let check = rect(CHECK_UPDATE);
+        assert_eq!(version.left, left);
+        assert_eq!(version.right, check.left);
+        assert_eq!((version.top, check.top), (rect(IDOK).top, rect(IDOK).top));
+        let mut order = vec![
+            LANGUAGE,
+            STARTUP,
+            LAUNCH_PREVIEW,
+            REDUCE_MOTION,
+            AUTO_UPDATE,
+        ];
+        if !checking {
+            order.push(CHECK_UPDATE);
+        }
+        if restart {
+            order.push(RESTART_NOW);
+        }
+        order.extend([IDCANCEL, IDOK]);
+        for ids in order.windows(2) {
+            unsafe {
+                let (from, to) = (GetDlgItem(hwnd, ids[0]), GetDlgItem(hwnd, ids[1]));
+                assert_eq!(GetNextDlgTabItem(hwnd, from, 0), to, "Tab {ids:?}");
+                assert_eq!(GetNextDlgTabItem(hwnd, to, 1), from, "Shift+Tab {ids:?}");
+            }
+        }
+        dialog_ui::assert_layout(hwnd);
+    }
+
     #[test]
     fn settings_dialog_displays_and_saves_the_shared_language() {
         let directory = tempfile::tempdir().unwrap();
@@ -1722,7 +1837,7 @@ mod tests {
         let hwnd =
             unsafe { CreateDialogParamW(instance(), 100usize as *const u16, null_mut(), None, 0) };
         assert!(!hwnd.is_null());
-        dialog_ui::attach(hwnd, arrange_settings);
+        dialog_ui::attach(hwnd, arrange_settings, Theme::Graphite);
         dialog.populate(hwnd);
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "界面语言");
@@ -1772,10 +1887,13 @@ mod tests {
             GetWindowLongW(GetDlgItem(hwnd, RESTART_NOW), GWL_STYLE) as u32 & WS_VISIBLE != 0
         };
         assert!(!restart_shown());
+        dialog_ui::set_dpi(hwnd, 96);
+        assert_general(hwnd, 96, false, false);
         select_language(1);
         assert_eq!(get(hwnd, RESTART_HINT), "界面语言将在重启后生效");
         assert_eq!(get(hwnd, RESTART_NOW), "立即重启");
         assert!(restart_shown());
+        assert_general(hwnd, 96, true, false);
         select_language(2);
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert!(!restart_shown());
@@ -1787,7 +1905,14 @@ mod tests {
         assert!(checked(hwnd, END_PERIOD));
         unsafe { SendDlgItemMessageW(hwnd, REDUCE_MOTION, BM_CLICK, 0, 0) };
         assert!(checked(hwnd, REDUCE_MOTION));
-        unsafe { SendDlgItemMessageW(hwnd, AUTO_UPDATE, BM_CLICK, 0, 0) };
+        unsafe {
+            SendDlgItemMessageW(hwnd, AUTO_UPDATE, BM_CLICK, 0, 0);
+            SendDlgItemMessageW(hwnd, LAUNCH_PREVIEW, BM_CLICK, 0, 0);
+        }
+        let saved = Config::load(path.clone());
+        assert_eq!(saved.tray_launch_preview(), Ok(true));
+        assert_eq!(saved.tray_check_updates(), Ok(true));
+        assert_eq!(saved.tray_reduce_motion(), Ok(false));
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
@@ -1799,6 +1924,7 @@ mod tests {
         assert_eq!(get(hwnd, REDUCE_MOTION), "Reduce motion");
         assert_eq!(get(hwnd, AUTO_UPDATE), "Check for updates automatically");
         assert!(!checked(hwnd, AUTO_UPDATE));
+        assert!(!checked(hwnd, LAUNCH_PREVIEW));
         assert!(checked(hwnd, REDUCE_MOTION));
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
@@ -1837,7 +1963,7 @@ mod tests {
                 CreateDialogParamW(instance(), 100usize as *const u16, null_mut(), None, 0)
             };
             assert!(!hwnd.is_null());
-            dialog_ui::attach(hwnd, arrange_settings);
+            dialog_ui::attach(hwnd, arrange_settings, Theme::Graphite);
             dialog.populate(hwnd);
             assert_eq!(
                 get(hwnd, VERSION_LABEL),
@@ -1893,7 +2019,13 @@ mod tests {
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button)
                     };
                     assert_eq!(enabled_on_screen != 0, enabled);
-                    dialog_ui::assert_layout(hwnd);
+                    dialog_ui::assert_update_action(button, dpi, enabled);
+                    for restart in [false, true] {
+                        let language = if restart { 1 } else { 0 };
+                        unsafe { SendDlgItemMessageW(hwnd, LANGUAGE, CB_SETCURSEL, language, 0) };
+                        dialog.refresh_restart_hint(hwnd);
+                        assert_general(hwnd, dpi, restart, !enabled);
+                    }
                 }
                 drop(send);
             }

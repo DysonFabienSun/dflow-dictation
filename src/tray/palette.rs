@@ -31,6 +31,25 @@ pub(super) const RIM: [COLORREF; 3] = [rgb(0x5E5F62), rgb(0x37393D), rgb(0x31333
 pub(super) const COPIED: [COLORREF; 2] = [rgb(0x497959), rgb(0x374F42)];
 pub(super) const COPIED_TEXT: COLORREF = rgb(0xEEF6EF);
 
+/// D19-Q1b. The fields retain their neutral background and native text.
+pub(super) mod warm {
+    use super::{COLORREF, rgb};
+
+    pub const PANEL: COLORREF = rgb(0x393031);
+    pub const RAISED: COLORREF = rgb(0x493839);
+    pub const TEXT: COLORREF = rgb(0xF0E6E4);
+    pub const MUTED: COLORREF = rgb(0xD6C7C4);
+    pub const LINE: COLORREF = rgb(0x544346);
+    pub const RIM: COLORREF = rgb(0xA87570);
+    pub const TITLE: COLORREF = rgb(0x683F3B);
+    pub const TITLE_INK: COLORREF = rgb(0xFAEDEA);
+    pub const LEADER: COLORREF = rgb(0x925C55);
+    pub const TITLE_LINE: COLORREF = rgb(0x84554F);
+    pub const LAMP: COLORREF = rgb(0xFFA695);
+    pub const BUTTON: COLORREF = rgb(0x514041);
+    pub const BUTTON_LINE: COLORREF = rgb(0x715858);
+}
+
 /// GDI stores colours as blue, green, red.
 const fn rgb(value: u32) -> COLORREF {
     ((value >> 16) & 0xff) | (value & 0xff00) | ((value & 0xff) << 16)

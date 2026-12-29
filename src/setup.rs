@@ -218,6 +218,16 @@ impl Setup {
     }
 
     pub fn dictionary(&mut self, settings: Settings, locale: Locale, change: Option<Change>) {
+        self.dictionary_if(settings, locale, change, || Ok(()));
+    }
+
+    pub fn dictionary_if(
+        &mut self,
+        settings: Settings,
+        locale: Locale,
+        change: Option<Change>,
+        check_consent: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
         if self.busy() || (change.is_some() && self.dictionary.is_none()) {
             return;
         }
@@ -226,6 +236,9 @@ impl Setup {
             .text("Loading Voice Dictionary…", "正在加载听写词典…")
             .into();
         self.worker(move || {
+            if let Err(error) = check_consent() {
+                return ResultOfWork::Dictionary(Err(error), None);
+            }
             let timeout = Duration::from_secs(10);
             // Always reload after a write. A connection failure can occur after the
             // server commits it, so retrying against the old list could repeat it.
