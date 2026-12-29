@@ -139,13 +139,6 @@ impl NetworkCheck {
     }
 }
 
-pub fn cleanup_disclosure(locale: Locale) -> &'static str {
-    locale.text(
-        "Off by default. Enable for polished formatting or uncommon abbreviations and terms. Each cleanup uses one GPT-6 Luna request from your ChatGPT plan’s Codex allowance. Usage varies with the transcript and vocabulary. Credits or billing may apply.",
-        "默认关闭。对格式要求较高，或经常听写少见的缩写和术语时，可以开启。每次 AI 润色会发起一次 GPT-6 Luna 请求，消耗绑定的 ChatGPT 订阅额度。",
-    )
-}
-
 pub fn dictionary_disclosure(locale: Locale) -> &'static str {
     locale.text(
         "Changes to your ChatGPT Voice Dictionary also affect dictation in ChatGPT.",
@@ -254,7 +247,7 @@ impl Setup {
         } else if !self.busy() {
             self.test_text.clear();
             self.test_failed = false;
-            self.test = Some(Session::test_dictation(settings, locale));
+            self.test = Some(Session::start(settings, locale));
             self.test_result = locale
                 .text("Starting microphone…", "正在启动麦克风…")
                 .into();
@@ -410,14 +403,20 @@ mod tests {
             test: Some(session),
             ..Setup::default()
         };
-        send.send(Update::Transcript("A partial.".into())).unwrap();
+        send.send(Update::RecordingOptions {
+            end_period: true,
+            remove_fillers: true,
+        })
+        .unwrap();
+        send.send(Update::Transcript("Uh, a partial".into()))
+            .unwrap();
         setup.poll(locale);
-        assert_eq!(setup.test_result, "A partial.");
-        send.send(Update::Transcript("The completed test.".into()))
+        assert_eq!(setup.test_result, "Uh, a partial");
+        send.send(Update::Transcript("Um, the completed test".into()))
             .unwrap();
         send.send(Update::Done).unwrap();
         assert!(setup.poll(locale));
-        assert_eq!(setup.test_result, "The completed test.");
+        assert_eq!(setup.test_result, "Um, the completed test");
         assert!(!setup.busy());
         assert!(setup.test_text.is_empty());
         assert!(setup.dictionary.is_none());

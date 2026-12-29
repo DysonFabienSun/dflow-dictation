@@ -33,8 +33,7 @@ BEGIN
 
     LABEL(211)
     CHECK(118)
-    CHECK(110)
-    LABEL(209)
+    CHECK(122)
     LABEL(215)
     BUTTON(112)
 

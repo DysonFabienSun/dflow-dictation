@@ -12,7 +12,7 @@ use dflow::{
     hotkey::Hotkey,
     locale::{APP_NAME, Locale},
     log,
-    transcript::end_with_period,
+    transcript::{end_with_period, remove_fillers},
     update::{UpdateService, Version},
 };
 use std::{
@@ -89,7 +89,6 @@ enum Phase {
     Recording,
     Transcribing(Instant),
     Stalled,
-    Cleaning,
 }
 
 impl Phase {
@@ -112,9 +111,10 @@ struct Recording {
     reconnecting: bool,
     phase: Phase,
     end_period: bool,
-    cleanup: bool,
-    cleanup_error: Option<String>,
-    transcript: String,
+    remove_fillers: bool,
+    // Progress and stop timing follow recognition, even when every word is hidden.
+    source: String,
+    filtered: Option<String>,
     restored: bool,
 }
 
@@ -139,12 +139,45 @@ impl DictationHold {
 
 enum CopyOrigin {
     Manual,
-    BeforeCleanup,
     Final(u64),
     Partial(u64),
 }
 
 impl Recording {
+    fn new(session: Session, started_at: Instant) -> Self {
+        Self {
+            session,
+            started_at,
+            can_stop: false,
+            listening: false,
+            quiet: false,
+            reconnecting: false,
+            phase: Phase::Recording,
+            end_period: false,
+            remove_fillers: true,
+            source: String::new(),
+            filtered: None,
+            restored: false,
+        }
+    }
+
+    fn revise(&mut self, source: String) {
+        self.filtered = self.remove_fillers.then(|| remove_fillers(&source));
+        self.source = source;
+    }
+
+    fn transcript(&self) -> &str {
+        self.filtered.as_deref().unwrap_or(&self.source)
+    }
+
+    fn final_text(&self) -> String {
+        if self.end_period {
+            end_with_period(self.transcript())
+        } else {
+            self.transcript().to_owned()
+        }
+    }
+
     fn update_cancel_window(&mut self, now: Instant) -> bool {
         if matches!(self.phase, Phase::Transcribing(last) if now.saturating_duration_since(last) >= TRANSCRIPTION_STALL)
         {
@@ -153,7 +186,7 @@ impl Recording {
         }
         if self.phase == Phase::Recording
             && !self.can_stop
-            && (self.previewing()
+            && (self.has_source()
                 || now.saturating_duration_since(self.started_at) >= CANCEL_WINDOW)
         {
             self.can_stop = true;
@@ -163,7 +196,7 @@ impl Recording {
     }
 
     fn finish_requested(&mut self, now: Instant) -> bool {
-        if !self.previewing()
+        if !self.has_source()
             && !self.restored
             && now.saturating_duration_since(self.started_at) < CANCEL_WINDOW
         {
@@ -175,13 +208,12 @@ impl Recording {
         true
     }
 
-    fn previewing(&self) -> bool {
-        !self.transcript.trim().is_empty()
+    fn has_source(&self) -> bool {
+        !self.source.trim().is_empty()
     }
 
     fn preview_badge(&self) -> Option<PreviewBadge> {
         Some(match self.phase {
-            Phase::Cleaning => PreviewBadge::SkipCleanup,
             Phase::Transcribing(_) => return None,
             Phase::Recording if self.can_stop => PreviewBadge::Stop,
             Phase::Recording => PreviewBadge::Cancel,
@@ -191,23 +223,22 @@ impl Recording {
 
     fn bar_content(&self, locale: Locale, hold: Option<DictationHold>) -> PreviewContent {
         let state = match self.phase {
-            Phase::Cleaning => BarState::Cleanup,
             Phase::Transcribing(_) => BarState::Transcribing,
             Phase::Stalled => BarState::Stalled,
             Phase::Recording if self.reconnecting => BarState::Reconnecting,
             Phase::Recording if self.restored => BarState::Restored,
             Phase::Recording if self.quiet => BarState::Quiet,
-            Phase::Recording if !self.listening && !self.previewing() => BarState::Starting,
+            Phase::Recording if !self.listening && !self.has_source() => BarState::Starting,
             Phase::Recording if !self.can_stop => BarState::ListeningEarly,
             Phase::Recording => BarState::Listening,
         };
-        let hint = !self.previewing();
+        let hint = self.transcript().trim().is_empty();
         let text = if hint {
             state.hint(locale).into()
-        } else if self.phase.transcribing() && self.end_period && !self.cleanup {
-            end_with_period(&self.transcript)
+        } else if self.phase.transcribing() {
+            self.final_text()
         } else {
-            self.transcript.clone()
+            self.transcript().to_owned()
         };
         // The pressed button stays as it was until the press ends.
         let badge = hold.map(|hold| hold.badge).or_else(|| self.preview_badge());
@@ -690,12 +721,8 @@ impl App {
 
     fn dictation_key_pressed(&mut self) {
         let now = Instant::now();
-        let Some(recording) = &self.recording else {
+        if self.recording.is_none() {
             self.toggle(now);
-            return;
-        };
-        if recording.phase == Phase::Cleaning {
-            self.finish_recording(None);
             return;
         }
         if let Some(hold) = self.hold {
@@ -796,20 +823,10 @@ impl App {
             }
             self.recording_id += 1;
             self.level_history = LevelHistory::default();
-            self.recording = Some(Recording {
-                session: Session::start_from_config(self.path.clone(), self.locale),
-                started_at: at,
-                can_stop: false,
-                listening: false,
-                quiet: false,
-                reconnecting: false,
-                phase: Phase::Recording,
-                end_period: false,
-                cleanup: false,
-                cleanup_error: None,
-                transcript: String::new(),
-                restored: false,
-            });
+            self.recording = Some(Recording::new(
+                Session::start_from_config(self.path.clone(), self.locale),
+                at,
+            ));
             self.recording_status();
         }
     }
@@ -907,16 +924,6 @@ impl App {
             self.copy_last_transcript(CopyOrigin::Manual);
             return;
         }
-        if action == PreviewBadge::SkipCleanup as isize {
-            if self
-                .recording
-                .as_ref()
-                .is_some_and(|recording| recording.phase == Phase::Cleaning)
-            {
-                self.finish_recording(None);
-            }
-            return;
-        }
         if matches!(
             PreviewBadge::from_id(action),
             Some(
@@ -977,7 +984,7 @@ impl App {
             if recording.phase.transcribing() {
                 self.waiting = Some(recording.session.kept());
             }
-            self.save_history(&recording.transcript);
+            self.save_history(recording.transcript());
         }
     }
 
@@ -1002,10 +1009,10 @@ impl App {
             match recording.session.updates.try_recv() {
                 Ok(Update::RecordingOptions {
                     end_period,
-                    cleanup,
+                    remove_fillers,
                 }) => {
                     recording.end_period = end_period;
-                    recording.cleanup = cleanup;
+                    recording.remove_fillers = remove_fillers;
                 }
                 Ok(Update::Live) if recording.phase == Phase::Recording => {
                     recording.listening = true;
@@ -1028,34 +1035,16 @@ impl App {
                 }
                 Ok(Update::Live | Update::QuietInput(_) | Update::Reconnecting(_)) => {}
                 Ok(Update::Transcript(text)) => {
-                    if recording.transcript != text {
+                    if recording.source != text {
                         if recording.phase.transcribing() {
                             self.hold = None;
                             recording.phase = Phase::Transcribing(now);
                         }
-                        recording.transcript = text;
+                        recording.revise(text);
                         redraw = true;
                     }
                 }
-                Ok(Update::Cleaning) => {
-                    self.hold = None;
-                    recording.phase = Phase::Cleaning;
-                    if !recording.transcript.trim().is_empty()
-                        && self.clipboard.copy(&recording.transcript, None)
-                    {
-                        self.copies_pending.push_back(CopyOrigin::BeforeCleanup);
-                    }
-                    redraw = true;
-                    break;
-                }
-                Ok(Update::Cleaned(text)) => {
-                    self.finish_recording(Some(text));
-                }
-                Ok(Update::CleanupFailed(error)) => {
-                    recording.cleanup_error = Some(error);
-                    self.finish_recording(None);
-                }
-                Ok(Update::Done) => self.finish_recording(None),
+                Ok(Update::Done) => self.finish_recording(),
                 Ok(Update::Failed(error)) => self.fail(&error),
                 Err(TryRecvError::Disconnected) => self.fail(
                     self.locale
@@ -1263,7 +1252,7 @@ impl App {
         );
     }
 
-    fn finish_recording(&mut self, cleaned: Option<String>) {
+    fn finish_recording(&mut self) {
         let Some(recording) = self.recording.take() else {
             return;
         };
@@ -1271,18 +1260,8 @@ impl App {
         if recording.restored {
             self.previous = None;
         }
-        drop(recording.session);
-        let transcript = cleaned.unwrap_or_else(|| {
-            if recording.end_period
-                && (!recording.cleanup
-                    || recording.phase == Phase::Cleaning
-                    || recording.cleanup_error.is_some())
-            {
-                end_with_period(&recording.transcript)
-            } else {
-                recording.transcript
-            }
-        });
+        let transcript = recording.final_text();
+        drop(recording);
         if transcript.trim().is_empty() {
             self.notice_for(
                 self.locale.text("No speech detected.", "未检测到语音"),
@@ -1291,21 +1270,13 @@ impl App {
             return;
         }
         // The bar keeps its working state until the text is on the clipboard.
-        let state = if recording.phase == Phase::Cleaning {
-            BarState::Cleanup
-        } else {
-            BarState::Transcribing
-        };
+        let state = BarState::Transcribing;
         self.completed_preview = Some(state);
-        let (text, system) = match recording.cleanup_error {
-            Some(error) => (format!("{transcript}\n{error}"), SystemText::LastLine),
-            None => (transcript.clone(), SystemText::None),
-        };
         self.show_bar(PreviewContent {
             state,
             hint: false,
-            system,
-            text,
+            system: SystemText::None,
+            text: transcript.clone(),
             badge: Some(PreviewBadge::Copied),
         });
         for hwnd in [
@@ -1325,7 +1296,7 @@ impl App {
     }
 
     fn copy_feedback(&mut self, origin: CopyOrigin, feedback: ClipboardFeedback) {
-        if matches!(origin, CopyOrigin::BeforeCleanup) || self.recording.is_some() {
+        if self.recording.is_some() {
             return;
         }
         let copied = matches!(feedback, ClipboardFeedback::Copied(_));
@@ -1400,7 +1371,7 @@ impl App {
             ""
         };
         if let Some(recording) =
-            recording.filter(|recording| !recording.transcript.trim().is_empty())
+            recording.filter(|recording| !recording.transcript().trim().is_empty())
         {
             let hint = self.locale.text(
                 "Partial transcript copied and saved to history.",
@@ -1408,11 +1379,7 @@ impl App {
             );
             self.partial_error = Some(error.into());
             self.dictation_error(format!("{error}\n{hint}\n{restore_hint}").trim_end());
-            let transcript = if recording.end_period {
-                end_with_period(&recording.transcript)
-            } else {
-                recording.transcript
-            };
+            let transcript = recording.final_text();
             self.save_history(&transcript);
             self.last_transcript = Some(transcript);
             self.copy_last_transcript(CopyOrigin::Partial(self.recording_id));
@@ -1459,15 +1426,7 @@ impl App {
             ),
             (
                 CANCEL,
-                if self
-                    .recording
-                    .as_ref()
-                    .is_some_and(|recording| recording.phase == Phase::Cleaning)
-                {
-                    self.locale.text("Skip cleanup", "跳过润色环节")
-                } else {
-                    self.locale.text("Cancel recording", "取消录音")
-                },
+                self.locale.text("Cancel recording", "取消录音"),
                 self.recording.is_some(),
             ),
             (0, "", false),
@@ -1554,14 +1513,6 @@ impl App {
                 }
             }
             MOVE_PREVIEW if self.recording.is_none() => self.show_move_preview(),
-            CANCEL
-                if self
-                    .recording
-                    .as_ref()
-                    .is_some_and(|recording| recording.phase == Phase::Cleaning) =>
-            {
-                self.finish_recording(None)
-            }
             CANCEL => self.cancel_recording("tray menu"),
             COPY => self.copy_last_transcript(CopyOrigin::Manual),
             RESTART => return true,
@@ -2118,7 +2069,6 @@ mod tests {
                 PreviewBadge::Cancel,
                 PreviewBadge::Stop,
                 PreviewBadge::Dismiss,
-                PreviewBadge::SkipCleanup,
                 PreviewBadge::Copied,
                 PreviewBadge::CopyFailed,
                 PreviewBadge::CopyLast,
@@ -2248,20 +2198,7 @@ mod tests {
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
             app.last_transcript = Some("Previous transcript.".into());
             let (session, updates) = Session::test_channel();
-            app.recording = Some(Recording {
-                session,
-                started_at: Instant::now(),
-                can_stop: false,
-                listening: false,
-                quiet: false,
-                reconnecting: false,
-                phase: Phase::Recording,
-                end_period: false,
-                cleanup: false,
-                cleanup_error: None,
-                transcript: String::new(),
-                restored: false,
-            });
+            app.recording = Some(Recording::new(session, Instant::now()));
             let bounds = |hwnd| {
                 let mut area = RECT::default();
                 assert_ne!(GetWindowRect(hwnd, &mut area), 0);
@@ -2324,7 +2261,7 @@ mod tests {
             );
             assert_eq!(bounds(pill), initial_body);
             for transcript in ["First words.", "The current transcript."] {
-                app.recording.as_mut().unwrap().transcript = transcript.into();
+                app.recording.as_mut().unwrap().revise(transcript.into());
                 app.recording_status();
                 assert_eq!(bounds(pill), initial_body);
                 assert_eq!(bounds(app.copy_shortcut), initial_copy);
@@ -2336,22 +2273,16 @@ mod tests {
             assert!(copy.left > preview_left && stop.right < preview_right);
             assert!(copy.top > preview_top && copy.bottom < stop.top);
             assert_eq!(IsWindowVisible(app.copy_shortcut), 1);
-            for update in [Update::Finishing, Update::Cleaning] {
-                updates.send(update).unwrap();
-                app.tick();
-            }
-            updates
-                .send(Update::Cleaned("Cleaned transcript.".into()))
-                .unwrap();
+            updates.send(Update::Finishing).unwrap();
             app.tick();
-            assert_eq!(app.completed_preview, Some(BarState::Cleanup));
+            updates.send(Update::Done).unwrap();
+            app.tick();
+            assert_eq!(app.completed_preview, Some(BarState::Transcribing));
             assert_eq!(
                 GetWindowLongPtrW(app.copy_shortcut, GWLP_USERDATA),
                 PreviewBadge::CopyLast as isize
             );
-            for _ in 0..2 {
-                feedback.send(ClipboardFeedback::Copied(1)).unwrap();
-            }
+            feedback.send(ClipboardFeedback::Copied(1)).unwrap();
             app.tick();
             assert_eq!(app.completed_preview, Some(BarState::Copied));
             let length = GetWindowTextW(shortcut, title.as_mut_ptr(), title.len() as i32);
@@ -2373,10 +2304,8 @@ mod tests {
             app.hide();
             assert_eq!(IsWindowVisible(app.copy_shortcut), 0);
 
-            for state in [BarState::Transcribing, BarState::Cleanup] {
-                app.indicator("A short transcript.", state, None);
-                assert_eq!(IsWindowVisible(shortcut), 0);
-            }
+            app.indicator("A short transcript.", BarState::Transcribing, None);
+            assert_eq!(IsWindowVisible(shortcut), 0);
 
             app.locale = Locale::SimplifiedChinese;
             app.show_launch_preview(hotkey);
@@ -2522,20 +2451,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = preview_test_app(directory.path(), Clipboard::test_sink().0);
         let (session, updates) = Session::test_channel();
-        app.recording = Some(Recording {
-            session,
-            started_at: Instant::now(),
-            can_stop: true,
-            listening: true,
-            quiet: false,
-            reconnecting: false,
-            phase: Phase::Recording,
-            end_period: false,
-            cleanup: false,
-            cleanup_error: None,
-            transcript: "First words".into(),
-            restored: false,
-        });
+        let mut recording = Recording::new(session, Instant::now());
+        recording.can_stop = true;
+        recording.listening = true;
+        recording.revise("First words".into());
+        app.recording = Some(recording);
         app.recording_status();
         let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
         let bounds = edges(window_bounds(app.pill).unwrap());
@@ -2569,18 +2489,8 @@ mod tests {
                 let press = Instant::now() - Duration::from_millis(200);
                 let elapsed_at_press = if first_words { 0 } else { 1150 };
                 app.recording = Some(Recording {
-                    session,
-                    started_at: press - Duration::from_millis(elapsed_at_press),
-                    can_stop: false,
                     listening: true,
-                    quiet: false,
-                    reconnecting: false,
-                    phase: Phase::Recording,
-                    end_period: false,
-                    cleanup: false,
-                    cleanup_error: None,
-                    transcript: String::new(),
-                    restored: false,
+                    ..Recording::new(session, press - Duration::from_millis(elapsed_at_press))
                 });
                 app.recording_status();
                 let button = app.preview_shortcut;
@@ -2773,18 +2683,10 @@ mod tests {
             let (session, send) = Session::test_channel();
             let last = Instant::now() - TRANSCRIPTION_STALL;
             app.recording = Some(Recording {
-                session,
-                started_at: last,
                 can_stop: true,
                 listening: true,
-                quiet: false,
-                reconnecting: false,
                 phase: Phase::Transcribing(last),
-                end_period: false,
-                cleanup: false,
-                cleanup_error: None,
-                transcript: String::new(),
-                restored: false,
+                ..Recording::new(session, last)
             });
             let recording = app.recording.as_mut().unwrap();
             assert!(!recording.update_cancel_window(last + Duration::from_millis(4999)));
@@ -2840,18 +2742,10 @@ mod tests {
             let start = |app: &mut App, phase| {
                 let (session, send) = Session::test_channel();
                 app.recording = Some(Recording {
-                    session,
-                    started_at: Instant::now(),
                     can_stop: true,
                     listening: true,
-                    quiet: false,
-                    reconnecting: false,
                     phase,
-                    end_period: false,
-                    cleanup: false,
-                    cleanup_error: None,
-                    transcript: String::new(),
-                    restored: false,
+                    ..Recording::new(session, Instant::now())
                 });
                 app.recording_status();
                 send
@@ -2943,20 +2837,7 @@ mod tests {
     fn dictation_aborts_early_and_copies_the_final_revision_once() {
         let (session, send) = Session::test_channel();
         let now = Instant::now();
-        let mut recording = Recording {
-            session,
-            started_at: now,
-            can_stop: false,
-            listening: false,
-            quiet: false,
-            reconnecting: false,
-            phase: Phase::Recording,
-            end_period: false,
-            cleanup: false,
-            cleanup_error: None,
-            transcript: String::new(),
-            restored: false,
-        };
+        let mut recording = Recording::new(session, now);
         assert_eq!(
             recording.bar_content(Locale::English, None).text,
             "Press again to discard"
@@ -2967,8 +2848,8 @@ mod tests {
         assert!(!recording.finish_requested(early));
         assert!(recording.phase == Phase::Recording);
         recording.listening = true;
-        recording.transcript = "Meet Wednesday.".into();
-        assert!(recording.previewing());
+        recording.revise("Meet Wednesday.".into());
+        assert!(recording.has_source());
         assert_eq!(
             recording.bar_content(Locale::English, None).text,
             "Meet Wednesday."
@@ -2977,7 +2858,7 @@ mod tests {
         assert!(recording.can_stop);
         assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
         assert!(!recording.update_cancel_window(early));
-        recording.transcript.clear();
+        recording.revise(String::new());
         assert_eq!(
             recording.bar_content(Locale::English, None).text,
             "Waiting for transcript"
@@ -2994,7 +2875,7 @@ mod tests {
             "Recording continues"
         );
         assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
-        recording.transcript = "Meet Wednesday.".into();
+        recording.revise("Meet Wednesday.".into());
         assert_eq!(
             recording.bar_content(Locale::English, None).text,
             "Meet Wednesday."
@@ -3063,39 +2944,29 @@ mod tests {
         send.send(Update::Transcript("Meet Tuesday.".into()))
             .unwrap();
         app.tick();
-        assert_eq!(app.recording.as_ref().unwrap().transcript, "Meet Tuesday.");
+        assert_eq!(
+            app.recording.as_ref().unwrap().transcript(),
+            "Meet Tuesday."
+        );
         assert!(app.status_until.is_none());
         assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
 
         let final_transcript = "Meet Tuesday.\nBring the notes.";
         send.send(Update::Transcript(final_transcript.into()))
             .unwrap();
-        send.send(Update::Cleaning).unwrap();
-        send.send(Update::Cleaned("Late cleanup output.".into()))
-            .unwrap();
         app.tick();
-        assert_eq!(
-            app.recording
-                .as_ref()
-                .unwrap()
-                .preview_badge()
-                .unwrap()
-                .label(Some(Hotkey::default()), Locale::English),
-            "Skip cleanup\tCtrl+Shift+/"
-        );
-        assert_eq!(writes.try_recv().unwrap().text, final_transcript);
+        assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
         let before_final = Instant::now();
-        app.dictation_key_pressed();
+        send.send(Update::Done).unwrap();
+        app.tick();
         assert_eq!(writes.try_recv().unwrap().text, final_transcript);
         assert_eq!(app.last_transcript.as_deref(), Some(final_transcript));
-        assert_eq!(app.completed_preview, Some(BarState::Cleanup));
+        assert_eq!(app.completed_preview, Some(BarState::Transcribing));
         let deadline = app.status_until.unwrap();
         assert!(deadline >= before_final + COMPLETED_PREVIEW_TIME);
         assert!(deadline <= Instant::now() + COMPLETED_PREVIEW_TIME);
         app.copy_feedback(CopyOrigin::Final(0), ClipboardFeedback::Failed);
-        feedback.send(ClipboardFeedback::Copied(29)).unwrap();
-        app.tick();
-        assert_eq!(app.completed_preview, Some(BarState::Cleanup));
+        assert_eq!(app.completed_preview, Some(BarState::Transcribing));
         feedback.send(ClipboardFeedback::Copied(29)).unwrap();
         app.tick();
         assert_eq!(app.completed_preview, Some(BarState::Copied));
@@ -3111,20 +2982,11 @@ mod tests {
         assert!(app.status_until.is_none());
 
         let (session, _send) = Session::test_channel();
-        app.recording = Some(Recording {
-            session,
-            started_at: now,
-            can_stop: true,
-            listening: true,
-            quiet: false,
-            reconnecting: false,
-            phase: Phase::Recording,
-            end_period: false,
-            cleanup: false,
-            cleanup_error: None,
-            transcript: "This recording will be discarded.".into(),
-            restored: false,
-        });
+        let mut recording = Recording::new(session, now);
+        recording.can_stop = true;
+        recording.listening = true;
+        recording.revise("This recording will be discarded.".into());
+        app.recording = Some(recording);
         app.begin_hold(HoldInput::Hotkey(Hotkey::default().key), now);
         app.tick_hold(now + ABORT_HOLD);
         assert!(app.hold.is_none());
@@ -3134,18 +2996,140 @@ mod tests {
     }
 
     #[test]
-    fn tray_saves_cleaned_partial_and_cancelled_text_and_reports_partial_copy_failure() {
+    fn restored_and_recovered_revisions_use_the_session_options_once() {
+        for remove_fillers in [true, false] {
+            for end_period in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let (clipboard, writes, feedback) = Clipboard::test_sink();
+                let mut app = preview_test_app(directory.path(), clipboard);
+                app.locale = Locale::SimplifiedChinese;
+                let kept = Kept::default();
+                kept.test_leave("Um, send");
+                app.previous = Some((kept.take().unwrap(), Instant::now()));
+                let (session, send) = Session::test_channel();
+                app.recording = Some(Recording::new(session, Instant::now()));
+                send.send(Update::RecordingOptions {
+                    end_period,
+                    remove_fillers,
+                })
+                .unwrap();
+                send.send(Update::Live).unwrap();
+                app.restore_previous();
+                let shown = app.recording.as_ref().unwrap().session.kept().test_shown();
+                assert_eq!(shown, "Um, send");
+                send.send(Update::Transcript(shown)).unwrap();
+                app.tick();
+                assert_eq!(
+                    app.preview_content.as_ref().unwrap().text,
+                    if remove_fillers { "Send" } else { "Um, send" }
+                );
+                send.send(Update::Transcript("Umbrellas arrived".into()))
+                    .unwrap();
+                app.tick();
+                assert_eq!(
+                    app.preview_content.as_ref().unwrap().text,
+                    "Umbrellas arrived"
+                );
+                app.toggle(Instant::now());
+                // The worker sends a complete revision after each fallback segment.
+                let recovered = "Um, send it, uh, today";
+                send.send(Update::Transcript(recovered.into())).unwrap();
+                app.tick();
+                let mut expected = if remove_fillers {
+                    "Send it today"
+                } else {
+                    recovered
+                }
+                .to_owned();
+                if end_period {
+                    expected.push('.');
+                }
+                assert_eq!(app.preview_content.as_ref().unwrap().text, expected);
+                assert!(writes.try_recv().is_err());
+                send.send(Update::Done).unwrap();
+                app.tick();
+                assert!(app.previous.is_none());
+                assert_eq!(app.last_transcript.as_ref(), Some(&expected));
+                assert_eq!(writes.try_recv().unwrap().text, expected);
+                assert!(writes.try_recv().is_err());
+                feedback
+                    .send(ClipboardFeedback::Copied(expected.len()))
+                    .unwrap();
+                app.tick();
+                assert_eq!(app.completed_preview, Some(BarState::Copied));
+                app.activate_preview_shortcut(PreviewBadge::CopyLast as isize);
+                assert_eq!(writes.try_recv().unwrap().text, expected);
+                assert!(writes.try_recv().is_err());
+                assert!(
+                    app.history
+                        .finish()
+                        .iter()
+                        .all(|(_, status)| status.is_ok())
+                );
+                let mut files = std::fs::read_dir(directory.path().join("history")).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(files.next().unwrap().unwrap().path()).unwrap(),
+                    expected
+                );
+                assert!(files.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_fillers_count_as_progress_without_overwriting_previous_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let mut app = preview_test_app(directory.path(), clipboard);
+        let (session, send) = Session::test_channel();
+        let start = Instant::now();
+        app.recording = Some(Recording::new(session, start));
+        send.send(Update::Transcript("Um".into())).unwrap();
+        app.tick();
+        let recording = app.recording.as_mut().unwrap();
+        assert_eq!(recording.preview_badge(), Some(PreviewBadge::Stop));
+        assert_eq!(recording.transcript(), "");
+        assert!(recording.finish_requested(start));
+        recording.phase = Phase::Stalled;
+        send.send(Update::Transcript("Um, uh.".into())).unwrap();
+        app.tick();
+        assert!(matches!(
+            app.recording.as_ref().unwrap().phase,
+            Phase::Transcribing(_)
+        ));
+        app.recording.as_mut().unwrap().phase = Phase::Stalled;
+        send.send(Update::Transcript("Um, uh.".into())).unwrap();
+        app.tick();
+        assert!(app.recording.as_ref().unwrap().phase == Phase::Stalled);
+        assert_eq!(app.recording.as_ref().unwrap().transcript(), "");
+        send.send(Update::Transcript("... ... Uh.".into())).unwrap();
+        send.send(Update::Done).unwrap();
+        app.tick();
+        app.copy_feedback(CopyOrigin::Final(0), ClipboardFeedback::Failed);
+        assert_eq!(
+            app.preview_content.as_ref().unwrap().text,
+            "No speech detected."
+        );
+        assert_eq!(
+            app.last_transcript.as_deref(),
+            Some("Completed transcript.")
+        );
+        assert!(writes.try_recv().is_err());
+        assert_eq!(app.history_pending, 0);
+        assert!(!directory.path().join("history").exists());
+    }
+
+    #[test]
+    fn tray_saves_final_partial_and_cancelled_text_and_reports_partial_copy_failure() {
         enum Ending {
             Finished(Update),
-            SkipCleanup,
             Cancelled,
             RestartFailed,
         }
 
-        for (ending, end_period, cleanup, transcript, expected_history) in [
+        for (ending, end_period, transcript, expected_history) in [
             (
                 Ending::Finished(Update::Done),
-                false,
                 false,
                 "hello world",
                 Some("hello world"),
@@ -3153,71 +3137,44 @@ mod tests {
             (
                 Ending::Finished(Update::Done),
                 true,
-                false,
                 "hello world",
                 Some("hello world."),
             ),
+            (Ending::Finished(Update::Done), true, "你好", Some("你好。")),
             (
                 Ending::Finished(Update::Done),
                 true,
-                false,
-                "你好",
-                Some("你好。"),
-            ),
-            (
-                Ending::Finished(Update::Done),
-                true,
-                false,
                 "How are you?",
                 Some("How are you?"),
             ),
             (
-                Ending::Finished(Update::Cleaned("Cleaned text".into())),
+                Ending::Finished(Update::Failed("Um, connection failed.".into())),
                 true,
-                true,
-                "Raw text",
-                Some("Cleaned text"),
-            ),
-            (
-                Ending::Finished(Update::CleanupFailed("Cleanup timed out.".into())),
-                true,
-                true,
-                "Raw text",
-                Some("Raw text."),
-            ),
-            (
-                Ending::SkipCleanup,
-                true,
-                true,
-                "Raw text",
-                Some("Raw text."),
-            ),
-            (
-                Ending::Finished(Update::Failed("Connection failed.".into())),
-                true,
-                true,
-                "Partial text",
+                "Um, partial text",
                 Some("Partial text."),
             ),
             (
                 Ending::Cancelled,
                 true,
-                false,
-                "Cancelled text",
+                "Uh, cancelled text",
                 Some("Cancelled text"),
             ),
             (
                 Ending::RestartFailed,
                 false,
-                false,
                 "Text before restart.",
                 Some("Text before restart."),
             ),
             (
-                Ending::Finished(Update::Failed("Connection failed.".into())),
+                Ending::Finished(Update::Failed("Um, connection failed.".into())),
                 true,
-                false,
                 "  ",
+                None,
+            ),
+            (
+                Ending::Finished(Update::Failed("Um, connection failed.".into())),
+                true,
+                "Um, uh.",
                 None,
             ),
         ] {
@@ -3253,18 +3210,9 @@ mod tests {
                 history_pending: 0,
                 binding: None,
                 recording: Some(Recording {
-                    session,
-                    started_at: Instant::now(),
                     can_stop: true,
                     listening: true,
-                    quiet: false,
-                    reconnecting: false,
-                    phase: Phase::Recording,
-                    end_period: false,
-                    cleanup: false,
-                    cleanup_error: None,
-                    transcript: String::new(),
-                    restored: false,
+                    ..Recording::new(session, Instant::now())
                 }),
                 hold: None,
                 last_transcript: None,
@@ -3289,7 +3237,7 @@ mod tests {
             };
             send.send(Update::RecordingOptions {
                 end_period,
-                cleanup,
+                remove_fillers: true,
             })
             .unwrap();
             send.send(Update::Transcript(transcript.into())).unwrap();
@@ -3329,23 +3277,6 @@ mod tests {
                 );
                 send.send(Update::Transcript(transcript.into())).unwrap();
             }
-            if matches!(
-                ending,
-                Ending::Finished(Update::Cleaned(_) | Update::CleanupFailed(_))
-                    | Ending::SkipCleanup
-            ) {
-                send.send(Update::Cleaning).unwrap();
-                app.tick();
-                assert_eq!(writes.try_recv().unwrap().text, transcript);
-                assert_eq!(
-                    app.recording
-                        .as_ref()
-                        .unwrap()
-                        .bar_content(app.locale, None)
-                        .text,
-                    transcript
-                );
-            }
             let before = Instant::now();
             let failed = matches!(ending, Ending::Finished(Update::Failed(_)));
             let cancelled = matches!(ending, Ending::Cancelled | Ending::RestartFailed);
@@ -3353,9 +3284,6 @@ mod tests {
                 Ending::Finished(update) => {
                     send.send(update).unwrap();
                     app.tick();
-                }
-                Ending::SkipCleanup => {
-                    app.activate_preview_shortcut(PreviewBadge::SkipCleanup as isize)
                 }
                 Ending::Cancelled => app.cancel_recording("test"),
                 Ending::RestartFailed => {
@@ -3378,7 +3306,7 @@ mod tests {
                     assert!(pill_text().contains("Partial transcript copied"));
                     feedback.send(ClipboardFeedback::Failed).unwrap();
                     app.tick();
-                    assert!(pill_text().contains("Connection failed."));
+                    assert!(pill_text().contains("Um, connection failed."));
                     assert!(pill_text().contains(
                         "Could not copy the partial transcript. It is in history and the tray menu."
                     ));
@@ -3390,6 +3318,7 @@ mod tests {
             } else {
                 assert_eq!(writes.try_recv().unwrap().text, expected_history.unwrap());
             }
+            assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
             assert!(
                 app.history
                     .finish()

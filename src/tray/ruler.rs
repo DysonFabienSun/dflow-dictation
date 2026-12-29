@@ -353,7 +353,7 @@ impl BarState {
 
     /// Whether DFlow is working on something with no known end.
     pub(super) fn sweeps(self) -> bool {
-        matches!(self, Self::Transcribing | Self::Stalled | Self::Cleanup)
+        matches!(self, Self::Transcribing | Self::Stalled)
     }
 }
 
@@ -488,7 +488,7 @@ mod tests {
         for mark in &listening {
             assert!((mark.height - BASE - LEVEL / 2.0).abs() < 0.001 && mark.light == 1.0);
         }
-        for state in [BarState::Transcribing, BarState::Stalled, BarState::Cleanup] {
+        for state in [BarState::Transcribing, BarState::Stalled] {
             let first = marks(COUNT, state, &level, now, false, 0.25, true);
             let second = marks(COUNT, state, &level, now, false, 0.75, true);
             assert_eq!(first, second);

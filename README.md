@@ -33,7 +33,7 @@ DFlow is an unofficial project with no affiliation with or endorsement from Open
 - Dictate into any app via the tray hotkey and clipboard, or write longer drafts in the keyboard-first terminal editor in DFlow Notes.
 - See words as you speak. DFlow keeps recording through network drops and keeps the audio in memory for recovery.
 - Use the app in English or Simplified Chinese and configure a built-in HTTP or SOCKS5 proxy for dictation.
-- Use optional AI cleanup, manage your ChatGPT Voice Dictionary, and let local agents such as Codex CLI write into the note through MCP.
+- Filter English hesitations locally in the tray app, manage your ChatGPT Voice Dictionary, and let local agents such as Codex CLI write into the note through MCP.
 
 ## Install or upgrade on Windows
 
@@ -51,7 +51,7 @@ To update, open DFlow’s **Settings** and select **Check for updates** beside t
 
 DFlow checks GitHub for the latest release once a day using your saved proxy settings. If a newer version is available, the welcome bar or the bar shown after copying a transcript can display a release link. Click it to open the release page and hide the notice for that version. Clear **Check for updates automatically** in **Settings → General** and save to turn off daily checks and the notice.
 
-For cloud dictation, install Codex CLI, run `codex login` with your ChatGPT account, and allow Windows microphone access. DFlow uses the existing file-backed Codex sign-in. Keep a current Codex CLI on PATH to use automatic cleanup. [OpenAI's Codex sign-in guide](https://learn.chatgpt.com/docs/auth)
+For cloud dictation, install Codex CLI, run `codex login` with your ChatGPT account, and allow Windows microphone access. DFlow uses the existing file-backed Codex sign-in. [OpenAI's Codex sign-in guide](https://learn.chatgpt.com/docs/auth)
 
 Close both apps before upgrading. From 1.x: delete the old `dflow.exe` and `dflow-dictation.exe`, then save the new `dflow.exe` (DFlow) and `dflow-notes.exe` (DFlow Notes) in the same folder. Keep `config`, `cache` and `history`. Re-register MCP clients with `dflow-notes.exe`. Start with Windows carries over.
 
@@ -69,7 +69,7 @@ If the connection drops during dictation, DFlow keeps recording. Text updates re
 
 1. Launch `dflow.exe`. With dictation enabled, the tray app shows a seven-second shortcut guide. Select **Dismiss** to close it early, or turn off **Show startup tip** in **Settings**. Use the tray icon to open **Settings** or choose **Copy last transcript**.
 2. Press **Ctrl+Shift+/** to start dictation. The default shortcut uses the slash/question-mark key on a US keyboard. The live preview appears as soon as words are ready and grows to fit up to three lines. The time beside **Listening** shows how long you’ve been recording. The red light is bright only while DFlow records.
-3. Tap the shortcut again within 1.25 seconds, before any words appear, to discard the recording. Once words appear or 1.25 seconds have elapsed, the preview button switches from **Cancel** to **Stop & copy**, and tapping the shortcut stops and copies the full transcript when it’s ready. After you stop, the preview shows **Transcribing…** while the transcript finishes. If the text stays unchanged for 5 seconds while transcribing, hold the shortcut or the **Hold to cancel** button for 750 ms to give up on it. DFlow saves any preview text to history without changing the clipboard. Click **Dismiss ×** to close the **Copied** preview immediately. To discard an active recording, hold the shortcut or the button at the bottom right of the preview for 750 ms. The dots beside it fill as you hold.
+3. Tap the shortcut again within 1.25 seconds, before DFlow recognizes speech, to discard the recording. Once DFlow recognizes speech or 1.25 seconds have elapsed, the preview button switches from **Cancel** to **Stop & copy**, and tapping the shortcut stops and copies the full transcript when it’s ready. After you stop, the preview shows **Transcribing…** while the transcript finishes. If DFlow receives no new or revised text for 5 seconds while transcribing, hold the shortcut or the **Hold to cancel** button for 750 ms to give up on it. DFlow saves any preview text to history without changing the clipboard. Click **Dismiss ×** to close the **Copied** preview immediately. To discard an active recording, hold the shortcut or the button at the bottom right of the preview for 750 ms. After 200 ms, **Hold to abort** appears and the timer, light, and progress dots turn orange.
 
 Paste the transcript into any app with **Ctrl+V**. To start another recording while **Copied** is visible, press the dictation shortcut. Click **Copy last** in the preview or choose **Copy last transcript** in the tray menu to copy the most recently completed transcript, including while another recording is in progress. In **Settings**, click the shortcut button and press a new combination to change it, or press **Esc** to keep the current one. You can also enable **Start with Windows** there. To keep the preview calm, enable **Reduce motion**. The voice dots then rise and fall together, and the flying dots, the glow, the blinking colon and the sweeping animation turn off.
 
@@ -93,7 +93,7 @@ DFlow Notes underlines the latest dictation, paste, or text supplied by an agent
 
 ## Settings
 
-Keep both executables in one folder to share consent, microphone, Codex auth, proxy, and cleanup settings. DFlow creates `config/dflow.toml` beside the executable when you save a setting. Use separate folders for independent settings.
+Keep both executables in one folder to share consent, microphone, Codex auth, and proxy settings. DFlow creates `config/dflow.toml` beside the executable when you save a setting. Use separate folders for independent settings.
 
 Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to change consent or run another test. Both apps read the shared dictation settings before recording. Reopen settings after a change in another app.
 
@@ -107,17 +107,21 @@ If something goes wrong, check `logs/dflow.log` or `logs/dflow-notes.log` beside
 
 The push-to-talk threshold defaults to one second. To shorten it, set `hold_delay_ms = 250` under `[audio]` in the config file and restart DFlow Notes.
 
-## ChatGPT Voice Dictionary and cleanup
+## ChatGPT Voice Dictionary
 
 Open **ChatGPT Voice Dictionary** in the tray app's **Settings** or **Dictation setup** in DFlow Notes to view, add, or remove canonical words and phrases. These edits also affect dictation in ChatGPT. The service supplies the entry count and length limits.
 
-**Clean up after dictation** is off by default. Enable it when polished punctuation and formatting matter, or when you dictate unusual abbreviations, names, or specialized terms. DFlow sends the completed transcript and your account vocabulary to GPT-6 Luna through Codex App Server. DFlow Notes keeps surrounding note text local and groups capture and cleanup into one undo step.
+## Tray transcript options
 
-Each cleanup runs one GPT-6 Luna request and uses additional tokens from your ChatGPT plan’s Codex allowance. The amount varies with the transcript and vocabulary. Applicable credits or billing may apply. [Codex usage and billing](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
+In **Settings → Transcript** or first-run setup, **Remove “um” and “uh”** is on by default. DFlow filters each revision locally for the preview, clipboard, and history. The filter makes no extra request and works in either interface language. To keep hesitations, clear the checkbox or set `remove_fillers = false` under `[transcription]` in `config/dflow.toml`.
 
-To keep the raw transcript, press **Esc** when **Cleaning up** appears in DFlow Notes. In DFlow, press your dictation shortcut again, click **Skip cleanup** in the preview, or choose **Skip cleanup** in the tray menu. DFlow also keeps the raw transcript if cleanup fails or reaches its 12-second deadline. The tray copies the raw transcript when cleanup starts and replaces it with the edited transcript when cleanup succeeds.
+- DFlow removes standalone `uh`, `uhm`, and stretched spellings such as `uhhh` and `umm`, including forms with an initial capital. In running text, `um` needs an adjacent comma or ellipsis, or a sentence-ending period right after it. DFlow keeps `um drei Uhr`.
+- “Um, send it tomorrow.” becomes “Send it tomorrow.” and “We should, um, ship today.” becomes “We should ship today.” If the entire transcript consists of hesitations, DFlow leaves the clipboard, last transcript, and history alone.
+- DFlow keeps `un`, `UN`, `UM`, `uh!`, `um?`, quoted words, text in backticks, and parts of accented or hyphenated words, identifiers, paths, and dotted names. It leaves Chinese fillers and phrases such as “like” and “you know” alone.
 
-When DFlow keeps the raw transcript, the optional **Add a period at the end** setting adds a missing final period (`。` after Chinese or Japanese text, `.` otherwise).
+**Add a period at the end** is independent and off by default. When enabled, it adds a missing final period after filtering (`。` after Chinese or Japanese text, `.` otherwise). Cancelling saves the words already in the preview without adding a period or copying anything.
+
+DFlow Notes and **Test dictation** keep the original recognition text. In Notes, one undo removes the entire dictation, including revisions.
 
 ## Connect a local agent
 

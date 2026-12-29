@@ -29,21 +29,12 @@ pub enum Change {
 impl Dictionary {
     pub fn load(settings: &Settings, locale: Locale, timeout: Duration) -> Result<Self, String> {
         let login = codex::settings_login(settings, locale)?;
-        Self::load_with_login(settings, locale, timeout, &login)
-    }
-
-    pub(crate) fn load_with_login(
-        settings: &Settings,
-        locale: Locale,
-        timeout: Duration,
-        login: &codex::Login,
-    ) -> Result<Self, String> {
         settings.require_dictation(locale)?;
         let response = request(
             settings,
             locale,
             timeout,
-            login,
+            &login,
             Method::GET,
             ENDPOINT.parse().unwrap(),
             None,

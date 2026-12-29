@@ -13,6 +13,7 @@ pub(super) const RED: COLORREF = rgb(0xDF7B6F);
 pub(super) const SECOND: COLORREF = rgb(0xD3AB84);
 pub(super) const OK: COLORREF = rgb(0x7FB98A);
 pub(super) const ATTENTION: COLORREF = rgb(0xD9B871);
+pub(super) const HOLD: COLORREF = rgb(0xFA9D48);
 pub(super) const DANGER: COLORREF = rgb(0xF08A7E);
 pub(super) const FIELD: COLORREF = rgb(0x202225);
 pub(super) const CHECK_LINE: COLORREF = rgb(0x757B84);
@@ -50,6 +51,7 @@ mod tests {
     #[test]
     fn colors_use_the_gdi_byte_order() {
         assert_eq!(RED, 0x006F7BDF);
+        assert_eq!(HOLD, 0x00489DFA);
         assert_eq!(blend(0x000000, 0x0064C8FF, 50), 0x00326480);
     }
 }

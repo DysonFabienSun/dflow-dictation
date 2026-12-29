@@ -70,7 +70,6 @@ const ITALIC_SHIFT: i32 = 10;
 pub(super) enum PreviewBadge {
     Cancel = 0,
     Stop = 1,
-    SkipCleanup = 2,
     Dismiss = 3,
     Copied = 6,
     CopyFailed = 7,
@@ -87,7 +86,6 @@ impl PreviewBadge {
         [
             Self::Cancel,
             Self::Stop,
-            Self::SkipCleanup,
             Self::Dismiss,
             Self::Copied,
             Self::CopyFailed,
@@ -106,7 +104,6 @@ impl PreviewBadge {
         let label = match self {
             Self::Cancel => locale.text("Cancel", "取消"),
             Self::Stop => locale.text("Stop & copy", "停止并复制"),
-            Self::SkipCleanup => locale.text("Skip cleanup", "跳过润色环节"),
             Self::Dismiss => locale.text("Dismiss", "知道了"),
             Self::ErrorDismiss => locale.text("Dismiss", "关闭"),
             Self::Copied => locale.text("Dismiss", "关闭"),
@@ -118,12 +115,7 @@ impl PreviewBadge {
             Self::MoveReset => locale.text("Reset position", "重置位置"),
         };
         match hotkey {
-            Some(hotkey)
-                if matches!(
-                    self,
-                    Self::Cancel | Self::HoldCancel | Self::Stop | Self::SkipCleanup
-                ) =>
-            {
+            Some(hotkey) if matches!(self, Self::Cancel | Self::HoldCancel | Self::Stop) => {
                 format!("{label}\t{hotkey}")
             }
             _ => label.into(),
@@ -184,7 +176,6 @@ pub(super) enum BarState {
     Holding,
     Transcribing,
     Stalled,
-    Cleanup,
     Copied,
     CopyFailed,
     DictationFailed,
@@ -194,7 +185,7 @@ pub(super) enum BarState {
 }
 
 impl BarState {
-    pub(super) const STATES: [Self; 17] = [
+    pub(super) const STATES: [Self; 16] = [
         Self::Notice,
         Self::Starting,
         Self::ListeningEarly,
@@ -205,7 +196,6 @@ impl BarState {
         Self::Holding,
         Self::Transcribing,
         Self::Stalled,
-        Self::Cleanup,
         Self::Copied,
         Self::CopyFailed,
         Self::DictationFailed,
@@ -224,7 +214,6 @@ impl BarState {
             Self::Reconnecting => locale.text("Reconnecting…", "正在重新连接…"),
             Self::Holding => locale.text("Hold to abort", "继续按住以取消"),
             Self::Transcribing | Self::Stalled => locale.text("Transcribing…", "正在转写…"),
-            Self::Cleanup => locale.text("Cleaning up…", "正在润色…"),
             Self::Copied => locale.text("Copied", "已复制"),
             Self::CopyFailed => locale.text("Copy failed", "复制失败"),
             Self::DictationFailed => locale.text("Dictation stopped", "听写中断"),
@@ -263,10 +252,8 @@ impl BarState {
         match self {
             Self::Copied => palette::OK,
             Self::Quiet | Self::Reconnecting => palette::ATTENTION,
-            Self::Holding | Self::CopyFailed | Self::DictationFailed | Self::Error => {
-                palette::DANGER
-            }
-            Self::Cleanup => palette::SECOND,
+            Self::Holding => palette::HOLD,
+            Self::CopyFailed | Self::DictationFailed | Self::Error => palette::DANGER,
             _ => palette::RED,
         }
     }
@@ -300,7 +287,6 @@ pub(super) enum SystemText {
     None,
     All,
     FirstLine,
-    LastLine,
 }
 
 impl SystemText {
@@ -316,10 +302,6 @@ impl SystemText {
                         .chain(rest.lines().map(|line| (false, line)))
                         .collect()
                 },
-            ),
-            Self::LastLine => text.rsplit_once('\n').map_or_else(
-                || vec![(true, text)],
-                |(rest, last)| vec![(false, rest), (true, last)],
             ),
         }
     }
@@ -718,7 +700,6 @@ impl UpdateBubble {
 
 pub(super) fn allows_update(content: &PreviewContent) -> bool {
     matches!(content.state, BarState::StartupTip | BarState::Copied)
-        && content.system != SystemText::LastLine
 }
 
 pub(super) fn update_bubble(
@@ -1701,8 +1682,9 @@ mod tests {
 
     #[test]
     fn update_bubble_is_limited_to_welcome_and_successful_copy() {
-        for state in BarState::STATES {
-            let mut content = PreviewContent {
+        for (index, state) in BarState::STATES.into_iter().enumerate() {
+            assert_eq!(state as usize, index);
+            let content = PreviewContent {
                 state,
                 hint: false,
                 system: SystemText::None,
@@ -1713,8 +1695,6 @@ mod tests {
                 allows_update(&content),
                 matches!(state, BarState::StartupTip | BarState::Copied)
             );
-            content.system = SystemText::LastLine;
-            assert!(!allows_update(&content));
         }
     }
 
@@ -1772,10 +1752,9 @@ mod tests {
             (Quiet, "Listening", "正在录音", ATTENTION),
             (Reconnecting, "Reconnecting…", "正在重新连接…", ATTENTION),
             (Restored, "Listening", "正在录音", RED),
-            (Holding, "Hold to abort", "继续按住以取消", DANGER),
+            (Holding, "Hold to abort", "继续按住以取消", HOLD),
             (Transcribing, "Transcribing…", "正在转写…", RED),
             (Stalled, "Transcribing…", "正在转写…", RED),
-            (Cleanup, "Cleaning up…", "正在润色…", SECOND),
             (Copied, "Copied", "已复制", OK),
             (CopyFailed, "Copy failed", "复制失败", DANGER),
             (DictationFailed, "Dictation stopped", "听写中断", DANGER),
@@ -1948,10 +1927,6 @@ mod tests {
         assert_eq!(
             FirstLine.paragraphs(text),
             [(true, "one"), (false, "two"), (false, "three")]
-        );
-        assert_eq!(
-            LastLine.paragraphs(text),
-            [(false, "one\ntwo"), (true, "three")]
         );
     }
 

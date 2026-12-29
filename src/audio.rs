@@ -95,15 +95,15 @@ fn list_devices(host: &cpal::Host, locale: Locale) -> Result<Vec<InputDevice>, S
 
 #[derive(Debug)]
 pub enum Update {
-    RecordingOptions { end_period: bool, cleanup: bool },
+    RecordingOptions {
+        end_period: bool,
+        remove_fillers: bool,
+    },
     Live,
     QuietInput(bool),
     Reconnecting(bool),
     Finishing,
     Transcript(String),
-    Cleaning,
-    Cleaned(String),
-    CleanupFailed(String),
     Done,
     Failed(String),
 }
@@ -199,11 +199,6 @@ impl Failure {
 }
 
 impl Session {
-    pub fn test_dictation(mut settings: Settings, locale: Locale) -> Self {
-        settings.cleanup = false;
-        Self::start(settings, locale)
-    }
-
     pub fn start(settings: Settings, locale: Locale) -> Self {
         Self::start_with(move || Ok(settings), locale)
     }
@@ -234,13 +229,13 @@ impl Session {
         thread::spawn(move || {
             let settings = settings().map_err(Failure::at("settings"));
             if let Err(failure) = settings.and_then(|settings| {
-                if settings.end_period {
+                if settings.end_period || !settings.remove_fillers {
                     send_update(
                         &worker_state,
                         &updates,
                         Update::RecordingOptions {
                             end_period: settings.end_period,
-                            cleanup: settings.cleanup,
+                            remove_fillers: settings.remove_fillers,
                         },
                     );
                 }
@@ -455,8 +450,8 @@ fn record(
     let mut draft = Draft { whole, kept };
     send_update(state, updates, Update::Transcript(draft.whole.text()));
     if !draft.whole.audio.is_empty() && state.load(Ordering::Acquire) != CANCELLED {
-        let mut provider = Codex::new(settings.clone(), locale)
-            .map_err(Failure::at("preparing audio recovery"))?;
+        let mut provider =
+            Codex::new(settings, locale).map_err(Failure::at("preparing audio recovery"))?;
         recover(
             &mut provider,
             &mut draft.whole,
@@ -472,21 +467,9 @@ fn record(
         return Err(Failure::at("microphone interrupted")(error.into()));
     }
     if state.load(Ordering::Acquire) != CANCELLED {
-        let completed = complete_recording(settings.cleanup, &draft.whole.text(), updates, |raw| {
-            crate::cleanup::run(&settings, locale, raw, || {
-                state.load(Ordering::Acquire) == CANCELLED
-            })
-        });
         draft.whole = Unfinished::default();
-        log.event(format_args!(
-            "finished{}",
-            if matches!(completed, Update::CleanupFailed(_)) {
-                ", cleanup failed"
-            } else {
-                ""
-            }
-        ));
-        send_update(state, updates, completed);
+        log.event(format_args!("finished"));
+        send_update(state, updates, Update::Done);
     }
     Ok(())
 }
@@ -494,21 +477,6 @@ fn record(
 fn send_update(state: &AtomicU8, updates: &Sender<Update>, update: Update) {
     if state.load(Ordering::Acquire) != CANCELLED {
         let _ = updates.send(update);
-    }
-}
-
-fn complete_recording(
-    enabled: bool,
-    raw: &str,
-    updates: &Sender<Update>,
-    cleanup: impl FnOnce(&str) -> Result<String, String>,
-) -> Update {
-    if !enabled || raw.trim().is_empty() || updates.send(Update::Cleaning).is_err() {
-        return Update::Done;
-    }
-    match cleanup(raw) {
-        Ok(text) => Update::Cleaned(text),
-        Err(error) => Update::CleanupFailed(error),
     }
 }
 
@@ -916,24 +884,30 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_is_called_once_for_successful_nonempty_opted_in_audio() {
-        let (updates, received) = mpsc::channel();
-        for (enabled, raw) in [(false, "some audio"), (true, " ")] {
-            assert!(matches!(
-                complete_recording(enabled, raw, &updates, |_| panic!("no turn expected")),
-                Update::Done
-            ));
-            assert!(received.try_recv().is_err());
-        }
-        let finish = complete_recording(true, "raw", &updates, |text| {
-            assert_eq!(text, "raw");
-            assert!(matches!(received.try_recv(), Ok(Update::Cleaning)));
-            Ok("clean".into())
-        });
-        assert!(matches!(finish, Update::Cleaned(text) if text == "clean"));
+    fn explicit_filter_opt_out_is_sent_even_without_a_period() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        std::fs::write(
+            &path,
+            "[transcription]\ncleanup = true\nremove_fillers = false\n",
+        )
+        .unwrap();
+        let session = Session::start_from_config(path, Locale::English);
+        let next = || {
+            session
+                .updates
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+        };
+        assert!(matches!(
+            next(),
+            Update::RecordingOptions {
+                end_period: false,
+                remove_fillers: false
+            }
+        ));
         assert!(
-            matches!(complete_recording(true, "raw", &updates, |_| Err("rate limit".into())),
-            Update::CleanupFailed(error) if error == "rate limit")
+            matches!(next(), Update::Failed(error) if error.contains("Cloud dictation is off"))
         );
     }
 
@@ -1152,7 +1126,7 @@ mod tests {
                     retryable: true,
                     ..TranscriptionError::permanent("timeout")
                 }),
-                Ok("Recovered.".into()),
+                Ok("Um, recovered.".into()),
             ]
             .into(),
         };
@@ -1172,7 +1146,7 @@ mod tests {
         assert_eq!(provider.attempts, 2);
         assert!(result.audio.is_empty());
         assert!(
-            matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Recovered. After.")
+            matches!(received.try_recv(), Ok(Update::Transcript(text)) if text == "Before. Um, recovered. After.")
         );
     }
 

@@ -1,5 +1,4 @@
 pub mod audio;
-mod cleanup;
 pub mod clipboard;
 pub mod codex;
 pub mod config;

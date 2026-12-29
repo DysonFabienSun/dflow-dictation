@@ -6,7 +6,7 @@ Download either or both executables under **Assets** and save them to a writable
 
 The executables are unsigned, so Windows SmartScreen may show “Windows protected your PC.” Compare the file’s SHA-256 hash with the digest on the release page before choosing **More info → Run anyway**.
 
-- **DFlow (`dflow.exe`)** runs in the Windows notification area without a terminal and dictates to the clipboard. Press **Ctrl+Shift+/** to start recording and see a live preview as words arrive. Press the shortcut again within 1.25 seconds, before any words appear, to discard. Once words appear or 1.25 seconds elapse, the button switches to **Stop & copy** and the shortcut stops and copies the transcript. Click **Dismiss ×** to close the preview.
+- **DFlow (`dflow.exe`)** runs in the Windows notification area without a terminal and dictates to the clipboard. Press **Ctrl+Shift+/** to start recording and see a live preview as words arrive. Press the shortcut again within 1.25 seconds, before DFlow recognizes speech, to discard. Once DFlow recognizes speech or 1.25 seconds elapse, the button switches to **Stop & copy** and the shortcut stops and copies the transcript. Click **Dismiss ×** to close the preview.
 - **DFlow Notes (`dflow-notes.exe`)** opens a saved note from any shell in Windows Terminal. You can also double-click it if Windows Terminal is your default terminal app. Click to place the caret, drag to select text, press **Ctrl+Space** to dictate, and press **Ctrl+C** to copy.
 
 Close both apps before upgrading. From 1.x: delete the old `dflow.exe` and `dflow-dictation.exe`, then save the new `dflow.exe` (DFlow) and `dflow-notes.exe` (DFlow Notes) in the same folder. Keep `config`, `cache` and `history`. Re-register MCP clients with `dflow-notes.exe`. Start with Windows carries over.
@@ -17,12 +17,14 @@ Install Codex CLI, run `codex login` with your ChatGPT account, and allow Window
 
 Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to check sign-in, choose a microphone, and run an optional test recording. The proxy starts disabled. Use **ChatGPT Voice Dictionary** to add or remove entries for your account. Changes also affect dictation in ChatGPT.
 
-**Clean up after dictation** is off by default and needs a current Codex CLI on PATH. Each cleanup runs one GPT-6 Luna request and uses additional tokens from your ChatGPT plan’s Codex allowance. The amount varies with the transcript and vocabulary. Applicable credits or billing may apply. [Codex usage and billing](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
+In the tray app’s **Settings → Transcript** or first-run setup, **Remove “um” and “uh”** starts checked. It filters the preview, clipboard, and history locally without an extra request. Clear it to keep hesitations. DFlow Notes and **Test dictation** keep the original text.
+
+The filter removes standalone `uh`, `uhm`, and stretched forms such as `umm` and `uhhh`, including initial capitals. In running text, `um` needs an adjacent comma or ellipsis, or a sentence-ending period right after it. DFlow keeps `un`, `UN`, `UM`, `um drei Uhr`, `uh!`, `um?`, quoted words, code in backticks, paths, identifiers, and Chinese fillers. **Add a period at the end** is a separate option, off by default.
 
 DFlow is unofficial and uses private ChatGPT endpoints through your Codex sign-in. Dictation audio goes to OpenAI at `chatgpt.com`, and the endpoints may change or stop working.
 
 ## Use the two apps together
 
-Both apps can run independently. Keep the executables in the same folder to share consent, microphone, Codex login path, proxy, and cleanup settings through `config/dflow.toml`. Both apps read the shared settings before each recording.
+Both apps can run independently. Keep the executables in the same folder to share consent, microphone, Codex login path, and proxy settings through `config/dflow.toml`. Both apps read the shared settings before each recording.
 
 DFlow Notes keeps its note separate from tray transcripts. To move a tray transcript into DFlow Notes, use **Copy last transcript** and paste it into the note.

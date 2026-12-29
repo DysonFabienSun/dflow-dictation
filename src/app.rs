@@ -39,7 +39,6 @@ enum Action {
     Settings,
     Setup,
     SetConsent(bool),
-    ToggleCleanup,
     TestDictation,
     Dictionary,
     ReloadDictionary,
@@ -251,7 +250,6 @@ enum DictationPhase {
     Pending,
     Live { quiet: bool, reconnecting: bool },
     Finishing,
-    Cleaning,
 }
 
 struct Dictation {
@@ -430,13 +428,6 @@ impl App {
                     locale.text("Transcribing… · Esc cancel", "正在转写… · Esc 取消"),
                     false,
                 ),
-                DictationPhase::Cleaning => (
-                    locale.text(
-                        "Cleaning up… · Esc skip cleanup",
-                        "正在润色… · Esc 跳过润色环节",
-                    ),
-                    false,
-                ),
             };
         }
         if let Some(notice) = &self.notice {
@@ -604,19 +595,6 @@ impl App {
                     self.note_changed(changed);
                 }
                 Update::Done => self.complete(),
-                Update::Cleaning => {
-                    dictation.phase = DictationPhase::Cleaning;
-                    break;
-                }
-                Update::Cleaned(text) => {
-                    let changed = self.editor.transcript(&mut dictation.range, &text);
-                    self.note_changed(changed);
-                    self.complete();
-                }
-                Update::CleanupFailed(error) => {
-                    self.notice = Some(error);
-                    self.complete();
-                }
                 Update::Failed(error) => {
                     let kept = dictation.session.kept().take();
                     let range = dictation.range.clone();
@@ -1029,16 +1007,12 @@ impl App {
     fn cancel(&mut self, how: &'static str) {
         if let Some(dictation) = &self.dictation {
             dictation.session.log_cancelled(how);
-            match dictation.phase {
-                DictationPhase::Cleaning => return self.complete(),
-                DictationPhase::Finishing => {
-                    self.waiting = Some(Interrupted {
-                        recording: dictation.session.kept(),
-                        range: dictation.range.clone(),
-                        revision: self.revision,
-                    });
-                }
-                _ => {}
+            if dictation.phase == DictationPhase::Finishing {
+                self.waiting = Some(Interrupted {
+                    recording: dictation.session.kept(),
+                    range: dictation.range.clone(),
+                    revision: self.revision,
+                });
             }
         }
         self.leave_range();
@@ -1352,18 +1326,6 @@ impl App {
                             self.panes.push(Pane::Menu(self.setup_menu()));
                         }
                     }
-                    Err(error) => self.notice = Some(error.restart_message(&self.config)),
-                }
-            }
-            Action::ToggleCleanup => {
-                let mut settings = self.config.settings.clone();
-                if let Err(error) = settings.require_dictation(locale) {
-                    self.notice = Some(error);
-                    return;
-                }
-                settings.cleanup = !settings.cleanup;
-                match self.config.save(settings) {
-                    Ok(()) => self.refresh_setup_menu(),
                     Err(error) => self.notice = Some(error.restart_message(&self.config)),
                 }
             }
@@ -1688,16 +1650,6 @@ impl App {
                     locale.text("Optional · result stays here", "可跳过 · 结果仅在此显示"),
                     Action::TestDictation,
                 ),
-                Row::new(
-                    locale.text("Clean up after dictation", "听写后自动 AI 润色"),
-                    if settings.cleanup {
-                        locale.text("On", "已启用")
-                    } else {
-                        locale.text("Off", "已关闭")
-                    },
-                    Action::ToggleCleanup,
-                )
-                .with_note(setup::cleanup_disclosure(locale)),
                 Row::new(
                     locale.text("Microphone", "麦克风"),
                     settings
@@ -2664,7 +2616,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_setup_keeps_disclosures_on_their_own_rows() {
+    fn enabled_setup_keeps_consent_and_dictionary() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(Config::load_for(
             directory.path().join("dflow.toml"),
@@ -2675,12 +2627,12 @@ mod tests {
         let menu = app.setup_menu();
         assert_eq!(menu.context, ["Test dictation · A test result."]);
         assert_eq!(menu.rows[menu.selected].note, None);
-        let cleanup = menu
-            .rows
-            .iter()
-            .find(|row| matches!(row.action, Action::ToggleCleanup))
-            .unwrap();
-        assert_eq!(cleanup.note, Some(setup::cleanup_disclosure(app.locale)));
+        assert!(
+            menu.rows
+                .iter()
+                .any(|row| matches!(row.action, Action::Dictionary))
+        );
+        assert_eq!(menu.rows.iter().filter(|row| row.note.is_some()).count(), 1);
         let consent = menu
             .rows
             .iter()
@@ -2815,7 +2767,7 @@ mod tests {
 
         send.send(Update::RecordingOptions {
             end_period: true,
-            cleanup: false,
+            remove_fillers: true,
         })
         .unwrap();
         for text in ["We should meet", "We should meet on Tuesday"] {
@@ -2966,8 +2918,8 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_updates_only_the_dictated_span_and_keeps_one_undo_step() {
-        for skip in [false, true] {
+    fn revisions_update_only_the_dictated_span_and_keep_one_undo_step() {
+        for cancel in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut app = test_app(Config::load(directory.path().join("dflow.toml")));
             app.editor = Editor::from_note("Left right".into(), 5);
@@ -2980,21 +2932,27 @@ mod tests {
                 range: 5..5,
                 restored: false,
             });
-            send.send(Update::Transcript("raw".into())).unwrap();
-            send.send(Update::Cleaning).unwrap();
-            send.send(Update::Cleaned("cleaned".into())).unwrap();
+            send.send(Update::RecordingOptions {
+                end_period: true,
+                remove_fillers: true,
+            })
+            .unwrap();
+            send.send(Update::Transcript("Um, send".into())).unwrap();
             app.tick();
-            assert_eq!(app.editor.text(), "Left raw right");
-            if skip {
+            assert_eq!(app.editor.text(), "Left Um, send right");
+            send.send(Update::Transcript("We should, um, ship".into()))
+                .unwrap();
+            send.send(Update::Done).unwrap();
+            if cancel {
                 app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             app.tick();
             assert_eq!(
                 app.editor.text(),
-                if skip {
-                    "Left raw right"
+                if cancel {
+                    "Left Um, send right"
                 } else {
-                    "Left cleaned right"
+                    "Left We should, um, ship right"
                 }
             );
             assert!(app.editor.undo());

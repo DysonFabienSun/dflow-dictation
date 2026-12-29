@@ -299,7 +299,6 @@ impl Layout {
         let left = match at {
             Column::Labels => self.left(),
             Column::Fields => self.fields(),
-            Column::Indented => self.left() + self.px(22),
         };
         let font = BarFont::new(self.dpi, NOTE, Style::Regular);
         let room = self.right() - left;
@@ -362,7 +361,6 @@ impl Layout {
 pub(super) enum Column {
     Labels,
     Fields,
-    Indented,
 }
 
 /// What a dialog adds to the frame: where its controls go.

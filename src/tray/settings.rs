@@ -44,7 +44,6 @@ const STARTUP: i32 = 106;
 const LAUNCH_PREVIEW: i32 = 107;
 const LANGUAGE: i32 = 108;
 const CONSENT: i32 = 109;
-const CLEANUP: i32 = 110;
 const TEST: i32 = 111;
 const DICTIONARY: i32 = 112;
 const TEST_RESULT: i32 = 113;
@@ -53,6 +52,7 @@ const CHECK_CHATGPT: i32 = 115;
 const NETWORK_STATUS: i32 = 116;
 const RESTART_NOW: i32 = 117;
 const END_PERIOD: i32 = 118;
+const REMOVE_FILLERS: i32 = 122;
 const REDUCE_MOTION: i32 = 119;
 const CHECK_UPDATE: i32 = 120;
 const AUTO_UPDATE: i32 = 121;
@@ -64,7 +64,6 @@ const RESTART_HINT: i32 = 205;
 const DICTATION_GROUP: i32 = 206;
 const CONSENT_STATUS: i32 = 207;
 const LOGIN_STATUS: i32 = 208;
-const CLEANUP_DISCLOSURE: i32 = 209;
 const GENERAL_GROUP: i32 = 210;
 const TRANSCRIPT_GROUP: i32 = 211;
 const CONNECTION_GROUP: i32 = 212;
@@ -176,12 +175,7 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
     layout.end_section();
 
     layout.section(TRANSCRIPT_GROUP, Glyph::Transcript, None);
-    layout.checks(&[END_PERIOD]);
-    layout.gap();
-    layout.checks(&[CLEANUP]);
-    layout.space(3);
-    layout.note(CLEANUP_DISCLOSURE, Role::Note, Column::Indented);
-    layout.space(2);
+    layout.checks(&[END_PERIOD, REMOVE_FILLERS]);
     layout.gap();
     layout.labelled(DICTIONARY_LABEL, DICTIONARY, Role::Button);
     layout.end_section();
@@ -491,10 +485,9 @@ impl Dialog {
                 locale.text("Add a period at the end", "在听写结果末尾添加句号"),
             ),
             (
-                CLEANUP,
-                locale.text("Clean up after dictation", "听写后自动 AI 润色"),
+                REMOVE_FILLERS,
+                locale.text("Remove “um” and “uh”", "过滤“um”和“uh”"),
             ),
-            (CLEANUP_DISCLOSURE, setup::cleanup_disclosure(locale)),
             (CONSENT_LABEL, locale.text("Cloud dictation", "云端听写")),
             (
                 DICTIONARY_LABEL,
@@ -546,8 +539,8 @@ impl Dialog {
         check(hwnd, PROXY_ON, settings.proxy.enabled);
         label_network_buttons(hwnd, locale);
         self.refresh_network(hwnd);
-        check(hwnd, CLEANUP, settings.cleanup);
         check(hwnd, END_PERIOD, settings.end_period);
+        check(hwnd, REMOVE_FILLERS, settings.remove_fillers);
         check(
             hwnd,
             STARTUP,
@@ -752,7 +745,6 @@ impl Dialog {
             enabled && !self.setup.stopping() && (!self.setup.busy() || self.setup.testing()),
         );
         enable(hwnd, DICTIONARY, enabled && !self.setup.busy());
-        enable(hwnd, CLEANUP, enabled);
         enable(hwnd, IDOK, !self.setup.testing());
         self.arrange(hwnd);
     }
@@ -962,10 +954,8 @@ impl Dialog {
         if let Some(language) = self.selected_language(hwnd) {
             settings.language = language;
         }
-        if settings.cloud_dictation == Some(true) {
-            settings.cleanup = checked(hwnd, CLEANUP);
-        }
         settings.end_period = checked(hwnd, END_PERIOD);
+        settings.remove_fillers = checked(hwnd, REMOVE_FILLERS);
 
         let previous = self.binding;
         let next = if previous.is_some_and(|binding| binding.hotkey == hotkey) {
@@ -1746,6 +1736,12 @@ mod tests {
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "在听写结果末尾添加句号");
         assert!(!checked(hwnd, END_PERIOD));
+        assert_eq!(get(hwnd, REMOVE_FILLERS), "过滤“um”和“uh”");
+        assert!(checked(hwnd, REMOVE_FILLERS));
+        assert_eq!(
+            unsafe { GetNextDlgTabItem(hwnd, GetDlgItem(hwnd, END_PERIOD), 0) },
+            unsafe { GetDlgItem(hwnd, REMOVE_FILLERS) }
+        );
         assert_ne!(
             unsafe {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetDlgItem(
@@ -1784,6 +1780,9 @@ mod tests {
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert!(!restart_shown());
         select_language(1);
+        unsafe { SendDlgItemMessageW(hwnd, REMOVE_FILLERS, BM_CLICK, 0, 0) };
+        assert!(!checked(hwnd, REMOVE_FILLERS));
+        assert!(Config::load(path.clone()).settings.remove_fillers);
         unsafe { SendDlgItemMessageW(hwnd, END_PERIOD, BM_CLICK, 0, 0) };
         assert!(checked(hwnd, END_PERIOD));
         unsafe { SendDlgItemMessageW(hwnd, REDUCE_MOTION, BM_CLICK, 0, 0) };
@@ -1793,6 +1792,7 @@ mod tests {
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
         assert!(dialog.config.settings.end_period);
+        assert!(!dialog.config.settings.remove_fillers);
         dialog.populate(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "Interface language");
         assert_eq!(get(hwnd, STARTUP), "Start with Windows");
@@ -1802,6 +1802,8 @@ mod tests {
         assert!(checked(hwnd, REDUCE_MOTION));
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, END_PERIOD), "Add a period at the end");
+        assert_eq!(get(hwnd, REMOVE_FILLERS), "Remove “um” and “uh”");
+        assert!(!checked(hwnd, REMOVE_FILLERS));
         assert!(checked(hwnd, END_PERIOD));
         unsafe { DestroyWindow(hwnd) };
     }

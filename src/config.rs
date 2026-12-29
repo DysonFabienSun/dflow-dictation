@@ -17,8 +17,8 @@ pub struct Settings {
     pub hold_delay_ms: u32,
     pub auth_path: Option<PathBuf>,
     pub cloud_dictation: Option<bool>,
-    pub cleanup: bool,
     pub end_period: bool,
+    pub remove_fillers: bool,
     pub proxy: ProxySettings,
 }
 
@@ -44,8 +44,8 @@ impl Default for Settings {
             hold_delay_ms: DEFAULT_HOLD_DELAY_MS,
             auth_path: None,
             cloud_dictation: None,
-            cleanup: false,
             end_period: false,
+            remove_fillers: true,
             proxy: ProxySettings::default(),
         }
     }
@@ -389,8 +389,12 @@ impl Config {
         {
             table.remove("cloud_dictation");
         }
-        document["transcription"]["cleanup"] = value(settings.cleanup);
+        // Retire the old option only on a normal settings save.
+        if let Some(table) = document["transcription"].as_table_like_mut() {
+            table.remove("cleanup");
+        }
         document["transcription"]["end_period"] = value(settings.end_period);
+        document["transcription"]["remove_fillers"] = value(settings.remove_fillers);
         document["proxy"]["url"] = value(settings.proxy.url.as_str());
         document["proxy"]["enabled"] = value(settings.proxy.enabled);
 
@@ -498,8 +502,8 @@ fn parse_settings(
             .unwrap_or(DEFAULT_HOLD_DELAY_MS),
         auth_path: string(transcription, "codex_auth_path", locale)?.map(PathBuf::from),
         cloud_dictation: boolean(transcription, "cloud_dictation", locale)?,
-        cleanup: boolean(transcription, "cleanup", locale)?.unwrap_or(false),
         end_period: boolean(transcription, "end_period", locale)?.unwrap_or(false),
+        remove_fillers: boolean(transcription, "remove_fillers", locale)?.unwrap_or(true),
         proxy: ProxySettings {
             url: parse_proxy_url(
                 string(proxy, "url", locale)?.unwrap_or(DEFAULT_PROXY),
@@ -705,7 +709,6 @@ mod tests {
         let mut scratchpad = Config::load(path.clone());
         let mut tray = Config::load(path.clone());
         assert_eq!(scratchpad.settings.cloud_dictation, None);
-        assert!(!scratchpad.settings.cleanup);
         let decline = Settings {
             cloud_dictation: Some(false),
             ..scratchpad.settings.clone()
@@ -724,7 +727,6 @@ mod tests {
         tray.save(accept).unwrap();
         let scratchpad = Config::load(path.clone());
         assert_eq!(scratchpad.settings.cloud_dictation, Some(true));
-        assert!(!scratchpad.settings.cleanup);
         assert!(fs::read_to_string(&path).unwrap().contains("extra = 1"));
 
         let invalid = "[transcription]\ncloud_dictation = \"yes\"\n";
@@ -748,8 +750,12 @@ mod tests {
         let mut tray = Config::load(tray);
         assert_eq!(tray.tray_hotkey().unwrap(), Hotkey::default());
         assert!(tray.tray_launch_preview().unwrap());
+        assert!(tray.settings.remove_fillers);
         tray.save_tray(
-            tray.settings.clone(),
+            Settings {
+                remove_fillers: false,
+                ..tray.settings.clone()
+            },
             TraySettings {
                 hotkey: alternate,
                 show_launch_preview: false,
@@ -764,6 +770,7 @@ mod tests {
         scratchpad.save(settings).unwrap();
         let shared = Config::load(scratchpad.path);
         assert_eq!(shared.settings.hold_delay_ms, 300);
+        assert!(!shared.settings.remove_fillers);
         assert_eq!(shared.tray_hotkey().unwrap(), alternate);
         assert!(!shared.tray_launch_preview().unwrap());
         assert_eq!(shared.tray_check_updates(), Ok(false));
@@ -785,16 +792,58 @@ mod tests {
         config.save(settings).unwrap();
         let reloaded = Config::load(path.clone());
         assert!(reloaded.settings.end_period);
-        assert!(reloaded.settings.cleanup);
         assert!(fs::read_to_string(&path).unwrap().contains("extra = 7"));
 
-        for key in ["cleanup", "end_period"] {
+        for key in ["end_period", "remove_fillers"] {
             let invalid = format!("[transcription]\n{key} = \"oops\"\n");
             fs::write(&path, &invalid).unwrap();
-            let config = Config::load_for(path.clone(), Some(Locale::English));
-            assert!(config.error.unwrap().contains(key));
+            let mut config = Config::load_for(path.clone(), Some(Locale::English));
+            assert!(config.error.as_ref().unwrap().contains(key));
+            assert!(config.save(config.settings.clone()).is_err());
             assert!(!config.settings.end_period);
             assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn a_conflict_or_broken_file_leaves_legacy_settings_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        let original = "[transcription]\ncleanup = true\nremove_fillers = false\n";
+        fs::write(&path, original).unwrap();
+        let mut stale = Config::load(path.clone());
+        assert!(!stale.settings.remove_fillers);
+        let modified = format!("{original}extra = 8\n");
+        fs::write(&path, &modified).unwrap();
+        assert!(matches!(
+            stale.save(Settings::default()),
+            Err(SaveError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified);
+        let broken = format!("{modified}[");
+        fs::write(&path, &broken).unwrap();
+        let mut invalid = Config::load(path.clone());
+        assert!(invalid.save(Settings::default()).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), broken);
+    }
+
+    #[test]
+    fn retired_cleanup_is_ignored_until_an_ordinary_settings_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        for legacy in ["", "cleanup = true", "cleanup = false", "cleanup = 'oops'"] {
+            let original = format!("[transcription]\n{legacy}\nextra = 7\n");
+            fs::write(&path, &original).unwrap();
+            let mut config = Config::load(path.clone());
+            assert!(config.error.is_none());
+            assert!(config.settings.remove_fillers);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            config.save_preview_anchor(Some((0.5, 0.5))).unwrap();
+            assert!(fs::read_to_string(&path).unwrap().contains(legacy));
+            config.save(config.settings.clone()).unwrap();
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(!saved.contains("cleanup"));
+            assert!(saved.contains("extra = 7"));
         }
     }
 
