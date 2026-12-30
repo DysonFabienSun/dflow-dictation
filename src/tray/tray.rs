@@ -22,6 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
+    rc::Rc,
     sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
 };
@@ -68,7 +69,34 @@ const MOVE_PREVIEW: u32 = 7;
 const DICTIONARY: u32 = 8;
 
 thread_local! {
+    // Windows can run a second message pump inside a Settings control
+    // (for example, the standard Edit menu). Lend it the outer loop's
+    // single owner only for the duration of native dispatch.
+    static NATIVE_DISPATCH: Cell<Option<NativeDispatch>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+struct NativeDispatch {
+    app: Box<App>,
+    tray_requested: bool,
+}
+
+/// The form and the tray share one set of native registrations. A replacement
+/// is reserved before writing the file but cannot stop the current recording.
+#[derive(Default)]
+pub(super) struct Shortcuts {
+    pub active: Cell<Option<Binding>>,
+    pub reserved: Cell<Option<Binding>>,
+}
+
+impl Shortcuts {
+    pub fn activate_reserved(&self, hwnd: HWND) {
+        if let Some(next) = self.reserved.take()
+            && let Some(old) = self.active.replace(Some(next))
+        {
+            unsafe { UnregisterHotKey(hwnd, old.id) };
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +338,7 @@ unsafe extern "system" fn raise_popup(hwnd: HWND, handle: LPARAM) -> i32 {
 }
 
 struct App {
+    settings: Option<settings::Window>,
     menu: Option<TrayMenu>,
     dictionary: Option<mpsc::Receiver<Result<Settings, String>>>,
     locale: Locale,
@@ -336,7 +365,8 @@ struct App {
     path: PathBuf,
     history: History,
     history_pending: usize,
-    binding: Option<Binding>,
+    shortcuts: Rc<Shortcuts>,
+    reload_settings: bool,
     recording: Option<Recording>,
     hold: Option<DictationHold>,
     last_transcript: Option<String>,
@@ -518,7 +548,8 @@ pub fn run(mut config: Config) -> Result<(), String> {
         path: config.path.clone(),
         history: History::new(history_directory(&config.path).unwrap_or_default()),
         history_pending: 0,
-        binding: None,
+        shortcuts: Rc::default(),
+        reload_settings: false,
         recording: None,
         hold: None,
         last_transcript: None,
@@ -535,6 +566,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         ),
         update_hover: UpdateHover::default(),
         copies_pending: VecDeque::new(),
+        settings: None,
         menu: None,
         dictionary: None,
         timer: false,
@@ -557,7 +589,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
         .tray_hotkey()
         .and_then(|hotkey| Binding::register(hwnd, hotkey, 1, locale));
     match binding {
-        Ok(binding) => app.binding = Some(binding),
+        Ok(binding) => app.shortcuts.active.set(Some(binding)),
         Err(error) => app.error_notice_for(&error, SHORT_NOTICE_TIME),
     }
     if !app.add_icon() {
@@ -581,12 +613,11 @@ pub fn run(mut config: Config) -> Result<(), String> {
                 choice.proxy = proxy;
                 match config.save(choice) {
                     Ok(()) if enabled => {
-                        if settings::open(
+                        if settings::wizard(
                             hwnd,
                             &config.path,
-                            &mut app.binding,
+                            app.shortcuts.clone(),
                             locale,
-                            true,
                             &app.updates,
                         ) {
                             unsafe { PostMessageW(hwnd, RESTART_APP, 0, 0) };
@@ -605,7 +636,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
     if let Some(error) = config.error.as_deref() {
         app.error_notice_for(error, SHORT_NOTICE_TIME);
     } else if config.settings.cloud_dictation == Some(true)
-        && let Some(binding) = app.binding
+        && let Some(binding) = app.shortcuts.active.get()
     {
         match config.tray_launch_preview() {
             Ok(true) => app.show_launch_preview(binding.hotkey),
@@ -615,6 +646,7 @@ pub fn run(mut config: Config) -> Result<(), String> {
     }
     app.sync_timer();
 
+    let mut app = Box::new(app);
     let mut msg = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
@@ -622,84 +654,39 @@ pub fn run(mut config: Config) -> Result<(), String> {
             0 => break,
             _ => {}
         }
-        if msg.hwnd == hwnd {
-            if app.handle_preview_drag(&msg) {
-                app.sync_timer();
-                continue;
-            }
-            match msg.message {
-                WM_HOTKEY
-                    if app
-                        .binding
-                        .is_some_and(|binding| msg.wParam == binding.id as usize) =>
-                {
-                    app.dictation_key_pressed()
-                }
-                PREVIEW_HOLD if msg.lParam as HWND == app.preview_shortcut => {
-                    app.begin_button_hold();
-                }
-                PREVIEW_ACTION
-                    if msg.lParam as HWND == app.preview_shortcut
-                        || msg.lParam as HWND == app.copy_shortcut
-                        || msg.lParam as HWND == app.restore_shortcut =>
-                {
-                    app.activate_preview_shortcut(msg.wParam as isize);
-                }
-                PREVIEW_UPDATE if msg.lParam as HWND == app.pill => app.activate_update(),
-                WM_TIMER if msg.wParam == TIMER => app.tick(),
-                OPEN_MENU => app.open_menu(),
-                MENU_CLOSED => app.menu_closed(msg.wParam as HMENU),
-                RELEASE_MENU => app.release_menu(msg.wParam as HMENU),
-                id @ (WM_MENUCOMMAND | MENU_COMMAND | RESTART_APP) => {
-                    if id == RESTART_APP || app.menu_command(msg.lParam as HMENU, msg.wParam as u32)
-                    {
-                        let error = match std::env::current_exe() {
-                            Ok(exe) => {
-                                let binding = app.binding.take();
-                                if let Some(binding) = binding {
-                                    unsafe { UnregisterHotKey(hwnd, binding.id) };
-                                }
-                                // Release these before the replacement initializes.
-                                drop(single_instance);
-                                match Command::new(exe).spawn() {
-                                    Ok(_) => break,
-                                    Err(error) => {
-                                        let Some(handle) = acquire_single_instance()? else {
-                                            return Ok(());
-                                        };
-                                        single_instance = handle;
-                                        if let Some(binding) = binding {
-                                            app.binding = Binding::register(
-                                                hwnd,
-                                                binding.hotkey,
-                                                binding.id,
-                                                locale,
-                                            )
-                                            .ok();
-                                        }
-                                        error
-                                    }
-                                }
+        let restart;
+        (app, restart) = app.dispatch(&mut msg);
+        if restart {
+            app.settings.take();
+            app.shortcuts.activate_reserved(hwnd);
+            let error = match std::env::current_exe() {
+                Ok(exe) => {
+                    let binding = app.shortcuts.active.take();
+                    if let Some(binding) = binding {
+                        unsafe { UnregisterHotKey(hwnd, binding.id) };
+                    }
+                    // Release these before the replacement initializes.
+                    drop(single_instance);
+                    match Command::new(exe).spawn() {
+                        Ok(_) => break,
+                        Err(error) => {
+                            let Some(handle) = acquire_single_instance()? else {
+                                return Ok(());
+                            };
+                            single_instance = handle;
+                            if let Some(binding) = binding {
+                                app.shortcuts.active.set(
+                                    Binding::register(hwnd, binding.hotkey, binding.id, locale)
+                                        .ok(),
+                                );
                             }
-                            Err(error) => error,
-                        };
-                        app.restart_failed(&error);
+                            error
+                        }
                     }
                 }
-                RESTORE_ICON => {
-                    app.dismiss_menu();
-                    app.add_icon();
-                }
-                _ => unsafe {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                },
-            }
-        } else {
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+                Err(error) => error,
+            };
+            app.restart_failed(&error);
         }
         app.sync_timer();
     }
@@ -708,6 +695,32 @@ pub fn run(mut config: Config) -> Result<(), String> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY | WM_TIMER | OPEN_MENU => {
+            // Normal delivery is consumed by App::dispatch. Only messages
+            // dispatched by a nested Windows loop reach this procedure.
+            if let Some(mut dispatch) = NATIVE_DISPATCH.take() {
+                let app = &mut dispatch.app;
+                if hwnd == app.hwnd && !settings::modal_active() {
+                    let recording = app.active_recording();
+                    match msg {
+                        WM_HOTKEY => app.hotkey(wp),
+                        WM_TIMER if wp == TIMER => app.tick(),
+                        OPEN_MENU => dispatch.tray_requested = true,
+                        _ => {}
+                    }
+                    app.sync_timer();
+                    // Let outer dispatch apply registration and control changes
+                    // on a session boundary before accepting more input.
+                    if dispatch.tray_requested || recording != app.active_recording() {
+                        unsafe {
+                            EndMenu();
+                        }
+                    }
+                }
+                NATIVE_DISPATCH.set(Some(dispatch));
+            }
+            0
+        }
         WM_DESTROY => {
             unsafe {
                 PostQuitMessage(0);
@@ -734,8 +747,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     WM_LBUTTONUP | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT
                 )
             {
-                unsafe {
-                    PostMessageW(hwnd, OPEN_MENU, 0, 0);
+                if !settings::activate_modal() {
+                    unsafe {
+                        PostMessageW(hwnd, OPEN_MENU, 0, 0);
+                    }
                 }
             }
             0
@@ -755,6 +770,116 @@ fn key_down(key: u32) -> bool {
 }
 
 impl App {
+    fn hotkey(&mut self, id: WPARAM) {
+        if self
+            .shortcuts
+            .active
+            .get()
+            .is_some_and(|binding| id == binding.id as usize)
+            && (self.recording.is_some()
+                || !self
+                    .settings
+                    .as_ref()
+                    .is_some_and(settings::Window::testing))
+        {
+            self.dictation_key_pressed();
+        }
+    }
+
+    fn dispatch(mut self: Box<Self>, msg: &mut MSG) -> (Box<Self>, bool) {
+        if msg.hwnd == self.hwnd {
+            if self.handle_preview_drag(msg) {
+                return (self, false);
+            }
+            match msg.message {
+                WM_HOTKEY => self.hotkey(msg.wParam),
+                PREVIEW_HOLD if msg.lParam as HWND == self.preview_shortcut => {
+                    self.begin_button_hold();
+                }
+                PREVIEW_ACTION
+                    if msg.lParam as HWND == self.preview_shortcut
+                        || msg.lParam as HWND == self.copy_shortcut
+                        || msg.lParam as HWND == self.restore_shortcut =>
+                {
+                    self.activate_preview_shortcut(msg.wParam as isize);
+                }
+                PREVIEW_UPDATE if msg.lParam as HWND == self.pill => self.activate_update(),
+                WM_TIMER if msg.wParam == TIMER => {
+                    self.tick();
+                    // A dictionary dialog must only start from the outer loop.
+                    self.poll_dictionary();
+                }
+                OPEN_MENU => self.open_menu(),
+                MENU_CLOSED => self.menu_closed(msg.wParam as HMENU),
+                RELEASE_MENU => self.release_menu(msg.wParam as HMENU),
+                id @ (WM_MENUCOMMAND | MENU_COMMAND | RESTART_APP) => {
+                    if id == RESTART_APP
+                        || self.menu_command(msg.lParam as HMENU, msg.wParam as u32)
+                    {
+                        return (self, true);
+                    }
+                }
+                RESTORE_ICON => {
+                    self.dismiss_menu();
+                    self.add_icon();
+                }
+                _ => unsafe {
+                    TranslateMessage(msg);
+                    DispatchMessageW(msg);
+                },
+            }
+        } else {
+            let dialog = self.settings.as_ref().map(settings::Window::hwnd);
+            // No borrow of App or Window crosses native dispatch. A callback
+            // takes the box out before doing any work, so further reentry
+            // cannot borrow it or consume the same gesture twice.
+            NATIVE_DISPATCH.set(Some(NativeDispatch {
+                app: self,
+                tray_requested: false,
+            }));
+            if !dialog.is_some_and(|hwnd| unsafe { IsDialogMessageW(hwnd, msg) != 0 }) {
+                unsafe {
+                    TranslateMessage(msg);
+                    DispatchMessageW(msg);
+                }
+            }
+            let dispatch = NATIVE_DISPATCH.take().unwrap();
+            self = dispatch.app;
+            if dispatch.tray_requested {
+                self.open_menu();
+            }
+        }
+        let restart = self.sync_settings();
+        (self, restart)
+    }
+
+    fn sync_settings(&mut self) -> bool {
+        let mut restart = false;
+        if let Some(window) = &self.settings {
+            window.sync_recording(self.recording.as_ref().map(|r| &r.session));
+            if window.hwnd().is_null() {
+                restart = window.restart();
+                self.settings.take();
+                self.reload_settings = true;
+            }
+        }
+        if self.recording.is_none() && self.reload_settings {
+            self.reload_settings = false;
+            self.shortcuts.activate_reserved(self.hwnd);
+            self.reduce_motion = Config::load_for(self.path.clone(), Some(self.locale))
+                .tray_reduce_motion()
+                .unwrap_or(false);
+            if let Some(content) = &self.preview_content {
+                self.update_ruler(content, Instant::now());
+            }
+            self.set_tooltip();
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &self.icon);
+            }
+        }
+        restart
+    }
+
     fn add_icon(&mut self) -> bool {
         self.set_tooltip();
         if unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) } == 0 {
@@ -768,7 +893,7 @@ impl App {
     }
 
     fn set_tooltip(&mut self) {
-        let label = if let Some(binding) = self.binding {
+        let label = if let Some(binding) = self.shortcuts.active.get() {
             match self.locale {
                 Locale::English => {
                     format!("DFlow · {} to start or finish", binding.hotkey)
@@ -804,7 +929,9 @@ impl App {
             }
             return;
         }
-        let Some(binding) = self.binding else { return };
+        let Some(binding) = self.shortcuts.active.get() else {
+            return;
+        };
         if key_down(binding.hotkey.key) {
             self.begin_hold(HoldInput::Hotkey(binding.hotkey.key), now);
         } else {
@@ -1169,7 +1296,6 @@ impl App {
             self.update_ruler(content, now);
         }
         self.keep_overlay_on_top();
-        self.poll_dictionary();
     }
 
     /// Other topmost windows (the taskbar, the Alt+Tab switcher, an always-on-top
@@ -1491,6 +1617,14 @@ impl App {
         self.recording.as_ref().map(|_| self.recording_id)
     }
 
+    fn can_open_dictionary(&self) -> bool {
+        self.recording.is_none()
+            && !self
+                .settings
+                .as_ref()
+                .is_some_and(settings::Window::testing)
+    }
+
     fn open_menu(&mut self) {
         if let Some(menu) = &mut self.menu {
             // Explorer can report a single click twice. Only queue a reopen
@@ -1532,11 +1666,7 @@ impl App {
                 self.recording.is_some(),
             ),
             (0, "", false),
-            (
-                SETTINGS,
-                self.locale.text("Settings", "设置"),
-                self.recording.is_none(),
-            ),
+            (SETTINGS, self.locale.text("Settings", "设置"), true),
             (
                 MOVE_PREVIEW,
                 self.locale.text("Move preview", "移动预览条"),
@@ -1545,7 +1675,7 @@ impl App {
             (
                 DICTIONARY,
                 settings::dictionary_label(self.locale),
-                self.recording.is_none(),
+                self.can_open_dictionary(),
             ),
             (0, "", false),
             (
@@ -1643,14 +1773,15 @@ impl App {
         let command = unsafe { GetMenuItemID(handle, index as i32) };
         self.menu.take();
         match command {
-            SETTINGS | DICTIONARY if self.recording.is_none() => {
-                if self.move_preview
-                    || !self.preview_shortcut.is_null()
-                        && unsafe {
-                            GetWindowLongPtrW(self.preview_shortcut, GWLP_USERDATA)
-                                == PreviewBadge::Dismiss as isize
-                                && IsWindowVisible(self.preview_shortcut) != 0
-                        }
+            SETTINGS | DICTIONARY if command == SETTINGS || self.can_open_dictionary() => {
+                if self.recording.is_none()
+                    && (self.move_preview
+                        || !self.preview_shortcut.is_null()
+                            && unsafe {
+                                GetWindowLongPtrW(self.preview_shortcut, GWLP_USERDATA)
+                                    == PreviewBadge::Dismiss as isize
+                                    && IsWindowVisible(self.preview_shortcut) != 0
+                            })
                 {
                     self.hide();
                 }
@@ -1664,26 +1795,22 @@ impl App {
                     });
                     return false;
                 }
-                let restart = settings::open(
-                    self.hwnd,
-                    &self.path,
-                    &mut self.binding,
-                    self.locale,
-                    false,
-                    &self.updates,
-                );
-                self.reduce_motion = Config::load_for(self.path.clone(), Some(self.locale))
-                    .tray_reduce_motion()
-                    .unwrap_or(false);
-                if let Some(content) = &self.preview_content {
-                    self.update_ruler(content, Instant::now());
-                }
-                self.set_tooltip();
-                unsafe {
-                    Shell_NotifyIconW(NIM_MODIFY, &self.icon);
-                }
-                if restart {
-                    return true;
+                if let Some(window) = &self.settings {
+                    window.activate();
+                } else {
+                    match settings::Window::open(
+                        self.hwnd,
+                        &self.path,
+                        self.shortcuts.clone(),
+                        self.locale,
+                        &self.updates,
+                    ) {
+                        Ok(window) => self.settings = Some(window),
+                        Err(error) => {
+                            let hint = self.locale.text("Could not open settings.", "无法打开设置");
+                            self.settings_error(&format!("{hint} {error}"));
+                        }
+                    }
                 }
             }
             MOVE_PREVIEW if self.recording.is_none() => self.show_move_preview(),
@@ -1714,7 +1841,7 @@ impl App {
             Ok(result) => result,
         };
         self.dictionary = None;
-        if self.recording.is_none()
+        if self.can_open_dictionary()
             && let Err(error) = result.and_then(|settings| {
                 settings::open_dictionary(self.hwnd, self.path.clone(), settings, self.locale)
             })
@@ -1866,9 +1993,16 @@ impl App {
     }
 
     fn save_preview_anchor(&mut self) -> bool {
-        let mut config = Config::load_for(self.path.clone(), Some(self.locale));
-        if let Err(error) = config.save_preview_anchor(self.preview_anchor) {
-            self.error_notice(&error.restart_message(&config));
+        let result = if let Some(window) = &self.settings {
+            window.save_preview_anchor(self.preview_anchor)
+        } else {
+            let mut config = Config::load_for(self.path.clone(), Some(self.locale));
+            config
+                .save_preview_anchor(self.preview_anchor)
+                .map_err(|error| error.restart_message(&config))
+        };
+        if let Err(error) = result {
+            self.settings_error(&error);
             return false;
         }
         true
@@ -2002,7 +2136,7 @@ impl App {
         bar: RECT,
         dpi: i32,
     ) {
-        let hotkey = self.binding.map(|binding| binding.hotkey);
+        let hotkey = self.shortcuts.active.get().map(|binding| binding.hotkey);
         let side_badge = if state == BarState::MovePreview {
             Some(PreviewBadge::MoveReset)
         } else if state != BarState::Notice && self.last_transcript.is_some() {
@@ -2066,7 +2200,7 @@ impl App {
         (left, top, width): (i32, i32, i32),
         dpi: i32,
     ) {
-        let hotkey = self.binding.map(|binding| binding.hotkey);
+        let hotkey = self.shortcuts.active.get().map(|binding| binding.hotkey);
         let label = wide(&badge.label(hotkey, self.locale));
         let height = scale_preview(STRIP_HEIGHT, dpi);
         unsafe {
@@ -2121,6 +2255,24 @@ impl App {
         self.completed_preview = None;
         self.indicator(text, BarState::Notice, None);
         self.status_until = Some(Instant::now() + duration);
+    }
+
+    fn settings_error(&mut self, text: &str) {
+        if self.recording.is_none() {
+            self.error_notice(text);
+            return;
+        }
+        // An open/position error must not replace the live bar and its Stop button.
+        let mut notice = self.icon;
+        notice.uFlags = NIF_INFO;
+        notice.dwInfoFlags = NIIF_WARNING;
+        for (slot, unit) in notice.szInfo.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+        notice.szInfo[notice.szInfo.len() - 1] = 0;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &notice);
+        }
     }
 
     fn error_notice(&mut self, text: &str) {
@@ -2184,9 +2336,11 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.dismiss_menu();
+        self.settings.take();
+        self.shortcuts.activate_reserved(self.hwnd);
         self.recording.take();
         unsafe {
-            if let Some(binding) = self.binding {
+            if let Some(binding) = self.shortcuts.active.get() {
                 UnregisterHotKey(self.hwnd, binding.id);
             }
             Shell_NotifyIconW(NIM_DELETE, &self.icon);
@@ -2348,7 +2502,11 @@ mod tests {
                 ),
                 history: History::new(directory.path().join("history")),
                 history_pending: 0,
-                binding: Some(Binding { id: 1, hotkey }),
+                shortcuts: Rc::new(Shortcuts {
+                    active: Cell::new(Some(Binding { id: 1, hotkey })),
+                    ..Default::default()
+                }),
+                reload_settings: false,
                 recording: None,
                 hold: None,
                 last_transcript: None,
@@ -2359,6 +2517,7 @@ mod tests {
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
+                settings: None,
                 menu: None,
                 dictionary: None,
                 timer: false,
@@ -2640,7 +2799,8 @@ mod tests {
             updates: UpdateService::new(directory.join("config/dflow.toml"), Locale::English, true),
             history: History::new(directory.join("history")),
             history_pending: 0,
-            binding: None,
+            shortcuts: Rc::default(),
+            reload_settings: false,
             recording: None,
             hold: None,
             last_transcript: Some("Completed transcript.".into()),
@@ -2651,12 +2811,67 @@ mod tests {
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
+            settings: None,
             menu: None,
             dictionary: None,
             timer: false,
             foreground: null_mut(),
             update_hover: UpdateHover::default(),
         }
+    }
+
+    #[test]
+    fn nested_dispatch_ticks_the_preview_and_stops_the_current_recording() {
+        // Simulate the two messages a native menu dispatches to the tray
+        // owner while normal dispatch is inside a Settings control.
+        unsafe extern "system" fn nested(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            id: usize,
+            owner: usize,
+        ) -> LRESULT {
+            if msg == WM_APP {
+                unsafe {
+                    RemoveWindowSubclass(hwnd, Some(nested), id);
+                    window_proc(owner as HWND, WM_TIMER, TIMER, 0);
+                    window_proc(owner as HWND, WM_HOTKEY, 1, 0);
+                }
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (clipboard, writes, _feedback) = Clipboard::test_sink();
+        let mut app = Box::new(preview_test_app(directory.path(), clipboard));
+        let (session, updates) = Session::test_channel();
+        app.recording = Some(Recording::new(session, Instant::now()));
+        app.shortcuts.active.set(Some(Binding {
+            id: 1,
+            hotkey: Hotkey {
+                modifiers: 0,
+                key: 0,
+            },
+        }));
+        updates.send(Update::Transcript("Ready".into())).unwrap();
+        assert_ne!(
+            unsafe { SetWindowSubclass(app.pill, Some(nested), 1, app.hwnd as usize) },
+            0
+        );
+        let mut message = MSG {
+            hwnd: app.pill,
+            message: WM_APP,
+            ..Default::default()
+        };
+        let (app, restart) = app.dispatch(&mut message);
+        app.shortcuts.active.set(None);
+        assert!(!restart && writes.try_recv().is_err());
+        let recording = app.recording.as_ref().unwrap();
+        assert!(recording.phase.transcribing());
+        assert_eq!(recording.transcript(), "Ready");
+        assert_eq!(app.preview_content.as_ref().unwrap().text, "Ready");
+        assert!(NATIVE_DISPATCH.take().is_none());
     }
 
     #[test]
@@ -3065,10 +3280,10 @@ mod tests {
 
             app.last_transcript = Some("Previous result".into());
             for hotkey in ["Ctrl+Shift+/", "Ctrl+Shift+Alt+Win+Space"] {
-                app.binding = Some(Binding {
+                app.shortcuts.active.set(Some(Binding {
                     id: 1,
                     hotkey: hotkey.parse().unwrap(),
-                });
+                }));
                 app.recording = None;
                 app.hide();
                 let _send = start(&mut app, Phase::Recording);
@@ -3213,7 +3428,8 @@ mod tests {
             ),
             history: History::new(directory.path().join("history")),
             history_pending: 0,
-            binding: None,
+            shortcuts: Rc::default(),
+            reload_settings: false,
             recording: Some(recording),
             hold: None,
             last_transcript: Some("Prior transcript.".into()),
@@ -3224,6 +3440,7 @@ mod tests {
             partial_error: None,
             clipboard,
             copies_pending: VecDeque::new(),
+            settings: None,
             menu: None,
             dictionary: None,
             timer: false,
@@ -3507,7 +3724,8 @@ mod tests {
                 updates: UpdateService::new(root.join("config/dflow.toml"), Locale::English, true),
                 history: History::new(root.join("unused")),
                 history_pending: 0,
-                binding: None,
+                shortcuts: Rc::default(),
+                reload_settings: false,
                 recording: Some(Recording {
                     can_stop: true,
                     listening: true,
@@ -3522,6 +3740,7 @@ mod tests {
                 partial_error: None,
                 clipboard,
                 copies_pending: VecDeque::new(),
+                settings: None,
                 menu: None,
                 dictionary: None,
                 timer: false,

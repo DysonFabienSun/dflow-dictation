@@ -3,7 +3,7 @@ use super::{
     overlay::BarState,
     paint::Glyph,
     ruler::{self, LevelHistory},
-    tray::{Binding, instance, message, open_release, wide},
+    tray::{Binding, Shortcuts, instance, message, open_release, wide},
 };
 use dflow::{
     audio,
@@ -15,9 +15,11 @@ use dflow::{
     update::{self, UpdateService, Version},
 };
 use std::{
+    cell::{Cell, RefCell},
     io,
     path::{Path, PathBuf},
     ptr::null_mut,
+    rc::Rc,
     sync::mpsc,
     time::Instant,
 };
@@ -25,10 +27,11 @@ use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM},
     System::Registry::*,
     UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Input::KeyboardAndMouse::{
-            EnableWindow, GetKeyState, SetFocus, UnregisterHotKey, VK_CONTROL, VK_ESCAPE,
-            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
-            VK_RWIN, VK_SHIFT,
+            EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, UnregisterHotKey, VK_CONTROL,
+            VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+            VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -87,7 +90,10 @@ const LEGACY_RUN_NAME: &str = "DFlow Tray";
 struct Dialog {
     owner: HWND,
     config: Config,
-    binding: Option<Binding>,
+    shortcuts: Rc<Shortcuts>,
+    recording: bool,
+    reading: bool,
+    save_pending: bool,
     hotkey: Hotkey,
     /// The registered shortcut, released while a new one is captured so that
     /// pressing it reaches the dialog instead of starting dictation.
@@ -242,53 +248,159 @@ fn arrange_settings(hwnd: HWND, layout: &mut Layout) {
     );
 }
 
-/// Shows the settings dialog. Returns true when the user saved and asked to
-/// restart DFlow now.
-pub fn open(
+/// The callbacks see only this stable allocation. The outer loop owns the
+/// window until WM_NCDESTROY, even when a command closes it synchronously.
+pub(super) struct Window {
+    state: Box<WindowState>,
+}
+
+struct WindowState {
+    hwnd: Cell<HWND>,
+    dialog: RefCell<Dialog>,
+    restart: Cell<bool>,
+}
+
+impl Window {
+    fn new(dialog: Dialog) -> Self {
+        Self {
+            state: Box::new(WindowState {
+                hwnd: Cell::new(null_mut()),
+                dialog: RefCell::new(dialog),
+                restart: Cell::new(false),
+            }),
+        }
+    }
+
+    pub(super) fn open(
+        owner: HWND,
+        path: &Path,
+        shortcuts: Rc<Shortcuts>,
+        locale: Locale,
+        updates: &UpdateService,
+    ) -> Result<Self, String> {
+        let dialog = Dialog::new(owner, path, shortcuts, locale, false, updates)?;
+        let window = Self::create(dialog)?;
+        window.activate();
+        Ok(window)
+    }
+
+    fn create(dialog: Dialog) -> Result<Self, String> {
+        let window = Self::new(dialog);
+        // An unowned top-level window participates in Alt+Tab independently
+        // of the hidden tray tool window. Its own dialogs remain owned.
+        let hwnd = unsafe {
+            CreateDialogParamW(
+                instance(),
+                100usize as *const u16,
+                null_mut(),
+                Some(dialog_proc),
+                window.param(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(window)
+    }
+
+    fn param(&self) -> LPARAM {
+        std::ptr::from_ref(&*self.state) as LPARAM
+    }
+
+    pub(super) fn hwnd(&self) -> HWND {
+        self.state.hwnd.get()
+    }
+
+    pub(super) fn activate(&self) {
+        let hwnd = self.hwnd();
+        unsafe {
+            ShowWindow(
+                hwnd,
+                if IsIconic(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let target = if IsWindowEnabled(hwnd) == 0 {
+                GetLastActivePopup(hwnd)
+            } else {
+                hwnd
+            };
+            SetForegroundWindow(target);
+        }
+    }
+
+    pub(super) fn sync_recording(&self, session: Option<&audio::Session>) {
+        let hwnd = self.hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut dialog = self.state.dialog.borrow_mut();
+        if dialog.recording != session.is_some() {
+            dialog.recording = session.is_some();
+            dialog.refresh_controls(hwnd);
+        }
+        dialog.reading = session.is_some_and(audio::Session::reading_settings);
+        if dialog.save_pending && !dialog.reading {
+            dialog.defer_save(hwnd, false);
+            drop(dialog);
+            // Complete only this live form's request, before a later Start.
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+            }
+        }
+    }
+
+    pub(super) fn testing(&self) -> bool {
+        self.state
+            .dialog
+            .try_borrow()
+            .map_or(true, |dialog| dialog.setup.testing())
+    }
+
+    pub(super) fn save_preview_anchor(&self, anchor: Option<(f64, f64)>) -> Result<(), String> {
+        let mut dialog = self.state.dialog.borrow_mut();
+        dialog
+            .config
+            .save_preview_anchor(anchor)
+            .map_err(|error| error.restart_message(&dialog.config))
+    }
+
+    pub(super) fn restart(&self) -> bool {
+        self.state.restart.get()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if !self.hwnd().is_null() {
+            unsafe { DestroyWindow(self.hwnd()) };
+        }
+    }
+}
+
+pub(super) fn wizard(
     owner: HWND,
     path: &Path,
-    binding: &mut Option<Binding>,
+    shortcuts: Rc<Shortcuts>,
     locale: Locale,
-    wizard: bool,
     updates: &UpdateService,
 ) -> bool {
     let result = (|| {
-        let command = startup_command().map_err(|error| error.to_string())?;
-        let startup = read_startup().map_err(|error| error.to_string())?;
-        let (send, scan) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = send.send(audio::devices(locale));
-        });
-        let mut dialog = Dialog {
-            owner,
-            config: Config::load_for(path.to_path_buf(), Some(locale)),
-            binding: *binding,
-            hotkey: Hotkey::default(),
-            suspended: None,
-            command,
-            startup,
-            devices: Vec::new(),
-            scan: Some(scan),
-            setup: Setup::default(),
-            network: NetworkCheck::default(),
-            updates: updates.clone(),
-            update: UpdateState::default(),
-            wizard,
-            level: LevelHistory::default(),
-        };
+        let window = Window::new(Dialog::new(owner, path, shortcuts, locale, true, updates)?);
         let result = unsafe {
             DialogBoxParamW(
                 instance(),
                 100usize as *const u16,
                 owner,
                 Some(dialog_proc),
-                &mut dialog as *mut Dialog as LPARAM,
+                window.param(),
             )
         };
         if result == -1 {
             return Err(io::Error::last_os_error().to_string());
         }
-        *binding = dialog.binding;
         Ok(result == RESTART_NOW as isize)
     })();
     result.unwrap_or_else(|error| {
@@ -298,14 +410,55 @@ pub fn open(
     })
 }
 
+fn taskbar_identity(hwnd: HWND) {
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_APPWINDOW as i32,
+        );
+        SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            GetWindowLongW(hwnd, GWL_STYLE) | WS_MINIMIZEBOX as i32,
+        );
+        let dpi = GetDpiForWindow(hwnd);
+        for (kind, width, height) in [
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+        ] {
+            let icon = LoadImageW(
+                instance(),
+                std::ptr::without_provenance(1),
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_SHARED,
+            );
+            SendMessageW(hwnd, WM_SETICON, kind as WPARAM, icon as LPARAM);
+        }
+    }
+}
+
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp) };
     }
-    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Dialog;
-    if state.is_null() {
+    let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if data == 0 {
         return 0;
     }
+    let window = unsafe { &*(data as *const WindowState) };
+    if msg == WM_NCDESTROY {
+        window.hwnd.set(null_mut());
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        return 0;
+    }
+    // Setting text, focus or enabled state can synchronously notify us again.
+    // Never hand a nested notification a second reference to the form.
+    let Ok(mut state) = window.dialog.try_borrow_mut() else {
+        return 0;
+    };
     match msg {
         WM_INITDIALOG => {
             unsafe {
@@ -313,17 +466,20 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     GetDlgItem(hwnd, HOTKEY),
                     Some(hotkey_proc),
                     1,
-                    state as usize,
+                    data as usize,
                 );
             }
             dialog_ui::attach(hwnd, arrange_settings, Theme::Graphite);
-            let state = unsafe { &mut *state };
+            window.hwnd.set(hwnd);
+            if !state.wizard {
+                taskbar_identity(hwnd);
+            }
             state.populate(hwnd);
             dialog_ui::show(hwnd);
             1
         }
         WM_TIMER => {
-            let state = unsafe { &mut *state };
+            let state = &mut *state;
             if let Some(scan) = &state.scan {
                 match scan.try_recv() {
                     Ok(devices) => {
@@ -355,17 +511,28 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             state.refresh_level(hwnd);
             1
         }
+        WM_CLOSE | WM_COMMAND if unsafe { IsWindowEnabled(hwnd) } == 0 => 1,
+        WM_CLOSE => {
+            drop(state);
+            unsafe { SendMessageW(hwnd, WM_COMMAND, IDCANCEL as WPARAM, 0) };
+            1
+        }
+        WM_DESTROY => {
+            state.end_capture(hwnd, None);
+            0
+        }
         WM_COMMAND => match (wp & 0xffff) as i32 {
+            id if !state.available(id) => 1,
             LANGUAGE if (wp >> 16) as u32 == CBN_SELCHANGE => {
-                unsafe { &*state }.refresh_restart_hint(hwnd);
+                state.refresh_restart_hint(hwnd);
                 1
             }
             HOTKEY if (wp >> 16) as u32 == BN_CLICKED => {
-                unsafe { &mut *state }.start_capture(hwnd);
+                state.start_capture(hwnd);
                 1
             }
             CHECK_PROXY | CHECK_CHATGPT => {
-                let state = unsafe { &mut *state };
+                let state = &mut *state;
                 start_check(
                     hwnd,
                     &mut state.network,
@@ -376,19 +543,16 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 1
             }
             CHECK_UPDATE if (wp >> 16) as u32 == BN_CLICKED => {
-                unsafe { &mut *state }.check_update(hwnd);
+                state.check_update(hwnd);
                 1
             }
             CONSENT | TEST | DICTIONARY => {
                 let result = match (wp & 0xffff) as i32 {
                     CONSENT => {
-                        let (enabled, locale, proxy) = unsafe {
-                            (
-                                (*state).config.settings.cloud_dictation == Some(true),
-                                (*state).config.locale,
-                                (*state).config.settings.proxy.clone(),
-                            )
-                        };
+                        let enabled = state.config.settings.cloud_dictation == Some(true);
+                        let locale = state.config.locale;
+                        let proxy = state.config.settings.proxy.clone();
+                        drop(state);
                         let choice = if enabled {
                             Ok(Some((false, None)))
                         } else {
@@ -398,46 +562,58 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         };
                         choice.and_then(|choice| {
                             if let Some((enabled, proxy)) = choice {
-                                unsafe { &mut *state }.save_consent(hwnd, enabled, proxy)?;
+                                window
+                                    .dialog
+                                    .borrow_mut()
+                                    .save_consent(hwnd, enabled, proxy)?;
                             }
                             Ok(())
                         })
                     }
-                    TEST => unsafe { &mut *state }.test(hwnd),
+                    TEST => {
+                        let result = state.test(hwnd);
+                        drop(state);
+                        result
+                    }
                     DICTIONARY => {
-                        let (path, locale, settings) = {
-                            let state = unsafe { &*state };
-                            (
-                                state.config.path.clone(),
-                                state.config.locale,
-                                state.current_dictation_settings(hwnd),
-                            )
-                        };
+                        let path = state.config.path.clone();
+                        let locale = state.config.locale;
+                        let settings = state.current_dictation_settings(hwnd);
+                        drop(state);
                         settings.and_then(|settings| open_dictionary(hwnd, path, settings, locale))
                     }
                     _ => unreachable!(),
                 };
                 if let Err(error) = result {
-                    let state = unsafe { &mut *state };
-                    state.setup.test_failed = true;
-                    set(hwnd, TEST_RESULT, &error);
-                    state.arrange(hwnd);
+                    window.dialog.borrow_mut().show_error(hwnd, error);
                 }
                 1
             }
-            id @ (IDOK | RESTART_NOW) => {
-                let result = unsafe { &mut *state }.save(hwnd);
-                match result {
-                    Ok(()) => unsafe {
-                        EndDialog(hwnd, if id == IDOK { 1 } else { RESTART_NOW as isize });
-                    },
-                    Err(error) => message(hwnd, &error),
-                }
+            IDOK if state.reading => {
+                state.defer_save(hwnd, true);
                 1
             }
-            IDCANCEL => {
+            id @ (IDCANCEL | IDOK | RESTART_NOW) => {
+                if id != IDCANCEL
+                    && let Err(error) = state.save(hwnd)
+                {
+                    if state.wizard {
+                        drop(state);
+                        message(hwnd, &error);
+                    } else {
+                        state.show_error(hwnd, error);
+                    }
+                    return 1;
+                }
+                let wizard = state.wizard;
+                drop(state);
+                window.restart.set(id == RESTART_NOW);
                 unsafe {
-                    EndDialog(hwnd, 0);
+                    if wizard {
+                        EndDialog(hwnd, if id == IDCANCEL { 0 } else { id as isize });
+                    } else {
+                        DestroyWindow(hwnd);
+                    }
                 }
                 1
             }
@@ -448,6 +624,42 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl Dialog {
+    fn new(
+        owner: HWND,
+        path: &Path,
+        shortcuts: Rc<Shortcuts>,
+        locale: Locale,
+        wizard: bool,
+        updates: &UpdateService,
+    ) -> Result<Self, String> {
+        let command = startup_command().map_err(|error| error.to_string())?;
+        let startup = read_startup().map_err(|error| error.to_string())?;
+        let (send, scan) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(audio::devices(locale));
+        });
+        Ok(Dialog {
+            owner,
+            config: Config::load_for(path.to_path_buf(), Some(locale)),
+            shortcuts,
+            recording: false,
+            reading: false,
+            save_pending: false,
+            hotkey: Hotkey::default(),
+            suspended: None,
+            command,
+            startup,
+            devices: Vec::new(),
+            scan: Some(scan),
+            setup: Setup::default(),
+            network: NetworkCheck::default(),
+            updates: updates.clone(),
+            update: UpdateState::default(),
+            wizard,
+            level: LevelHistory::default(),
+        })
+    }
+
     fn populate(&mut self, hwnd: HWND) {
         let locale = self.config.locale;
         let title = if self.wizard {
@@ -527,10 +739,13 @@ impl Dialog {
             }
         }
 
-        self.hotkey = self
-            .config
-            .tray_hotkey()
-            .unwrap_or_else(|_| self.binding.map(|b| b.hotkey).unwrap_or_default());
+        self.hotkey = self.config.tray_hotkey().unwrap_or_else(|_| {
+            self.shortcuts
+                .active
+                .get()
+                .map(|b| b.hotkey)
+                .unwrap_or_default()
+        });
         set(hwnd, HOTKEY, &self.hotkey.to_string());
         let settings = &self.config.settings;
         if let Some(path) = &settings.auth_path {
@@ -740,14 +955,40 @@ impl Dialog {
             },
         );
         set(hwnd, TEST_RESULT, &self.setup.test_result);
-        enable(
-            hwnd,
-            TEST,
-            enabled && !self.setup.stopping() && (!self.setup.busy() || self.setup.testing()),
-        );
-        enable(hwnd, DICTIONARY, enabled && !self.setup.busy());
-        enable(hwnd, IDOK, !self.setup.testing());
+        self.refresh_controls(hwnd);
         self.arrange(hwnd);
+    }
+
+    fn show_error(&mut self, hwnd: HWND, error: String) {
+        // A MessageBox would pump a nested loop, losing tray Stop and timer
+        // messages. Keep the error visible through later login refreshes.
+        self.setup.test_failed = true;
+        self.setup.test_result = error;
+        set(hwnd, TEST_RESULT, &self.setup.test_result);
+        self.arrange(hwnd);
+    }
+
+    fn available(&self, id: i32) -> bool {
+        let testing = self.setup.testing();
+        let enabled = self.config.settings.cloud_dictation == Some(true);
+        match id {
+            TEST => {
+                !self.recording
+                    && enabled
+                    && !self.setup.stopping()
+                    && (!self.setup.busy() || testing)
+            }
+            DICTIONARY => !self.recording && enabled && !self.setup.busy(),
+            HOTKEY | CONSENT | RESTART_NOW => !self.recording && !testing,
+            IDOK => !testing && !self.save_pending,
+            _ => true,
+        }
+    }
+
+    fn refresh_controls(&self, hwnd: HWND) {
+        for id in [TEST, DICTIONARY, HOTKEY, CONSENT, RESTART_NOW, IDOK] {
+            enable(hwnd, id, self.available(id));
+        }
     }
 
     fn save_consent(
@@ -880,7 +1121,7 @@ impl Dialog {
             return;
         }
         // Keep a placeholder so capture state survives an unregistered shortcut.
-        let binding = self.binding.take().unwrap_or(Binding {
+        let binding = self.shortcuts.active.take().unwrap_or(Binding {
             id: 0,
             hotkey: self.hotkey,
         });
@@ -937,14 +1178,37 @@ impl Dialog {
             return;
         };
         if previous.id != 0 {
-            self.binding =
+            self.shortcuts.active.set(
                 Binding::register(self.owner, previous.hotkey, previous.id, self.config.locale)
-                    .ok();
+                    .ok(),
+            );
         }
         if let Some(hotkey) = hotkey {
             self.hotkey = hotkey;
         }
         set(hwnd, HOTKEY, &self.hotkey.to_string());
+    }
+
+    // Freeze just the draft while the start worker finishes its first read.
+    // Cancel and the tray (including Stop) still work. Closing drops the request.
+    fn defer_save(&mut self, hwnd: HWND, pending: bool) {
+        self.save_pending = pending;
+        for id in [
+            DEVICE,
+            AUTH,
+            PROXY_ON,
+            PROXY_URL,
+            STARTUP,
+            LAUNCH_PREVIEW,
+            LANGUAGE,
+            END_PERIOD,
+            REMOVE_FILLERS,
+            REDUCE_MOTION,
+            AUTO_UPDATE,
+        ] {
+            enable(hwnd, id, !pending);
+        }
+        self.refresh_controls(hwnd);
     }
 
     fn save(&mut self, hwnd: HWND) -> Result<(), String> {
@@ -958,16 +1222,21 @@ impl Dialog {
         settings.end_period = checked(hwnd, END_PERIOD);
         settings.remove_fillers = checked(hwnd, REMOVE_FILLERS);
 
-        let previous = self.binding;
-        let next = if previous.is_some_and(|binding| binding.hotkey == hotkey) {
-            None
-        } else {
-            let id = if previous.is_some_and(|binding| binding.id == 1) {
-                2
-            } else {
-                1
-            };
-            Some(Binding::register(self.owner, hotkey, id, locale)?)
+        let active = self.shortcuts.active.get();
+        let reserved = self.shortcuts.reserved.get();
+        let registered = [active, reserved];
+        let existing = registered
+            .into_iter()
+            .flatten()
+            .find(|b| b.hotkey == hotkey);
+        let next = match existing {
+            Some(binding) => binding,
+            None => {
+                let id = (1..=3)
+                    .find(|id| !registered.into_iter().flatten().any(|b| b.id == *id))
+                    .unwrap();
+                Binding::register(self.owner, hotkey, id, locale)?
+            }
         };
         let result = self.save_changes(
             settings,
@@ -980,20 +1249,25 @@ impl Dialog {
             },
         );
         if let Err(error) = result {
-            if let Some(binding) = next {
+            if existing.is_none() {
                 unsafe {
-                    UnregisterHotKey(self.owner, binding.id);
+                    UnregisterHotKey(self.owner, next.id);
                 }
             }
             return Err(error);
         }
-        if let Some(binding) = next {
-            if let Some(previous) = previous {
-                unsafe {
-                    UnregisterHotKey(self.owner, previous.id);
-                }
+        if let Some(old) = reserved
+            && old.id != next.id
+        {
+            unsafe {
+                UnregisterHotKey(self.owner, old.id);
             }
-            self.binding = Some(binding);
+        }
+        self.shortcuts
+            .reserved
+            .set(Some(next).filter(|b| active.is_none_or(|a| b.id != a.id)));
+        if !self.recording {
+            self.shortcuts.activate_reserved(self.owner);
         }
         Ok(())
     }
@@ -1065,6 +1339,34 @@ impl Dialog {
     }
 }
 
+thread_local! {
+    static MODAL_OWNER: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+// Consent and dictionary are idle-only modal tasks. The outer dispatch is
+// paused until they return, so a direct tray callback must raise the child.
+pub(super) fn modal_active() -> bool {
+    !MODAL_OWNER.get().is_null()
+}
+
+pub(super) fn activate_modal() -> bool {
+    let owner = MODAL_OWNER.get();
+    if owner.is_null() {
+        return false;
+    }
+    unsafe {
+        SetForegroundWindow(GetLastActivePopup(owner));
+    }
+    true
+}
+
+fn modal(owner: HWND, resource: usize, proc: DLGPROC, data: LPARAM) -> isize {
+    let previous = MODAL_OWNER.replace(owner);
+    let result = unsafe { DialogBoxParamW(instance(), resource as *const u16, owner, proc, data) };
+    MODAL_OWNER.set(previous);
+    result
+}
+
 struct ConsentDialog {
     theme: Theme,
     locale: Locale,
@@ -1102,23 +1404,20 @@ pub fn ask_consent(
     locale: Locale,
     theme: Theme,
 ) -> Result<Option<(bool, ProxySettings)>, String> {
-    let mut dialog = ConsentDialog {
+    let dialog = RefCell::new(ConsentDialog {
         theme,
         locale,
         proxy,
         network: NetworkCheck::default(),
-    };
-    let result = unsafe {
-        DialogBoxParamW(
-            instance(),
-            101usize as *const u16,
-            owner,
-            Some(consent_proc),
-            &mut dialog as *mut ConsentDialog as LPARAM,
-        )
-    };
+    });
+    let result = modal(
+        owner,
+        101,
+        Some(consent_proc),
+        std::ptr::from_ref(&dialog) as LPARAM,
+    );
     match result as i32 {
-        IDYES | IDNO => Ok(Some((result == IDYES as isize, dialog.proxy))),
+        IDYES | IDNO => Ok(Some((result == IDYES as isize, dialog.into_inner().proxy))),
         -1 => Err(io::Error::last_os_error().to_string()),
         _ => Ok(None),
     }
@@ -1128,11 +1427,14 @@ unsafe extern "system" fn consent_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     if msg == WM_INITDIALOG {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp) };
     }
-    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ConsentDialog;
-    if state.is_null() {
+    let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ConsentDialog>;
+    if data.is_null() {
         return 0;
     }
-    let state = unsafe { &mut *state };
+    let Ok(mut guard) = (unsafe { &*data }).try_borrow_mut() else {
+        return 0;
+    };
+    let state = &mut *guard;
     let locale = state.locale;
     match msg {
         WM_INITDIALOG => {
@@ -1314,21 +1616,18 @@ pub(super) fn open_dictionary(
     settings: Settings,
     locale: Locale,
 ) -> Result<(), String> {
-    let mut dialog = DictionaryDialog {
+    let dialog = RefCell::new(DictionaryDialog {
         path,
         settings,
         locale,
         setup: Setup::default(),
-    };
-    let result = unsafe {
-        DialogBoxParamW(
-            instance(),
-            102usize as *const u16,
-            owner,
-            Some(dictionary_proc),
-            &mut dialog as *mut DictionaryDialog as LPARAM,
-        )
-    };
+    });
+    let result = modal(
+        owner,
+        102,
+        Some(dictionary_proc),
+        std::ptr::from_ref(&dialog) as LPARAM,
+    );
     if result == -1 {
         Err(locale
             .text(
@@ -1345,11 +1644,15 @@ unsafe extern "system" fn dictionary_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     if msg == WM_INITDIALOG {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp) };
     }
-    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut DictionaryDialog;
-    if state.is_null() {
+    let data =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<DictionaryDialog>;
+    if data.is_null() {
         return 0;
     }
-    let state = unsafe { &mut *state };
+    let Ok(mut guard) = (unsafe { &*data }).try_borrow_mut() else {
+        return 0;
+    };
+    let state = &mut *guard;
     match msg {
         WM_INITDIALOG => {
             let locale = state.locale;
@@ -1492,24 +1795,26 @@ unsafe extern "system" fn hotkey_proc(
     id: usize,
     data: usize,
 ) -> LRESULT {
-    let dialog = data as *mut Dialog;
+    let window = unsafe { &*(data as *const WindowState) };
     let parent = unsafe { GetParent(hwnd) };
-    if unsafe { &*dialog }.capturing() {
+    if let Ok(mut dialog) = window.dialog.try_borrow_mut()
+        && dialog.capturing()
+    {
         match msg {
             WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                unsafe { &mut *dialog }.capture_key(parent, wp as u32);
+                dialog.capture_key(parent, wp as u32);
                 return 0;
             }
             WM_KEYUP | WM_SYSKEYUP => {
                 if is_modifier(wp as u32) {
                     // Refresh the modifier preview as keys are released.
-                    unsafe { &mut *dialog }.capture_key(parent, wp as u32);
+                    dialog.capture_key(parent, wp as u32);
                 }
                 return 0;
             }
             WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => return 0,
-            WM_KILLFOCUS => unsafe { &mut *dialog }.end_capture(parent, None),
+            WM_KILLFOCUS => dialog.end_capture(parent, None),
             _ => {}
         }
     }
@@ -1701,7 +2006,10 @@ mod tests {
         let mut dialog = Dialog {
             owner: null_mut(),
             config: Config::load(root.path().join("dflow.toml")),
-            binding: None,
+            shortcuts: Rc::default(),
+            recording: false,
+            reading: false,
+            save_pending: false,
             hotkey: Hotkey::default(),
             suspended: None,
             command: String::new(),
@@ -1810,13 +2118,19 @@ mod tests {
         let path = directory.path().join("dflow.toml");
         std::fs::write(&path, "[ui]\nlanguage = \"zh-CN\"\n").unwrap();
         let (_, scan) = mpsc::channel();
-        let mut dialog = Dialog {
+        let dialog = Dialog {
             owner: null_mut(),
             config: Config::load(path.clone()),
-            binding: Some(Binding {
-                id: 1,
-                hotkey: Hotkey::default(),
+            shortcuts: Rc::new(Shortcuts {
+                active: Cell::new(Some(Binding {
+                    id: 1,
+                    hotkey: Hotkey::default(),
+                })),
+                ..Default::default()
             }),
+            recording: false,
+            reading: false,
+            save_pending: false,
             hotkey: Hotkey::default(),
             suspended: None,
             command: String::new(),
@@ -1834,11 +2148,12 @@ mod tests {
             wizard: false,
             level: LevelHistory::default(),
         };
-        let hwnd =
-            unsafe { CreateDialogParamW(instance(), 100usize as *const u16, null_mut(), None, 0) };
-        assert!(!hwnd.is_null());
-        dialog_ui::attach(hwnd, arrange_settings, Theme::Graphite);
-        dialog.populate(hwnd);
+        let window = Window::create(dialog).unwrap();
+        let hwnd = window.hwnd();
+        assert_ne!(
+            unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_APPWINDOW,
+            0
+        );
         dialog_ui::assert_layout(hwnd);
         assert_eq!(get(hwnd, LANGUAGE_LABEL), "界面语言");
         assert_eq!(get(hwnd, STARTUP), "开机自启动");
@@ -1871,12 +2186,9 @@ mod tests {
             2
         );
 
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut dialog as *mut Dialog) as isize);
-        }
         let select_language = |index| unsafe {
             SendDlgItemMessageW(hwnd, LANGUAGE, CB_SETCURSEL, index, 0);
-            dialog_proc(
+            SendMessageW(
                 hwnd,
                 WM_COMMAND,
                 (CBN_SELCHANGE as usize) << 16 | LANGUAGE as usize,
@@ -1894,6 +2206,19 @@ mod tests {
         assert_eq!(get(hwnd, RESTART_NOW), "立即重启");
         assert!(restart_shown());
         assert_general(hwnd, 96, true, false);
+        let (session, _updates) = audio::Session::test_channel();
+        window.sync_recording(Some(&session));
+        for id in [HOTKEY, CONSENT, RESTART_NOW] {
+            assert_eq!(unsafe { IsWindowEnabled(GetDlgItem(hwnd, id)) }, 0);
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, id as WPARAM, 0);
+            }
+        }
+        assert_eq!(window.hwnd(), hwnd);
+        assert!(!window.state.dialog.borrow().capturing());
+        assert_ne!(unsafe { IsWindowEnabled(GetDlgItem(hwnd, IDOK)) }, 0);
+        window.sync_recording(None);
+        assert_ne!(unsafe { IsWindowEnabled(GetDlgItem(hwnd, RESTART_NOW)) }, 0);
         select_language(2);
         assert_eq!(get(hwnd, RESTART_HINT), "");
         assert!(!restart_shown());
@@ -1913,6 +2238,7 @@ mod tests {
         assert_eq!(saved.tray_launch_preview(), Ok(true));
         assert_eq!(saved.tray_check_updates(), Ok(true));
         assert_eq!(saved.tray_reduce_motion(), Ok(false));
+        let mut dialog = window.state.dialog.borrow_mut();
         dialog.save(hwnd).unwrap();
         assert_eq!(dialog.config.locale, Locale::SimplifiedChinese);
         dialog.config = Config::load(path);
@@ -1931,7 +2257,11 @@ mod tests {
         assert_eq!(get(hwnd, REMOVE_FILLERS), "Remove “um” and “uh”");
         assert!(!checked(hwnd, REMOVE_FILLERS));
         assert!(checked(hwnd, END_PERIOD));
-        unsafe { DestroyWindow(hwnd) };
+        drop(dialog);
+        unsafe {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        assert!(window.hwnd().is_null());
     }
 
     #[test]
@@ -1941,7 +2271,10 @@ mod tests {
             let mut dialog = Dialog {
                 owner: null_mut(),
                 config: Config::load_for(directory.path().join("dflow.toml"), Some(locale)),
-                binding: None,
+                shortcuts: Rc::default(),
+                recording: false,
+                reading: false,
+                save_pending: false,
                 hotkey: Hotkey::default(),
                 suspended: None,
                 command: String::new(),

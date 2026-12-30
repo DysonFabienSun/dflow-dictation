@@ -77,11 +77,15 @@ DFlow saves completed transcripts as Markdown files in `history/` beside `config
 
 If a dictation ends before it’s complete, start another within an hour and click **Restore previous** in the preview. Its text goes in front of what you say next. When you stop, DFlow transcribes its missing audio and copies everything as one transcript. To retry without adding anything, restore it and stop. This also works after you give up on a slow transcription. DFlow keeps the audio in memory only, so exiting or restarting discards it.
 
-While the tray menu is open, the preview keeps updating and the dictation shortcut still works. You can choose **Cancel recording** from the menu. **Settings**, **Move preview**, and **ChatGPT Voice Dictionary…** are unavailable while DFlow records or finishes transcribing.
+You can dictate with **Settings** open, or open it from the tray while recording or transcribing. Return to the same window from the Windows taskbar, with **Alt+Tab**, or by choosing **Settings** again. Switching away or minimizing the window keeps your unsaved edits.
+
+Each recording uses the dictation settings already saved when you start it. Changes you save while recording or transcribing apply to the next recording. Use the original shortcut to stop the current one. **Cancel** in Settings closes the window without stopping dictation. To cancel the recording, choose **Cancel recording** from the tray menu. The preview and shortcut keep working while the menu is open.
+
+Until transcription finishes, you can’t change the shortcut or cloud dictation permission, test dictation, open the Voice Dictionary, or choose **Move preview** or **Restart now**. If you’re entering a new shortcut or testing the microphone, finish or cancel that action before starting a recording.
 
 Drag the preview to move it, or choose **Move preview** from the tray menu to place it using a sample with a **Reset position** button that restores the default.
 
-Look for the dark-red microphone icon in the Windows notification area. If the preview stops appearing, right-click the icon and choose **Restart DFlow**. Restarting discards any recording in progress.
+Look for the dark-red microphone icon in the Windows notification area. If the preview stops appearing, right-click the icon and choose **Restart DFlow**. Both **Restart DFlow** and **Exit** discard any recording in progress and unsaved changes in Settings.
 
 ### DFlow Notes (`dflow-notes.exe`)
 
@@ -97,7 +101,7 @@ DFlow Notes underlines the latest dictation, paste, or text supplied by an agent
 
 Keep both executables in one folder to share consent, microphone, Codex auth, and proxy settings. DFlow creates `config/dflow.toml` beside the executable when you save a setting. Use separate folders for independent settings.
 
-Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to change consent or run another test. Both apps read the shared dictation settings before recording. Reopen settings after a change in another app.
+Open **Settings** from the tray menu or **Dictation setup** from the `/settings` menu in DFlow Notes to change consent or run another test. Both apps read the shared dictation settings before recording. After a change in another app, close and reopen Settings to load the new values.
 
 Use **Interface language** in either app’s settings to follow the system language or select English or Simplified Chinese. The preference takes effect when you restart an app. In DFlow, select **Restart now** beside **Cancel** at the bottom of Settings to save and restart immediately. The config file accepts `auto`, `en`, and `zh-CN` for `language` under `[ui]`.
 

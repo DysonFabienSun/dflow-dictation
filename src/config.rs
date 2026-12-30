@@ -332,8 +332,14 @@ impl Config {
         } else {
             return Ok(());
         }
+        // A preview drag writes against the latest file even with Settings
+        // open. Advance that draft's comparison point only across our own
+        // write, never across an intervening edit by Notes or another writer.
+        let matches_draft = self.original == current.original;
         current.save_document(document)?;
-        *self = current;
+        if matches_draft {
+            *self = current;
+        }
         Ok(())
     }
 
@@ -661,6 +667,32 @@ mod tests {
         config.save_preview_anchor(None).unwrap();
         assert_eq!(Config::load(path.clone()).tray_preview_anchor(), None);
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn moving_the_preview_advances_only_a_matching_settings_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dflow.toml");
+        let mut draft = Config::load(path.clone());
+        let mut edits = draft.settings.clone();
+        edits.end_period = true;
+        draft.save_preview_anchor(Some((0.2, 0.4))).unwrap();
+        draft.save(edits.clone()).unwrap();
+        assert_eq!(
+            Config::load(path.clone()).tray_preview_anchor(),
+            Some((0.2, 0.4))
+        );
+
+        let mut notes = Config::load(path.clone());
+        let mut other = notes.settings.clone();
+        other.device = Some("Other microphone".into());
+        notes.save(other).unwrap();
+        draft.save_preview_anchor(Some((0.6, 0.8))).unwrap();
+        draft.save_preview_anchor(None).unwrap();
+        assert!(matches!(draft.save(edits), Err(SaveError::ChangedOnDisk)));
+        let saved = Config::load(path);
+        assert_eq!(saved.settings.device.as_deref(), Some("Other microphone"));
+        assert_eq!(saved.tray_preview_anchor(), None);
     }
 
     #[test]

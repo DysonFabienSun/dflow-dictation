@@ -407,6 +407,7 @@ struct Frame {
     flags: u32,
     dpi: i32,
     height: i32,
+    resize_on_restore: bool,
     items: Vec<Item>,
     lines: Vec<Area>,
     marks_area: Option<Area>,
@@ -503,6 +504,7 @@ pub(super) fn attach(hwnd: HWND, arrange: Arrange, theme: Theme) {
         flags: 0,
         dpi: 0,
         height: 0,
+        resize_on_restore: false,
         items: Vec::new(),
         lines: Vec::new(),
         marks_area: None,
@@ -675,23 +677,17 @@ pub(super) fn relayout(hwnd: HWND) {
     frame.lines = layout.lines;
     frame.marks_area = layout.marks;
     frame.height = layout.y;
+    // A minimized HWND has a separate normal rectangle. Keep its controls
+    // current, but defer sizing the frame until Windows restores that rectangle.
+    let minimized = unsafe { IsIconic(hwnd) != 0 };
+    frame.resize_on_restore = minimized;
     let (dpi, font, note_font) = (frame.dpi, frame.font, frame.note_font);
     let items = frame.items.clone();
     unsafe {
         // Grow the window first, so no control starts outside it.
-        let mut window = RECT::default();
-        GetWindowRect(hwnd, &mut window);
-        let height = layout.y;
-        let top = window.top.min(work.bottom - height).max(work.top);
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            window.left,
-            if first { window.top } else { top },
-            scale_preview(WIDTH, dpi),
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        if !minimized {
+            size_to_layout(hwnd, work, dpi, layout.y, first);
+        }
         let mut child = GetWindow(hwnd, GW_CHILD);
         while !child.is_null() {
             let id = GetDlgCtrlID(child);
@@ -760,6 +756,23 @@ pub(super) fn relayout(hwnd: HWND) {
             }
         }
         RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+fn size_to_layout(hwnd: HWND, work: RECT, dpi: i32, height: i32, first: bool) {
+    unsafe {
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window);
+        let top = window.top.min(work.bottom - height).max(work.top);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            window.left,
+            if first { window.top } else { top },
+            scale_preview(WIDTH, dpi),
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -1748,6 +1761,15 @@ unsafe extern "system" fn frame_proc(
                     SetFocus(GetDlgItem(hwnd, item.id));
                 }
             }
+            WM_SIZE if wp == SIZE_RESTORED as WPARAM => {
+                // SetWindowPos can send WM_SIZE again. Consume the flag and
+                // release the frame borrow before making any native calls.
+                if let Some(height) = frame(hwnd).and_then(|frame| {
+                    std::mem::take(&mut frame.resize_on_restore).then_some(frame.height)
+                }) {
+                    size_to_layout(hwnd, work_area(hwnd), dpi, height, false);
+                }
+            }
             WM_DPICHANGED => {
                 let place = &*(lp as *const RECT);
                 SetWindowPos(
@@ -1823,7 +1845,14 @@ pub(super) fn assert_update_action(control: HWND, dpi: i32, enabled: bool) {
 
 #[cfg(test)]
 pub(super) fn assert_layout(hwnd: HWND) {
+    let mut bounds = RECT::default();
+    assert_ne!(unsafe { GetWindowRect(hwnd, &mut bounds) }, 0);
     let frame = frame(hwnd).unwrap();
+    assert_eq!(
+        bounds.bottom - bounds.top,
+        frame.height,
+        "native height differs from layout"
+    );
     let px = |value| scale_preview(value, frame.dpi);
     let dc = unsafe { GetDC(hwnd) };
     for (index, item) in frame.items.iter().enumerate() {

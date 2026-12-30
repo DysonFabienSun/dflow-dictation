@@ -110,6 +110,7 @@ pub enum Update {
 
 pub struct Session {
     pub updates: Receiver<Update>,
+    settings_read: Receiver<()>,
     state: Arc<AtomicU8>,
     level: Arc<AtomicU32>,
     log: DictationLog,
@@ -218,6 +219,7 @@ impl Session {
         locale: Locale,
     ) -> Self {
         let (updates, result) = mpsc::channel();
+        let (reading, settings_read) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(RECORDING));
         let worker_state = Arc::clone(&state);
         let level = Arc::new(AtomicU32::new(0));
@@ -228,6 +230,9 @@ impl Session {
         let worker_kept = kept.clone();
         thread::spawn(move || {
             let settings = settings().map_err(Failure::at("settings"));
+            // Release tray saves even on failure and with default options,
+            // which deliberately produce no RecordingOptions update.
+            drop(reading);
             if let Err(failure) = settings.and_then(|settings| {
                 if settings.end_period || !settings.remove_fillers {
                     send_update(
@@ -254,11 +259,20 @@ impl Session {
         });
         Self {
             updates: result,
+            settings_read,
             state,
             level,
             log,
             kept,
         }
+    }
+
+    /// True only until this worker has taken its owned settings snapshot.
+    pub fn reading_settings(&self) -> bool {
+        matches!(
+            self.settings_read.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        )
     }
 
     /// The most recent microphone block's peak amplitude, from 0 to 1.
@@ -298,6 +312,7 @@ impl Session {
         (
             Self {
                 updates,
+                settings_read: mpsc::channel().1,
                 state,
                 level: Arc::new(AtomicU32::new(0)),
                 log: DictationLog::next(),
@@ -865,6 +880,27 @@ mod tests {
         let first = lookup();
         let _ = devices(Locale::English);
         assert_eq!(first, lookup());
+    }
+
+    #[test]
+    fn settings_read_finishes_even_without_a_recording_options_update() {
+        for result in [Ok(Settings::default()), Err("unreadable".into())] {
+            let (release, wait) = mpsc::channel();
+            let session = Session::start_with(
+                move || {
+                    wait.recv().unwrap();
+                    result
+                },
+                Locale::English,
+            );
+            assert!(session.reading_settings());
+            release.send(()).unwrap();
+            assert!(matches!(
+                session.updates.recv_timeout(Duration::from_secs(2)),
+                Ok(Update::Failed(_))
+            ));
+            assert!(!session.reading_settings());
+        }
     }
 
     #[test]
